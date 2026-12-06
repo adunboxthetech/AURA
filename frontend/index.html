@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AURA — Academic Understanding &amp; Retrieval Assistant</title>
+    <meta
+      name="description"
+      content="Source-grounded coursework RAG studio and curriculum coverage analyzer with exact-page PDF citations and hybrid retrieval inspection."
+    />
+    <meta property="og:title" content="AURA — Academic Understanding & Retrieval Assistant" />
+    <meta
+      property="og:description"
+      content="Source-grounded coursework RAG studio and curriculum coverage analyzer with exact-page PDF citations and hybrid retrieval inspection."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;1,9..144,400&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('aura-theme');
+          if (saved === 'light') {
+            document.documentElement.classList.remove('dark');
+          } else {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#F3F2EE] dark:bg-black text-[#141518] dark:text-[#F4F4F5] antialiased selection:bg-[#E2A44D]/25 selection:text-[#141518] dark:selection:text-[#FDE6C4]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

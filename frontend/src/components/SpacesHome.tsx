@@ -1,0 +1,604 @@
+import { memo, useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  ArrowUpRight,
+  Lock,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type { AuthUser, Workspace } from '../types/contracts';
+import { detectSubjectArtwork } from '../utils/subjectArtwork';
+import { Squircle } from './Squircle';
+import {
+  DraggableSegmentedControl,
+  type SegmentedItem,
+} from './DraggableSegmentedControl';
+
+interface SpacesHomeProps {
+  user: AuthUser | null;
+  demoWorkspace: Workspace | null;
+  ownedWorkspaces: Workspace[];
+  onOpenSpace: (workspace: Workspace) => void;
+  onPrefetchSpace?: (workspace: Workspace) => void;
+  onCreateSpace: (name: string) => Promise<void>;
+  onDeleteSpace: (workspaceId: string) => Promise<void>;
+  onRequestAuthForSpace: (pendingName: string) => void;
+  onOpenAuthModal: () => void;
+}
+
+type HomeFilter = 'all' | 'personal' | 'demo';
+
+const SUBJECT_TEMPLATES = [
+  {
+    name: 'PHYS 401 · Quantum Mechanics',
+    hint: 'Wavefunctions, operators & lecture notes',
+  },
+  {
+    name: 'MATH 312 · Linear Algebra & Topology',
+    hint: 'Proofs, problem sets & syllabus coverage',
+  },
+  {
+    name: 'BIO 204 · Molecular Genetics',
+    hint: 'Lab handouts, diagrams & scanned OCR slides',
+  },
+  {
+    name: 'HIST 310 · Classical Philosophy & Architecture',
+    hint: 'Primary texts, essays & reading lists',
+  },
+] as const;
+
+function formatShortDate(iso: string): string {
+  try {
+    const d = new Date(iso);
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  } catch {
+    return '';
+  }
+}
+
+export const SpacesHome = memo(function SpacesHome({
+  user,
+  demoWorkspace,
+  ownedWorkspaces,
+  onOpenSpace,
+  onPrefetchSpace,
+  onCreateSpace,
+  onDeleteSpace,
+  onRequestAuthForSpace,
+  onOpenAuthModal,
+}: SpacesHomeProps) {
+  const [filter, setFilter] = useState<HomeFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [createOpen, setCreateOpen] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+
+  const filterOptions = useMemo<readonly SegmentedItem<HomeFilter>[]>(
+    () => [
+      { value: 'all', label: 'All Spaces' },
+      { value: 'personal', label: `My Spaces (${ownedWorkspaces.length})` },
+      { value: 'demo', label: 'Demo' },
+    ],
+    [ownedWorkspaces.length],
+  );
+
+  useEffect(() => {
+    if (!createOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setCreateOpen(false);
+        setCreateError(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [createOpen]);
+
+  const allSpaces = useMemo(() => {
+    const list: Workspace[] = [];
+    if (filter !== 'demo') {
+      list.push(...ownedWorkspaces);
+    }
+    if (filter !== 'personal' && demoWorkspace) {
+      list.push(demoWorkspace);
+    }
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((ws) => ws.name.toLowerCase().includes(q));
+  }, [demoWorkspace, ownedWorkspaces, filter, searchQuery]);
+
+  const draftPreviewArtwork = useMemo(
+    () => detectSubjectArtwork({ workspaceName: draftName }),
+    [draftName],
+  );
+
+  const handleCreateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = draftName.trim();
+    if (!trimmed) {
+      setCreateError('Enter a subject, course, or project name.');
+      return;
+    }
+
+    if (!user) {
+      setCreateOpen(false);
+      setDraftName('');
+      onRequestAuthForSpace(trimmed);
+      return;
+    }
+
+    setCreating(true);
+    setCreateError(null);
+    try {
+      await onCreateSpace(trimmed);
+      setDraftName('');
+      setCreateOpen(false);
+    } catch (err) {
+      setCreateError(
+        err instanceof Error ? err.message : 'Unable to create space.',
+      );
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleTemplateClick = async (templateName: string) => {
+    if (!user) {
+      onRequestAuthForSpace(templateName);
+      return;
+    }
+    const existing = ownedWorkspaces.find(
+      (w) => w.name.toLowerCase() === templateName.toLowerCase(),
+    );
+    if (existing) {
+      onOpenSpace(existing);
+      return;
+    }
+    await onCreateSpace(templateName);
+  };
+
+  return (
+    <main className="flex-1 overflow-y-auto px-5 sm:px-8 lg:px-12 py-8 sm:py-10">
+      <div className="max-w-6xl mx-auto space-y-10 pb-12">
+        {/* Editorial Studio Overview Header */}
+        <section className="flex flex-col md:flex-row md:items-end justify-between gap-6">
+          <div className="space-y-2.5 max-w-2xl">
+            <div className="text-xs font-medium text-[#8F5B12] dark:text-[#E2A44D]/90 tracking-wide">
+              Academic Spaces
+            </div>
+            <h1 className="font-serif text-3xl sm:text-[42px] leading-[1.1] font-medium tracking-tight text-[#141518] dark:text-[#FAFAFA] text-balance">
+              Your study{' '}
+              <span className="italic font-normal text-[#996010] dark:text-[#E2A44D]">
+                spaces
+              </span>
+              .
+            </h1>
+            <p className="text-sm text-[#52525B] dark:text-[#9CA3AF] leading-relaxed max-w-xl">
+              Select a subject space to open its grounded Q&amp;A studio, curriculum
+              audit, and PDF reader—or create a new space and upload your coursework
+              PDFs to begin.
+            </p>
+          </div>
+
+          <div className="relative flex items-center gap-2.5 shrink-0">
+            <Squircle
+              as="button"
+              radius={12}
+              surface="solid"
+              type="button"
+              onClick={() => {
+                setCreateError(null);
+                setCreateOpen(true);
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white dark:text-black bg-[#141518] dark:bg-[#F4F4F5] hover:bg-[#27272A] dark:hover:bg-white active:translate-y-[0.5px] transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              New Space
+            </Squircle>
+          </div>
+        </section>
+
+        {/* Quiet Filter Tabs & Search Strip */}
+        <section
+          aria-label="Filter study spaces"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-black/[0.06] dark:border-white/[0.08]"
+        >
+          <div className="self-start">
+            <DraggableSegmentedControl
+              value={filter}
+              options={filterOptions}
+              onChange={setFilter}
+              role="tablist"
+              ariaLabel="Space category filter"
+              radius={13}
+              wellClassName="inline-flex items-center p-1 bg-[#E8E6DF] dark:bg-[#09090B]"
+              pillClassName="rounded-[9px] aura-brushed-trim"
+              buttonClassName="px-3 py-1.5 rounded-[9px] text-xs font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+              activeTextClassName="text-[#141518] dark:text-white"
+              inactiveTextClassName="text-[#71717A] dark:text-[#9CA3AF] hover:text-[#141518] dark:hover:text-white"
+              renderContent={(tab) => <span>{tab.label}</span>}
+            />
+          </div>
+
+          <div className="relative w-full sm:w-64">
+            <Squircle
+              radius={12}
+              surface="well"
+              className="relative flex items-center bg-[#F4F2EC] dark:bg-[#08080A]"
+            >
+              <Search
+                className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <label htmlFor="spaces-search-input" className="sr-only">
+                Filter spaces by name
+              </label>
+              <input
+                id="spaces-search-input"
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter spaces…"
+                className="w-full pl-8 pr-3 py-2 text-xs bg-transparent text-[#141518] dark:text-[#F4F4F5] placeholder:text-[#8E92A4] focus:outline-none"
+              />
+            </Squircle>
+          </div>
+        </section>
+
+        {/* Bird's-Eye Spaces Gallery Grid */}
+        <section aria-label="Study spaces gallery">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+            {/* Signature NotebookLM "+ Create new space" Card */}
+            {filter !== 'demo' && !searchQuery.trim() && (
+              <div className="relative flex">
+                <Squircle
+                  as="button"
+                  radius={20}
+                  surface="dashed"
+                  type="button"
+                  onClick={() => {
+                    setCreateError(null);
+                    setCreateOpen(true);
+                  }}
+                  className="group flex-1 min-h-[268px] bg-white/55 dark:bg-[#050505] hover:bg-white dark:hover:bg-[#09090B] p-6 flex flex-col items-center justify-center text-center gap-3.5 transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+                >
+                  <Squircle
+                    as="span"
+                    radius={14}
+                    surface="none"
+                    className="w-12 h-12 bg-black/[0.05] dark:bg-white/[0.06] group-hover:bg-[#141518] dark:group-hover:bg-[#F4F4F5] text-[#141518] dark:text-[#F4F4F5] group-hover:text-white dark:group-hover:text-black flex items-center justify-center transition-colors"
+                  >
+                    <Plus className="w-5 h-5" aria-hidden="true" />
+                  </Squircle>
+                  <div className="space-y-1 max-w-[220px]">
+                    <div className="font-serif text-lg font-medium text-[#141518] dark:text-[#FAFAFA]">
+                      Create new space
+                    </div>
+                    <p className="text-xs text-[#71717A] dark:text-[#8E92A4] leading-relaxed">
+                      Name a course or subject, upload your PDFs, and start grounded Q&amp;A.
+                    </p>
+                  </div>
+                </Squircle>
+              </div>
+            )}
+
+            {/* Existing Workspace Cards */}
+            {allSpaces.map((ws) => {
+              const artwork = detectSubjectArtwork({ workspaceName: ws.name });
+              const needsSources = !ws.is_demo && ws.source_count === 0;
+              const dateLabel = formatShortDate(ws.updated_at);
+
+              return (
+                <div key={ws.id} className="relative flex">
+                  <Squircle
+                    as="article"
+                    radius={20}
+                    surface="panel"
+                    className="group relative flex-1 overflow-hidden bg-white dark:bg-[#070709] transition-all flex flex-col"
+                  >
+                  <button
+                    type="button"
+                    onClick={() => onOpenSpace(ws)}
+                    onPointerEnter={() => onPrefetchSpace?.(ws)}
+                    onFocus={() => onPrefetchSpace?.(ws)}
+                    className="flex-1 flex flex-col text-left focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[#D4943A]"
+                  >
+                    {/* Subject Exhibition Artwork Stage */}
+                    <div className="relative h-36 w-full overflow-hidden bg-[#101012] dark:bg-black">
+                      <img
+                        src={artwork.imagePath}
+                        alt=""
+                        aria-hidden="true"
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover object-[50%_28%] opacity-85 group-hover:opacity-100 group-hover:scale-[1.04] transition-all duration-500"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
+                      <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between gap-2 text-[11px] text-white/80">
+                        <span className="truncate font-medium text-[#F3CA84]">
+                          {artwork.label}
+                        </span>
+                        {ws.is_demo ? (
+                          <span className="inline-flex items-center gap-1 text-white/75 shrink-0">
+                            <Lock className="w-3 h-3" aria-hidden="true" />
+                            Demo
+                          </span>
+                        ) : needsSources ? (
+                          <span className="inline-flex items-center gap-1 text-white/85 shrink-0">
+                            <Upload className="w-3 h-3" aria-hidden="true" />
+                            Add sources
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {/* Space Details */}
+                    <div className="flex-1 p-5 flex flex-col justify-between gap-4">
+                      <div className="space-y-1.5">
+                        <h2 className="font-serif text-[19px] leading-snug font-medium text-[#141518] dark:text-[#FAFAFA] line-clamp-2">
+                          {ws.name}
+                        </h2>
+                        <p className="text-xs text-[#71717A] dark:text-[#8E92A4]">
+                          {needsSources
+                            ? 'Open to upload your syllabus, notes, or PYQs'
+                            : ws.is_demo
+                              ? 'Pre-seeded coursework with Q&A & Curriculum Audit'
+                              : 'Grounded chat, citations & syllabus coverage'}
+                        </p>
+                      </div>
+
+                      <div className="pt-3 border-t border-black/[0.05] dark:border-white/[0.07] flex items-center justify-between gap-2 text-[11px] text-[#71717A] dark:text-[#8E92A4] tabular-nums">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-medium text-[#27272A] dark:text-[#D4D4D8] whitespace-nowrap">
+                            {ws.source_count}{' '}
+                            {ws.source_count === 1 ? 'source' : 'sources'}
+                          </span>
+                          {dateLabel && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="whitespace-nowrap">{dateLabel}</span>
+                            </>
+                          )}
+                        </div>
+                        <ArrowUpRight
+                          className="w-4 h-4 text-[#A1A1AA] dark:text-[#71717A] group-hover:text-[#141518] dark:group-hover:text-white group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all shrink-0"
+                          aria-hidden="true"
+                        />
+                      </div>
+                    </div>
+                  </button>
+
+                  {!ws.is_demo && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onDeleteSpace(ws.id).catch(() => {
+                          // Handled by WorkspacePage state
+                        });
+                      }}
+                      aria-label={`Delete space ${ws.name}`}
+                      title="Delete space"
+                      className="absolute top-3 right-3 p-1.5 rounded-lg bg-black/55 hover:bg-red-600 text-white/80 hover:text-white opacity-0 group-hover:opacity-100 focus:opacity-100 transition-all backdrop-blur-sm"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                  </Squircle>
+                </div>
+              );
+            })}
+          </div>
+
+          {allSpaces.length === 0 && filter === 'personal' && !user && (
+            <div className="relative mt-6">
+              <Squircle
+                radius={20}
+                surface="card"
+                className="bg-white dark:bg-[#070709] p-8 text-center space-y-3"
+              >
+                <p className="font-serif text-lg font-medium text-[#141518] dark:text-[#FAFAFA]">
+                  Sign in to manage personal study spaces
+                </p>
+                <p className="text-xs text-[#71717A] dark:text-[#8E92A4] max-w-md mx-auto">
+                  Your personal spaces store private PDFs, persistent conversations, and
+                  custom curriculum audits across sessions.
+                </p>
+                <div className="relative inline-block">
+                  <Squircle
+                    as="button"
+                    radius={12}
+                    surface="solid"
+                    type="button"
+                    onClick={onOpenAuthModal}
+                    className="px-4 py-2 text-xs font-semibold text-white dark:text-black bg-[#141518] dark:bg-[#F4F4F5] hover:opacity-90 transition-opacity"
+                  >
+                    Sign In with Neon Auth
+                  </Squircle>
+                </div>
+              </Squircle>
+            </div>
+          )}
+        </section>
+
+        {/* Quick-Start Subject Templates */}
+        <section aria-label="Start a space by discipline" className="space-y-4 pt-2">
+          <div className="flex items-baseline justify-between gap-4">
+            <div className="space-y-0.5">
+              <h2 className="font-serif text-xl font-medium text-[#141518] dark:text-[#FAFAFA]">
+                Start from a discipline
+              </h2>
+              <p className="text-xs text-[#71717A] dark:text-[#8E92A4]">
+                Launch a tailored space with matched studio artwork and immediately upload your PDFs.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            {SUBJECT_TEMPLATES.map((tpl) => {
+              const art = detectSubjectArtwork({ workspaceName: tpl.name });
+              return (
+                <div key={tpl.name} className="relative flex">
+                  <Squircle
+                    as="button"
+                    radius={18}
+                    surface="card"
+                    type="button"
+                    onClick={() => void handleTemplateClick(tpl.name)}
+                    className="group flex-1 text-left overflow-hidden bg-white dark:bg-[#070709] transition-all flex flex-col"
+                  >
+                    <div className="relative h-24 w-full overflow-hidden bg-black">
+                      <img
+                        src={art.imagePath}
+                        alt=""
+                        aria-hidden="true"
+                        loading="eager"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover object-[50%_26%] opacity-80 group-hover:opacity-100 group-hover:scale-[1.05] transition-all duration-500"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent" />
+                      <span className="absolute bottom-2 left-3 text-[10px] font-medium text-[#F3CA84]">
+                        {art.label}
+                      </span>
+                    </div>
+                    <div className="p-3.5 space-y-1 flex-1 flex flex-col justify-between">
+                      <div className="text-[13px] font-medium text-[#141518] dark:text-[#F4F4F5] leading-snug">
+                        {tpl.name}
+                      </div>
+                      <div className="text-[11px] text-[#71717A] dark:text-[#8E92A4] leading-snug">
+                        {tpl.hint}
+                      </div>
+                    </div>
+                  </Squircle>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+
+      {/* Create New Space Modal (with live detected subject artwork preview) */}
+      <AnimatePresence>
+        {createOpen && (
+          <div
+            className="fixed inset-0 z-50 bg-black/50 dark:bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-space-modal-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setCreateOpen(false);
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.97, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.97, y: 8 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="relative w-full max-w-md"
+            >
+              <Squircle
+                radius={22}
+                surface="modal"
+                className="w-full bg-white dark:bg-[#09090B] overflow-hidden"
+              >
+              {/* Live Subject Artwork Preview Header */}
+              <div className="relative h-32 w-full bg-black overflow-hidden">
+                <img
+                  src={draftPreviewArtwork.imagePath}
+                  alt=""
+                  aria-hidden="true"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover object-[50%_26%] opacity-85 transition-all duration-300"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/35 to-transparent" />
+                <button
+                  type="button"
+                  onClick={() => setCreateOpen(false)}
+                  aria-label="Close create space dialog"
+                  className="absolute top-3 right-3 p-1.5 rounded-lg bg-black/50 text-white/80 hover:text-white transition-colors"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+                <div className="absolute bottom-3 left-5 right-5">
+                  <div className="text-[11px] font-medium text-[#F3CA84]">
+                    {draftPreviewArtwork.label} · {draftPreviewArtwork.motif}
+                  </div>
+                  <h2
+                    id="create-space-modal-title"
+                    className="font-serif text-xl font-medium text-white"
+                  >
+                    Create a new study space
+                  </h2>
+                </div>
+              </div>
+
+              <form onSubmit={handleCreateSubmit} className="p-5 space-y-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="create-space-name-input"
+                    className="block text-xs font-medium text-[#3F3F46] dark:text-[#D4D4D8]"
+                  >
+                    Course, subject, or project title
+                  </label>
+                  <input
+                    id="create-space-name-input"
+                    type="text"
+                    value={draftName}
+                    onChange={(e) => {
+                      setDraftName(e.target.value);
+                      setCreateError(null);
+                    }}
+                    placeholder="e.g. PHYS 401 · Quantum Mechanics"
+                    maxLength={120}
+                    autoFocus
+                    className="w-full px-3.5 py-2.5 text-sm bg-[#F8F7F4] dark:bg-black text-[#141518] dark:text-[#F4F4F5] placeholder:text-[#8E92A4] border border-black/10 dark:border-white/14 rounded-xl focus:outline-none focus:border-[#D4943A] focus:ring-2 focus:ring-[#D4943A]/20 transition-all"
+                  />
+                  <p className="text-[11px] text-[#71717A] dark:text-[#8E92A4]">
+                    AURA detects the discipline automatically and opens source upload next.
+                  </p>
+                </div>
+
+                {createError && (
+                  <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                    {createError}
+                  </p>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setCreateOpen(false)}
+                    className="px-3.5 py-2 text-xs font-medium text-[#71717A] dark:text-[#9CA3AF] hover:text-[#141518] dark:hover:text-white rounded-xl"
+                  >
+                    Cancel
+                  </button>
+                  <div className="relative">
+                    <Squircle
+                      as="button"
+                      radius={12}
+                      surface="solid"
+                      type="submit"
+                      disabled={creating}
+                      className="px-4 py-2 text-xs font-semibold text-white dark:text-black bg-[#141518] dark:bg-[#F4F4F5] hover:opacity-90 transition-opacity disabled:opacity-50"
+                    >
+                      {creating
+                        ? 'Creating…'
+                        : user
+                          ? 'Create & Add Sources'
+                          : 'Sign In & Create Space'}
+                    </Squircle>
+                  </div>
+                </div>
+              </form>
+              </Squircle>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+    </main>
+  );
+});

@@ -1,0 +1,624 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+@import "katex/dist/katex.min.css";
+
+@theme {
+  --font-serif: "Fraunces", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+  }
+}
+
+/* Refined minimal scrollbars matching both light and obsidian dark studios */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.42);
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+/* Native PDF.js v6 TextLayer positioning & luminous citation highlight styling */
+.aura-pdf-text-layer {
+  position: absolute;
+  text-align: initial;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  pointer-events: auto;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.aura-pdf-text-layer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+}
+
+.aura-pdf-text-layer > :not(.markedContent),
+.aura-pdf-text-layer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x))
+    scale(var(--min-font-size-inv));
+}
+
+.aura-pdf-text-layer .markedContent {
+  display: contents;
+}
+
+.aura-pdf-text-layer ::selection {
+  background: rgba(226, 164, 77, 0.3);
+}
+
+.aura-pdf-text-layer span.aura-cited-highlight {
+  background-color: rgba(245, 188, 66, 0.44);
+  border-radius: 2px;
+}
+
+/* Editorial prose & markdown tables inside assistant responses (Dual Theme) */
+.aura-prose {
+  font-size: 0.9375rem;
+  line-height: 1.7;
+  color: #27272a;
+}
+
+.dark .aura-prose {
+  color: #e4e4e7;
+  letter-spacing: 0.005em;
+}
+
+.aura-prose p {
+  margin-top: 0.65rem;
+  margin-bottom: 0.65rem;
+}
+
+.aura-prose p:first-child {
+  margin-top: 0;
+}
+
+.aura-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.aura-prose h1,
+.aura-prose h2,
+.aura-prose h3,
+.aura-prose h4 {
+  font-family: var(--font-serif);
+  color: #111215;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  margin-top: 1.15rem;
+  margin-bottom: 0.45rem;
+}
+
+.dark .aura-prose h1,
+.dark .aura-prose h2,
+.dark .aura-prose h3,
+.dark .aura-prose h4 {
+  color: #fafafa;
+}
+
+.aura-prose h3 {
+  font-size: 1.125rem;
+}
+
+.aura-prose h4 {
+  font-size: 1rem;
+}
+
+.aura-prose ul,
+.aura-prose ol {
+  margin: 0.6rem 0;
+  padding-left: 1.35rem;
+}
+
+.aura-prose ul {
+  list-style-type: disc;
+}
+
+.aura-prose ol {
+  list-style-type: decimal;
+}
+
+.aura-prose li {
+  margin: 0.3rem 0;
+}
+
+.aura-prose strong {
+  color: #111215;
+  font-weight: 600;
+}
+
+.dark .aura-prose strong {
+  color: #ffffff;
+}
+
+.aura-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  background-color: rgba(20, 21, 24, 0.06);
+  border-radius: 0.3rem;
+  padding: 0.12rem 0.35rem;
+  color: #18181b;
+}
+
+.dark .aura-prose code {
+  background-color: rgba(255, 255, 255, 0.08);
+  color: #f4f4f5;
+}
+
+.aura-prose pre {
+  margin: 0.75rem 0;
+  padding: 0.85rem 1rem;
+  background-color: #f4f3ef;
+  border: 1px solid rgba(20, 21, 24, 0.08);
+  border-radius: 0.75rem;
+  overflow-x: auto;
+}
+
+.dark .aura-prose pre {
+  background-color: #050505;
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.aura-prose pre code {
+  background-color: transparent;
+  padding: 0;
+}
+
+.aura-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.9rem 0;
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.aura-prose th {
+  text-align: left;
+  font-weight: 600;
+  color: #18181b;
+  background-color: rgba(20, 21, 24, 0.035);
+  border-bottom: 1px solid rgba(20, 21, 24, 0.12);
+  padding: 0.55rem 0.75rem;
+}
+
+.dark .aura-prose th {
+  color: #f4f4f5;
+  background-color: rgba(255, 255, 255, 0.04);
+  border-bottom-color: rgba(255, 255, 255, 0.12);
+}
+
+.aura-prose td {
+  border-bottom: 1px solid rgba(20, 21, 24, 0.07);
+  padding: 0.5rem 0.75rem;
+  vertical-align: top;
+}
+
+.dark .aura-prose td {
+  border-bottom-color: rgba(255, 255, 255, 0.07);
+}
+
+.aura-prose .katex-display {
+  margin: 0.85rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.75rem;
+  background-color: rgba(20, 21, 24, 0.025);
+}
+
+.dark .aura-prose .katex-display {
+  background-color: rgba(255, 255, 255, 0.03);
+}
+
+/* Subtle luxury studio surface specular highlight & tactile depth */
+.aura-panel {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 2px 6px -1px rgba(15, 16, 20, 0.05),
+    0 1px 2px rgba(15, 16, 20, 0.04);
+}
+
+.dark .aura-panel {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.075),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.6),
+    0 16px 38px -14px rgba(0, 0, 0, 0.95);
+}
+
+/* Modern Skeuomorphic Recessed Hardware Well (segmented controls, toolbar clusters, composer tray) */
+.aura-well {
+  box-shadow:
+    inset 0 1px 2.5px rgba(15, 16, 20, 0.09),
+    0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.dark .aura-well {
+  box-shadow:
+    inset 0 1.5px 3px rgba(0, 0, 0, 0.82),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.03),
+    0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Precision Milled Raised Keycap (active pills, hardware action buttons) */
+.aura-keycap {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 1px 2px rgba(15, 16, 20, 0.09),
+    0 0.5px 1px rgba(15, 16, 20, 0.06);
+}
+
+.dark .aura-keycap {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.45),
+    0 2px 5px -1px rgba(0, 0, 0, 0.78);
+}
+
+/* Brushed Anodized Hardware Send Trigger (Matte Obsidian in Light, Champagne-Brass in Dark) */
+.aura-send-btn {
+  background-image: linear-gradient(180deg, #27272c 0%, #111215 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.55),
+    0 2px 5px -1px rgba(0, 0, 0, 0.25);
+}
+
+.aura-send-btn:hover:not(:disabled) {
+  background-image: linear-gradient(180deg, #34343b 0%, #191a1f 100%);
+}
+
+.dark .aura-send-btn {
+  background-image: linear-gradient(180deg, #ebb462 0%, #d49034 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 248, 232, 0.58),
+    inset 0 -1px 0 rgba(120, 72, 12, 0.48),
+    0 2px 7px -1px rgba(180, 114, 24, 0.38);
+}
+
+.dark .aura-send-btn:hover:not(:disabled) {
+  background-image: linear-gradient(180deg, #f3c278 0%, #e1a044 100%);
+}
+
+.aura-send-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+/* Precision Anodized Bead-Blasted Aluminum & Space-Black Titanium (subtle micro-grain, zero fake stripes) */
+.aura-brushed-metal {
+  background-color: #eceef2;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='64' height='64' filter='url(%23n)' opacity='0.045'/%3E%3C/svg%3E"),
+    linear-gradient(180deg, #f8f9fb 0%, #ebedf2 54%, #dfe2e9 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 1px rgba(20, 24, 34, 0.08),
+    0 1px 2px rgba(15, 18, 26, 0.1),
+    0 3px 8px -3px rgba(15, 18, 26, 0.12);
+}
+
+.dark .aura-brushed-metal {
+  background-color: #1c1e23;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='64' height='64' filter='url(%23n)' opacity='0.055'/%3E%3C/svg%3E"),
+    linear-gradient(180deg, #2b2e35 0%, #1c1e23 52%, #14161a 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.17),
+    inset 0 -1px 1px rgba(0, 0, 0, 0.72),
+    0 1px 2px rgba(0, 0, 0, 0.7),
+    0 4px 10px -3px rgba(0, 0, 0, 0.85);
+}
+
+/* Precision Machined Hardware Toggle Track (Recessed Pewter in Light, Illuminated Tungsten Amber in Dark) */
+.aura-toggle-track {
+  background-image: linear-gradient(180deg, #c2beb5 0%, #d4d0c7 58%, #ddd9d1 100%);
+  box-shadow:
+    inset 0 2px 4px rgba(15, 16, 22, 0.24),
+    inset 0 0 0 1px rgba(15, 16, 22, 0.14),
+    0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+.aura-toggle-track:hover {
+  background-image: linear-gradient(180deg, #bab6ad 0%, #cecac1 58%, #d7d3cb 100%);
+}
+
+.dark .aura-toggle-track {
+  background-image: linear-gradient(180deg, #7d4a09 0%, #ba751b 52%, #e09c3b 100%);
+  box-shadow:
+    inset 0 2px 4px rgba(32, 14, 0, 0.48),
+    inset 0 0 0 1px rgba(255, 219, 148, 0.28),
+    0 1px 0 rgba(255, 255, 255, 0.06),
+    0 0 14px -3px rgba(226, 164, 77, 0.42);
+}
+
+.dark .aura-toggle-track:hover {
+  background-image: linear-gradient(180deg, #8a520b 0%, #c87f20 52%, #eaa645 100%);
+}
+
+/* Precision Turned Satin Aluminum & Anodized Space-Black Titanium Toggle Puck */
+.aura-metal-puck {
+  background-color: #f3f5f8;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='48' height='48' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E"),
+    radial-gradient(circle at 36% 24%, #ffffff 0%, #f5f6f9 36%, #e3e6ec 76%, #d2d6df 100%);
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 1),
+    inset 0 -1.5px 2px rgba(20, 24, 34, 0.16),
+    0 0 0 0.5px rgba(15, 18, 26, 0.14),
+    0 2px 5px rgba(15, 18, 26, 0.28),
+    0 1px 1.5px rgba(15, 18, 26, 0.18);
+}
+
+.dark .aura-metal-puck {
+  background-color: #191b20;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='48' height='48' filter='url(%23n)' opacity='0.055'/%3E%3C/svg%3E"),
+    radial-gradient(circle at 36% 24%, #424752 0%, #262930 42%, #15171c 80%, #0e1014 100%);
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.28),
+    inset 0 -1.5px 2px rgba(0, 0, 0, 0.88),
+    0 0 0 0.5px rgba(255, 255, 255, 0.14),
+    0 2px 6px rgba(0, 0, 0, 0.72),
+    0 1px 2px rgba(0, 0, 0, 0.65);
+}
+
+/* Understated Architectural Satin Trim for Active Segmented Tabs & Hardware Badges */
+.aura-brushed-trim {
+  background-color: #ffffff;
+  background-image: linear-gradient(180deg, #ffffff 0%, #f5f5f7 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 1px 2px rgba(15, 18, 26, 0.08),
+    0 0 0 0.5px rgba(15, 18, 26, 0.06);
+}
+
+.dark .aura-brushed-trim {
+  background-color: #272a32;
+  background-image: linear-gradient(180deg, #323640 0%, #24272f 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.6),
+    0 0 0 0.5px rgba(255, 255, 255, 0.14),
+    0 2px 6px -1px rgba(0, 0, 0, 0.85);
+}
+
+/* Recessed Physical Gauge Track (storage quota & ingestion progress) */
+.aura-gauge-track {
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.14),
+    0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+.dark .aura-gauge-track {
+  box-shadow:
+    inset 0 1px 2.5px rgba(0, 0, 0, 0.85),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Architect's Drafting-Mat Subtle Micro-Dot Desk Surface for the PDF Stage */
+.aura-desk-stage {
+  background-color: #e9e6df;
+  background-image: radial-gradient(rgba(20, 21, 24, 0.075) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+.dark .aura-desk-stage {
+  background-color: #020203;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+/* Archival Paper Sheet Physical Elevation */
+.aura-paper-front {
+  box-shadow:
+    0 1px 1px rgba(0, 0, 0, 0.08),
+    0 8px 22px -6px rgba(15, 16, 22, 0.16),
+    0 22px 44px -14px rgba(15, 16, 22, 0.22);
+}
+
+.dark .aura-paper-front {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.55),
+    0 12px 30px -6px rgba(0, 0, 0, 0.88),
+    0 28px 56px -14px rgba(0, 0, 0, 0.96);
+}
+
+.aura-paper-stack-sheet {
+  box-shadow:
+    0 2px 8px -2px rgba(15, 16, 22, 0.14),
+    0 10px 24px -8px rgba(15, 16, 22, 0.18);
+}
+
+.dark .aura-paper-stack-sheet {
+  box-shadow:
+    0 4px 14px -2px rgba(0, 0, 0, 0.82),
+    0 16px 32px -10px rgba(0, 0, 0, 0.92);
+}
+
+/* Subtle warm archival paper softening for rendered PDF sheets in dark mode (light mode stays crisp) */
+.dark .aura-pdf-sheet-tone {
+  filter: brightness(0.96) contrast(0.99) sepia(0.03);
+}
+
+/* Bespoke Machined Brushed-Metal Vernier Fader Shuttle (PDF Page Index) */
+.aura-metal-fader-cap {
+  background-color: #eceef2;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='48' height='48' filter='url(%23n)' opacity='0.055'/%3E%3C/svg%3E"),
+    linear-gradient(180deg, #ffffff 0%, #f1f3f6 28%, #dfe3ea 74%, #cfd4de 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    inset 0 -1px 0 rgba(15, 18, 26, 0.14),
+    inset 1px 0 0 rgba(255, 255, 255, 0.72),
+    inset -1px 0 0 rgba(15, 18, 26, 0.08),
+    0 0 0 0.5px rgba(15, 18, 26, 0.18),
+    0 3px 8px -2px rgba(15, 18, 26, 0.24),
+    0 1px 2px rgba(15, 18, 26, 0.14);
+}
+
+.aura-metal-fader-cap:hover,
+.aura-metal-fader-cap[data-dragging="true"] {
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='48' height='48' filter='url(%23n)' opacity='0.06'/%3E%3C/svg%3E"),
+    linear-gradient(180deg, #ffffff 0%, #f6f7fa 28%, #e5e8ef 74%, #d5dae4 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    inset 0 -1px 0 rgba(15, 18, 26, 0.16),
+    0 0 0 1px rgba(212, 148, 58, 0.58),
+    0 5px 14px -2px rgba(15, 18, 26, 0.28),
+    0 1px 3px rgba(15, 18, 26, 0.16);
+}
+
+.dark .aura-metal-fader-cap {
+  background-color: #20232a;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='48' height='48' filter='url(%23n)' opacity='0.07'/%3E%3C/svg%3E"),
+    linear-gradient(180deg, #404550 0%, #272a32 32%, #181a20 76%, #101216 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.9),
+    inset 1px 0 0 rgba(255, 255, 255, 0.12),
+    0 0 0 0.5px rgba(255, 255, 255, 0.16),
+    0 4px 10px -1px rgba(0, 0, 0, 0.85),
+    0 1px 3px rgba(0, 0, 0, 0.72);
+}
+
+.dark .aura-metal-fader-cap:hover,
+.dark .aura-metal-fader-cap[data-dragging="true"] {
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='48' height='48' filter='url(%23n)' opacity='0.075'/%3E%3C/svg%3E"),
+    linear-gradient(180deg, #4e5462 0%, #30343e 32%, #1d2027 76%, #13151a 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.92),
+    0 0 0 1px rgba(226, 164, 77, 0.62),
+    0 5px 16px -2px rgba(0, 0, 0, 0.92),
+    0 0 10px -2px rgba(226, 164, 77, 0.32);
+}
+
+/* Ephemeral Frosted Brushed-Metal Zoom & Page Scrubber HUD */
+.aura-zoom-hud {
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 0 0 1px rgba(15, 18, 26, 0.09),
+    0 8px 22px -6px rgba(15, 18, 26, 0.2),
+    0 2px 6px rgba(15, 18, 26, 0.08);
+}
+
+.dark .aura-zoom-hud {
+  background: rgba(18, 19, 23, 0.86);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 0 0 1px rgba(255, 255, 255, 0.11),
+    0 10px 26px -6px rgba(0, 0, 0, 0.88),
+    0 2px 6px rgba(0, 0, 0, 0.72);
+}
+
+/* Warm metallic sweeping shimmer for rotating academic thinking status phrases */
+@keyframes aura-shimmer-sweep {
+  0% {
+    background-position: 180% 50%;
+  }
+  100% {
+    background-position: -80% 50%;
+  }
+}
+
+.aura-thinking-shimmer {
+  background-image: linear-gradient(
+    110deg,
+    #52525b 0%,
+    #52525b 36%,
+    #a66a14 48%,
+    #d4943a 52%,
+    #52525b 64%,
+    #52525b 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: aura-shimmer-sweep 2.1s linear infinite;
+}
+
+.dark .aura-thinking-shimmer {
+  background-image: linear-gradient(
+    110deg,
+    #9ca3af 0%,
+    #9ca3af 36%,
+    #f0bc68 48%,
+    #fff1d0 52%,
+    #9ca3af 64%,
+    #9ca3af 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: aura-shimmer-sweep 2.1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aura-thinking-shimmer {
+    animation: none;
+    background-image: none;
+    color: #52525b;
+  }
+
+  .dark .aura-thinking-shimmer {
+    color: #a1a1aa;
+  }
+
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
