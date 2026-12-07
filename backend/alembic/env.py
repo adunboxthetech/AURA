@@ -9,6 +9,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_settings
+from app.db import models as _models  # noqa: F401
 from app.db.base import Base
 from app.db.session import normalize_asyncpg_url
 

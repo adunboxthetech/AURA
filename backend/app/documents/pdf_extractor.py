@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import asyncio
+import math
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+import fitz
+
+from app.core.config import Settings
+from app.db.models import ExtractionMethod
+from app.documents.ocr import OcrEngine
+
+OCR_PAGE_LIMIT_RECOVERY_MESSAGE = (
+    "This PDF has more scanned pages than this free demo can process. "
+    "Upload chapters separately or provide a searchable PDF."
+)
+
+
+class InvalidPdfError(Exception):
+    """Raised when uploaded bytes are not a valid, readable, unencrypted PDF."""
+
+
+class PdfPageLimitExceededError(Exception):
+    """Raised when a PDF exceeds MAX_PDF_PAGES."""
+
+    def __init__(self, page_count: int, max_pages: int) -> None:
+        super().__init__(f"PDF has {page_count} pages, exceeding limit of {max_pages}.")
+        self.page_count = page_count
+        self.max_pages = max_pages
+
+
+class OcrPageLimitExceededError(Exception):
+    """Raised when a PDF requires OCR on more than MAX_OCR_PAGES pages."""
+
+    def __init__(self, ocr_pages: int, max_ocr_pages: int) -> None:
+        super().__init__(
+            f"PDF requires OCR on {ocr_pages} pages, exceeding limit of {max_ocr_pages}."
+        )
+        self.ocr_pages = ocr_pages
+        self.max_ocr_pages = max_ocr_pages
+
+
+@dataclass(frozen=True)
+class ExtractedPage:
+    page_number: int
+    text: str
+    extraction_method: ExtractionMethod
+
+
+@dataclass(frozen=True)
+class ExtractedDocument:
+    total_pages: int
+    embedded_pages: int
+    ocr_pages: int
+    pages: list[ExtractedPage]
+
+
+def preflight_pdf_bytes(data: bytes, *, max_pages: int) -> int:
+    """Validate PDF signature, readability, encryption status, and page ceiling."""
+    if not data or not data.startswith(b"%PDF-"):
+        raise InvalidPdfError("Uploaded file is not a valid PDF document.")
+
+    try:
+        doc = fitz.open(stream=data, filetype="pdf")
+    except Exception as exc:
+        raise InvalidPdfError("Uploaded PDF is corrupted or unreadable.") from exc
+
+    try:
+        if doc.needs_pass or doc.is_encrypted:
+            raise InvalidPdfError("Password-protected or encrypted PDFs are not supported.")
+        page_count = int(doc.page_count)
+        if page_count < 1:
+            raise InvalidPdfError("PDF document contains no pages.")
+        if page_count > max_pages:
+            raise PdfPageLimitExceededError(page_count=page_count, max_pages=max_pages)
+        return page_count
+    finally:
+        doc.close()
+
+
+def _render_page_png(page: fitz.Page, *, render_dpi: int, max_pixels: int) -> bytes:
+    zoom = render_dpi / 72.0
+    rect = page.rect
+    width = max(1.0, float(rect.width))
+    height = max(1.0, float(rect.height))
+    projected_pixels = (width * zoom) * (height * zoom)
+    if projected_pixels > max_pixels:
+        zoom = math.sqrt(max_pixels / (width * height))
+    matrix = fitz.Matrix(zoom, zoom)
+    pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+    return pixmap.tobytes("png")
+
+
+async def extract_pdf_pages(
+    data: bytes,
+    *,
+    settings: Settings,
+    ocr_engine: OcrEngine,
+    ocr_semaphore: asyncio.Semaphore,
+    on_page_done: Callable[[int, int, int, int], Awaitable[None]] | None = None,
+) -> ExtractedDocument:
+    """Extract per-page text with PyMuPDF and bounded sequential Tesseract OCR."""
+    if not data or not data.startswith(b"%PDF-"):
+        raise InvalidPdfError("Uploaded file is not a valid PDF document.")
+
+    try:
+        doc = fitz.open(stream=data, filetype="pdf")
+    except Exception as exc:
+        raise InvalidPdfError("Uploaded PDF is corrupted or unreadable.") from exc
+
+    try:
+        if doc.needs_pass or doc.is_encrypted:
+            raise InvalidPdfError("Password-protected or encrypted PDFs are not supported.")
+        total_pages = int(doc.page_count)
+        if total_pages < 1:
+            raise InvalidPdfError("PDF document contains no pages.")
+        if total_pages > settings.max_pdf_pages:
+            raise PdfPageLimitExceededError(
+                page_count=total_pages, max_pages=settings.max_pdf_pages
+            )
+
+        # First pass: fast embedded text extraction and OCR preflight count
+        embedded_texts: list[str] = []
+        needs_ocr: list[bool] = []
+        ocr_required_count = 0
+        for idx in range(total_pages):
+            raw_text = str(doc[idx].get_text("text") or "")
+            embedded_texts.append(raw_text)
+            page_needs_ocr = len(raw_text.strip()) < settings.ocr_min_text_chars
+            needs_ocr.append(page_needs_ocr)
+            if page_needs_ocr:
+                ocr_required_count += 1
+
+        if ocr_required_count > settings.max_ocr_pages:
+            raise OcrPageLimitExceededError(
+                ocr_pages=ocr_required_count, max_ocr_pages=settings.max_ocr_pages
+            )
+
+        pages: list[ExtractedPage] = []
+        embedded_done = 0
+        ocr_done = 0
+
+        for idx in range(total_pages):
+            page_number = idx + 1
+            if not needs_ocr[idx]:
+                text = embedded_texts[idx].strip()
+                method = ExtractionMethod.EMBEDDED
+                embedded_done += 1
+            else:
+                async with ocr_semaphore:
+                    png_bytes = _render_page_png(
+                        doc[idx],
+                        render_dpi=settings.ocr_render_dpi,
+                        max_pixels=settings.ocr_max_page_pixels,
+                    )
+                    recognized = await ocr_engine.recognize(
+                        png_bytes,
+                        timeout_seconds=settings.ocr_page_timeout_seconds,
+                    )
+                text = recognized.strip() or embedded_texts[idx].strip()
+                method = ExtractionMethod.OCR
+                ocr_done += 1
+
+            pages.append(
+                ExtractedPage(
+                    page_number=page_number,
+                    text=text,
+                    extraction_method=method,
+                )
+            )
+            if on_page_done is not None:
+                await on_page_done(page_number, total_pages, embedded_done, ocr_done)
+
+        return ExtractedDocument(
+            total_pages=total_pages,
+            embedded_pages=embedded_done,
+            ocr_pages=ocr_done,
+            pages=pages,
+        )
+    finally:
+        doc.close()

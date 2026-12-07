@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import hashlib
+from uuid import UUID
+
+import fitz
+
+from app.core.config import Settings
+from app.db.models import DocType, ExtractionMethod
+from app.documents.chunker import chunk_extracted_pages
+from app.documents.pdf_extractor import ExtractedPage
+from app.repositories.protocols import DemoSeedSourceSpec, Phase1Store
+from app.storage.protocol import ObjectStorage
+
+DEMO_SYLLABUS_SOURCE_ID = UUID("00000000-0000-4000-8000-000000000101")
+DEMO_NOTES_SOURCE_ID = UUID("00000000-0000-4000-8000-000000000102")
+
+
+def _build_pdf_bytes(title: str, pages_text: list[str]) -> bytes:
+    doc = fitz.open()
+    try:
+        for idx, body in enumerate(pages_text, start=1):
+            page = doc.new_page(width=595, height=842)
+            text_block = f"{title}\nPage {idx}\n\n{body}"
+            page.insert_text((50, 72), text_block, fontsize=11)
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
+def _make_demo_source_spec(
+    *,
+    source_id: UUID,
+    filename: str,
+    doc_type: DocType,
+    title: str,
+    page_bodies: list[str],
+) -> tuple[DemoSeedSourceSpec, bytes]:
+    pdf_bytes = _build_pdf_bytes(title, page_bodies)
+    sha256 = hashlib.sha256(pdf_bytes).hexdigest()
+    object_key = f"objects/{sha256[:2]}/{sha256}.pdf"
+    extracted_pages = [
+        ExtractedPage(
+            page_number=idx,
+            text=f"{title}\nPage {idx}\n\n{body}",
+            extraction_method=ExtractionMethod.EMBEDDED,
+        )
+        for idx, body in enumerate(page_bodies, start=1)
+    ]
+    chunks = chunk_extracted_pages(extracted_pages)
+    spec = DemoSeedSourceSpec(
+        source_id=source_id,
+        filename=filename,
+        doc_type=doc_type,
+        sha256=sha256,
+        object_key=object_key,
+        size_bytes=len(pdf_bytes),
+        total_pages=len(page_bodies),
+        extraction_summary={"embedded_pages": len(page_bodies), "ocr_pages": 0},
+        chunks=chunks,
+    )
+    return spec, pdf_bytes
+
+
+async def seed_offline_demo_corpus(
+    *,
+    store: Phase1Store,
+    object_storage: ObjectStorage,
+    settings: Settings,
+) -> None:
+    """Seed the read-only demo workspace and two lightweight academic PDFs in offline mode."""
+    syllabus_spec, syllabus_pdf = _make_demo_source_spec(
+        source_id=DEMO_SYLLABUS_SOURCE_ID,
+        filename="CS701_Syllabus_2026.pdf",
+        doc_type=DocType.SYLLABUS,
+        title="CS701 Operating Systems & Algorithms Syllabus (2026)",
+        page_bodies=[
+            (
+                "Module 1: Process Management and CPU Scheduling\n"
+                "Process states, PCB, context switching, FCFS, SJF, Round Robin, and "
+                "Multilevel Feedback Queue scheduling algorithms with turnaround and waiting time analysis."
+            ),
+            (
+                "Module 2: Deadlocks, Memory Management, and Virtual Memory\n"
+                "Banker's algorithm for deadlock avoidance, paging, segmentation, TLB, "
+                "page replacement policies (FIFO, LRU, Optimal), and Belady's anomaly."
+            ),
+        ],
+    )
+    notes_spec, notes_pdf = _make_demo_source_spec(
+        source_id=DEMO_NOTES_SOURCE_ID,
+        filename="OS_Algorithms_Lecture_Notes.pdf",
+        doc_type=DocType.NOTES,
+        title="Operating Systems & Algorithms Lecture Notes",
+        page_bodies=[
+            (
+                "1.1 CPU Scheduling Overview\n"
+                "The short-term scheduler selects a ready process for CPU execution. "
+                "Shortest Job First (SJF) minimizes average waiting time for a given set of processes, "
+                "while Round Robin uses a fixed time quantum q to guarantee fair response times."
+            ),
+            (
+                "1.2 Virtual Memory and Page Replacement\n"
+                "When a page fault occurs, the operating system loads the missing page from backing store. "
+                "Least Recently Used (LRU) approximates Optimal replacement using recent access history "
+                "and avoids Belady's anomaly because it is a stack algorithm."
+            ),
+            (
+                "1.3 Deadlock Avoidance with Banker's Algorithm\n"
+                "A state is safe if there exists a safe sequence of processes such that each process "
+                "can satisfy its maximum resource needs from currently available plus previously held resources."
+            ),
+        ],
+    )
+
+    await object_storage.put_object(
+        syllabus_spec.object_key, syllabus_pdf, content_type="application/pdf"
+    )
+    await object_storage.put_object(
+        notes_spec.object_key, notes_pdf, content_type="application/pdf"
+    )
+
+    await store.seed_demo_workspace(
+        workspace_id=UUID(settings.demo_workspace_id),
+        workspace_name=settings.demo_workspace_name,
+        sources=[syllabus_spec, notes_spec],
+    )

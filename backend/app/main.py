@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,7 +15,14 @@ from app.core.logging import configure_logging
 from app.core.middleware import RequestIDMiddleware
 from app.core.rate_limit import InMemorySlidingWindowRateLimiter, RateLimiter
 from app.db.session import create_engine_and_sessionmaker
-from app.storage.offline import OfflineNoopStorageAdapter
+from app.documents.ocr import OcrEngine, TesseractOcrEngine, get_ocr_semaphore
+from app.repositories.memory import InMemoryPhase1Store
+from app.repositories.postgres import PostgresPhase1Store
+from app.repositories.protocols import Phase1Store
+from app.services.demo_seed import seed_offline_demo_corpus
+from app.services.ingestion import ChunkIndexer, IngestionService, NoopChunkIndexer
+from app.services.watchdog import run_startup_reconciliation, watchdog_loop
+from app.storage.memory import InMemoryObjectStorage
 from app.storage.protocol import ObjectStorage
 from app.storage.s3_adapter import S3CompatibleStorageAdapter
 
@@ -25,23 +33,78 @@ def create_app(
     rate_limiter: RateLimiter | None = None,
     auth_verifier: NeonAuthVerifier | None = None,
     object_storage: ObjectStorage | None = None,
+    phase1_store: Phase1Store | None = None,
+    ocr_engine: OcrEngine | None = None,
+    ocr_semaphore: asyncio.Semaphore | None = None,
+    chunk_indexer: ChunkIndexer | None = None,
+    enable_watchdog: bool | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
 
+    engine = None
+    session_factory = None
+    if not resolved_settings.offline_demo_mode and resolved_settings.database_url_str:
+        engine, session_factory = create_engine_and_sessionmaker(resolved_settings)
+
+    if object_storage is not None:
+        resolved_storage: ObjectStorage = object_storage
+    elif resolved_settings.offline_demo_mode:
+        resolved_storage = InMemoryObjectStorage()
+    else:
+        resolved_storage = S3CompatibleStorageAdapter.from_settings(resolved_settings)
+
+    if phase1_store is not None:
+        resolved_store: Phase1Store = phase1_store
+    elif session_factory is not None:
+        resolved_store = PostgresPhase1Store(session_factory)
+    else:
+        resolved_store = InMemoryPhase1Store()
+
+    resolved_ocr_engine: OcrEngine = ocr_engine or TesseractOcrEngine()
+    resolved_ocr_semaphore = ocr_semaphore or get_ocr_semaphore()
+    resolved_indexer: ChunkIndexer = chunk_indexer or NoopChunkIndexer()
+    resolved_ingestion = IngestionService(
+        store=resolved_store,
+        object_storage=resolved_storage,
+        settings=resolved_settings,
+        ocr_engine=resolved_ocr_engine,
+        ocr_semaphore=resolved_ocr_semaphore,
+        chunk_indexer=resolved_indexer,
+    )
+
+    should_run_watchdog = (
+        enable_watchdog
+        if enable_watchdog is not None
+        else (resolved_settings.app_env != "test")
+    )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        engine = None
-        if not resolved_settings.offline_demo_mode and resolved_settings.database_url_str:
-            engine, session_factory = create_engine_and_sessionmaker(resolved_settings)
-            app.state.db_engine = engine
-            app.state.session_factory = session_factory
-        else:
-            app.state.db_engine = None
-            app.state.session_factory = None
+        watchdog_task: asyncio.Task[None] | None = None
+        if resolved_settings.offline_demo_mode and not getattr(app.state, "demo_seeded", False):
+            async with app.state.demo_seed_lock:
+                if not getattr(app.state, "demo_seeded", False):
+                    await seed_offline_demo_corpus(
+                        store=resolved_store,
+                        object_storage=resolved_storage,
+                        settings=resolved_settings,
+                    )
+                    app.state.demo_seeded = True
+
+        await run_startup_reconciliation(resolved_store, resolved_storage)
+
+        if should_run_watchdog:
+            watchdog_task = asyncio.create_task(
+                watchdog_loop(resolved_store, resolved_settings, resolved_storage)
+            )
         try:
             yield
         finally:
+            if watchdog_task is not None:
+                watchdog_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watchdog_task
             if engine is not None:
                 await engine.dispose()
 
@@ -54,16 +117,17 @@ def create_app(
     )
 
     app.state.settings = resolved_settings
+    app.state.db_engine = engine
+    app.state.session_factory = session_factory
     app.state.rate_limiter = rate_limiter or InMemorySlidingWindowRateLimiter()
     app.state.auth_verifier = auth_verifier or NeonAuthVerifier(resolved_settings)
-    if object_storage is not None:
-        app.state.object_storage = object_storage
-    elif resolved_settings.offline_demo_mode:
-        app.state.object_storage = OfflineNoopStorageAdapter()
-    else:
-        app.state.object_storage = S3CompatibleStorageAdapter.from_settings(
-            resolved_settings
-        )
+    app.state.object_storage = resolved_storage
+    app.state.phase1_store = resolved_store
+    app.state.ocr_engine = resolved_ocr_engine
+    app.state.ocr_semaphore = resolved_ocr_semaphore
+    app.state.ingestion_service = resolved_ingestion
+    app.state.demo_seeded = False
+    app.state.demo_seed_lock = asyncio.Lock()
 
     register_exception_handlers(app)
 
@@ -74,7 +138,13 @@ def create_app(
         allow_origins=resolved_settings.frontend_origins_list,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Range", "If-None-Match", "X-Request-ID"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Range",
+            "If-None-Match",
+            "X-Request-ID",
+        ],
         expose_headers=resolved_settings.cors_expose_headers_list,
     )
 

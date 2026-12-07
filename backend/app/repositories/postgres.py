@@ -1,0 +1,1113 @@
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import RESERVED_DEMO_OWNER_ID
+from app.core.errors import AppError
+from app.db.models import Chunk, DocType, SourceDocument, SourceStatus, StoredObject, Workspace
+from app.repositories.protocols import (
+    AcquiredObjectResult,
+    ChunkCreate,
+    ChunkRecord,
+    DeletionResult,
+    DemoSeedSourceSpec,
+    SourceRecord,
+    StoredObjectRecord,
+    UserQuotaSnapshot,
+    WorkspaceRecord,
+)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _digest_lock_key(sha256: str) -> int:
+    # Signed 63-bit positive integer derived from the first 15 hex chars of sha256
+    return int(sha256[:15], 16)
+
+
+class PostgresPhase1Store:
+    """Async SQLAlchemy 2.0 implementation of Phase1Store for Neon Postgres."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    @staticmethod
+    def _to_object_record(obj: StoredObject) -> StoredObjectRecord:
+        return StoredObjectRecord(
+            id=obj.id,
+            sha256=obj.sha256,
+            object_key=obj.object_key,
+            size_bytes=obj.size_bytes,
+            ref_count=obj.ref_count,
+            state=obj.state,
+            created_at=obj.created_at,
+            updated_at=obj.updated_at,
+        )
+
+    @staticmethod
+    def _to_source_record(src: SourceDocument, obj: StoredObject) -> SourceRecord:
+        return SourceRecord(
+            id=src.id,
+            workspace_id=src.workspace_id,
+            owner_id=src.owner_id,
+            stored_object_id=src.stored_object_id,
+            filename=src.filename,
+            doc_type=src.doc_type,
+            status=src.status,
+            total_pages=src.total_pages,
+            processed_pages=src.processed_pages,
+            size_bytes=obj.size_bytes,
+            object_key=obj.object_key,
+            sha256=obj.sha256,
+            extraction_summary=dict(src.extraction_summary or {}),
+            error_code=src.error_code,
+            error_message=src.error_message,
+            retryable=src.retryable,
+            created_at=src.created_at,
+            updated_at=src.updated_at,
+            heartbeat_at=src.heartbeat_at,
+        )
+
+    @staticmethod
+    def _to_chunk_record(chunk: Chunk) -> ChunkRecord:
+        return ChunkRecord(
+            id=chunk.id,
+            workspace_id=chunk.workspace_id,
+            source_id=chunk.source_id,
+            owner_id=chunk.owner_id,
+            ordinal=chunk.ordinal,
+            text=chunk.text,
+            section_heading=chunk.section_heading,
+            content_type=chunk.content_type,
+            page_start=chunk.page_start,
+            page_end=chunk.page_end,
+            page_segments_json=list(chunk.page_segments_json),
+            extraction_method=chunk.extraction_method,
+            content_sha256=chunk.content_sha256,
+            created_at=chunk.created_at,
+        )
+
+    async def _workspace_stats(
+        self, session: AsyncSession, workspace_id: UUID
+    ) -> tuple[int, int]:
+        stmt = (
+            select(
+                func.count(SourceDocument.id),
+                func.coalesce(func.sum(StoredObject.size_bytes), 0),
+            )
+            .select_from(SourceDocument)
+            .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+            .where(
+                SourceDocument.workspace_id == workspace_id,
+                SourceDocument.status != SourceStatus.DELETING,
+            )
+        )
+        row = (await session.execute(stmt)).one()
+        return int(row[0] or 0), int(row[1] or 0)
+
+    async def list_owned_workspaces(self, owner_id: str) -> list[WorkspaceRecord]:
+        async with self._session_factory() as session:
+            stats_subq = (
+                select(
+                    SourceDocument.workspace_id.label("ws_id"),
+                    func.count(SourceDocument.id).label("src_count"),
+                    func.coalesce(func.sum(StoredObject.size_bytes), 0).label("used_bytes"),
+                )
+                .select_from(SourceDocument)
+                .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+                .where(
+                    SourceDocument.owner_id == owner_id,
+                    SourceDocument.status != SourceStatus.DELETING,
+                )
+                .group_by(SourceDocument.workspace_id)
+                .subquery()
+            )
+            stmt = (
+                select(
+                    Workspace,
+                    func.coalesce(stats_subq.c.src_count, 0),
+                    func.coalesce(stats_subq.c.used_bytes, 0),
+                )
+                .outerjoin(stats_subq, Workspace.id == stats_subq.c.ws_id)
+                .where(Workspace.owner_id == owner_id, Workspace.is_demo.is_(False))
+                .order_by(Workspace.updated_at.desc())
+            )
+            rows = (await session.execute(stmt)).all()
+            return [
+                WorkspaceRecord(
+                    id=ws.id,
+                    owner_id=ws.owner_id,
+                    name=ws.name,
+                    is_demo=ws.is_demo,
+                    source_count=int(src_count),
+                    storage_used_bytes=int(used_bytes),
+                    created_at=ws.created_at,
+                    updated_at=ws.updated_at,
+                )
+                for ws, src_count, used_bytes in rows
+            ]
+
+    async def get_workspace(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        *,
+        allow_demo: bool = True,
+    ) -> WorkspaceRecord | None:
+        async with self._session_factory() as session:
+            conditions = [Workspace.id == workspace_id]
+            demo_cond = and_(
+                Workspace.is_demo.is_(True),
+                Workspace.owner_id == RESERVED_DEMO_OWNER_ID,
+            )
+            if owner_id is not None:
+                owned_cond = and_(
+                    Workspace.is_demo.is_(False),
+                    Workspace.owner_id == owner_id,
+                )
+                if allow_demo:
+                    conditions.append(or_(demo_cond, owned_cond))
+                else:
+                    conditions.append(owned_cond)
+            else:
+                if not allow_demo:
+                    return None
+                conditions.append(demo_cond)
+
+            ws = (await session.execute(select(Workspace).where(*conditions))).scalar_one_or_none()
+            if ws is None:
+                return None
+            src_count, used_bytes = await self._workspace_stats(session, ws.id)
+            return WorkspaceRecord(
+                id=ws.id,
+                owner_id=ws.owner_id,
+                name=ws.name,
+                is_demo=ws.is_demo,
+                source_count=src_count,
+                storage_used_bytes=used_bytes,
+                created_at=ws.created_at,
+                updated_at=ws.updated_at,
+            )
+
+    async def create_workspace(self, owner_id: str, name: str) -> WorkspaceRecord:
+        if owner_id == RESERVED_DEMO_OWNER_ID:
+            raise ValueError("Cannot create non-demo workspace for reserved demo owner.")
+        cleaned = name.strip()
+        if not (1 <= len(cleaned) <= 120):
+            raise ValueError("Workspace name must be between 1 and 120 characters.")
+        async with self._session_factory() as session:
+            now = _utcnow()
+            ws = Workspace(
+                id=uuid.uuid4(),
+                owner_id=owner_id,
+                name=cleaned,
+                is_demo=False,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(ws)
+            await session.commit()
+            await session.refresh(ws)
+            return WorkspaceRecord(
+                id=ws.id,
+                owner_id=ws.owner_id,
+                name=ws.name,
+                is_demo=ws.is_demo,
+                source_count=0,
+                storage_used_bytes=0,
+                created_at=ws.created_at,
+                updated_at=ws.updated_at,
+            )
+
+    async def rename_workspace(
+        self, workspace_id: UUID, owner_id: str, name: str
+    ) -> WorkspaceRecord | None:
+        cleaned = name.strip()
+        if not (1 <= len(cleaned) <= 120):
+            raise ValueError("Workspace name must be between 1 and 120 characters.")
+        async with self._session_factory() as session:
+            stmt = (
+                update(Workspace)
+                .where(
+                    Workspace.id == workspace_id,
+                    Workspace.owner_id == owner_id,
+                    Workspace.is_demo.is_(False),
+                )
+                .values(name=cleaned, updated_at=_utcnow())
+                .returning(Workspace)
+            )
+            ws = (await session.execute(stmt)).scalar_one_or_none()
+            if ws is None:
+                await session.rollback()
+                return None
+            await session.commit()
+            src_count, used_bytes = await self._workspace_stats(session, ws.id)
+            return WorkspaceRecord(
+                id=ws.id,
+                owner_id=ws.owner_id,
+                name=ws.name,
+                is_demo=ws.is_demo,
+                source_count=src_count,
+                storage_used_bytes=used_bytes,
+                created_at=ws.created_at,
+                updated_at=ws.updated_at,
+            )
+
+    async def delete_workspace(
+        self, workspace_id: UUID, owner_id: str
+    ) -> list[DeletionResult] | None:
+        async with self._session_factory() as session:
+            ws = (
+                await session.execute(
+                    select(Workspace)
+                    .where(
+                        Workspace.id == workspace_id,
+                        Workspace.owner_id == owner_id,
+                        Workspace.is_demo.is_(False),
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if ws is None:
+                await session.rollback()
+                return None
+
+            ref_rows = (
+                await session.execute(
+                    select(
+                        SourceDocument.stored_object_id,
+                        func.count(SourceDocument.id),
+                    )
+                    .where(
+                        SourceDocument.workspace_id == workspace_id,
+                        SourceDocument.owner_id == owner_id,
+                    )
+                    .group_by(SourceDocument.stored_object_id)
+                )
+            ).all()
+
+            await session.execute(
+                delete(Workspace).where(
+                    Workspace.id == workspace_id,
+                    Workspace.owner_id == owner_id,
+                    Workspace.is_demo.is_(False),
+                )
+            )
+
+            deletions: list[DeletionResult] = []
+            now = _utcnow()
+            for obj_id, dec in ref_rows:
+                obj = (
+                    await session.execute(
+                        select(StoredObject)
+                        .where(StoredObject.id == obj_id)
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if obj is None:
+                    continue
+                obj.ref_count = max(0, obj.ref_count - int(dec))
+                obj.updated_at = now
+                if obj.ref_count == 0:
+                    obj.state = "deleting"
+                    deletions.append(
+                        DeletionResult(
+                            stored_object_id=obj.id,
+                            object_key=obj.object_key,
+                            should_delete_remote=True,
+                        )
+                    )
+
+            await session.commit()
+            return deletions
+
+    async def get_user_quota_usage(self, owner_id: str) -> UserQuotaSnapshot:
+        async with self._session_factory() as session:
+            stmt = (
+                select(
+                    func.count(SourceDocument.id),
+                    func.coalesce(func.sum(StoredObject.size_bytes), 0),
+                )
+                .select_from(SourceDocument)
+                .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+                .where(
+                    SourceDocument.owner_id == owner_id,
+                    SourceDocument.status != SourceStatus.DELETING,
+                )
+            )
+            row = (await session.execute(stmt)).one()
+            return UserQuotaSnapshot(
+                active_sources=int(row[0] or 0),
+                logical_storage_bytes=int(row[1] or 0),
+            )
+
+    async def get_global_object_storage_bytes(self) -> int:
+        async with self._session_factory() as session:
+            stmt = select(func.coalesce(func.sum(StoredObject.size_bytes), 0)).where(
+                StoredObject.state.in_(("ready", "uploading", "deleting"))
+            )
+            val = (await session.execute(stmt)).scalar_one()
+            return int(val or 0)
+
+    async def get_global_db_usage_bytes(self) -> int:
+        async with self._session_factory() as session:
+            val = (
+                await session.execute(text("SELECT pg_database_size(current_database())"))
+            ).scalar_one()
+            return int(val or 0)
+
+    async def acquire_or_create_stored_object(
+        self,
+        *,
+        sha256: str,
+        size_bytes: int,
+        object_key: str,
+    ) -> AcquiredObjectResult:
+        deadline = time.monotonic() + 30.0
+        lock_key = _digest_lock_key(sha256)
+        while True:
+            async with self._session_factory() as session:
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(:key)"),
+                    {"key": lock_key},
+                )
+                existing = (
+                    await session.execute(
+                        select(StoredObject)
+                        .where(StoredObject.sha256 == sha256)
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+
+                now = _utcnow()
+                if existing is None:
+                    obj = StoredObject(
+                        id=uuid.uuid4(),
+                        sha256=sha256,
+                        object_key=object_key,
+                        size_bytes=size_bytes,
+                        ref_count=0,
+                        state="uploading",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    session.add(obj)
+                    await session.commit()
+                    await session.refresh(obj)
+                    return AcquiredObjectResult(
+                        stored_object=self._to_object_record(obj),
+                        already_existed=False,
+                    )
+
+                if existing.state == "ready":
+                    existing.ref_count += 1
+                    existing.updated_at = now
+                    await session.commit()
+                    await session.refresh(existing)
+                    return AcquiredObjectResult(
+                        stored_object=self._to_object_record(existing),
+                        already_existed=True,
+                    )
+
+                if existing.state == "failed":
+                    existing.state = "uploading"
+                    existing.size_bytes = size_bytes
+                    existing.object_key = object_key
+                    existing.ref_count = 0
+                    existing.updated_at = now
+                    await session.commit()
+                    await session.refresh(existing)
+                    return AcquiredObjectResult(
+                        stored_object=self._to_object_record(existing),
+                        already_existed=False,
+                    )
+
+                await session.rollback()
+
+            if time.monotonic() >= deadline:
+                raise AppError(
+                    status_code=503,
+                    code="OBJECT_BUSY",
+                    message="Concurrent object operation timed out. Please retry.",
+                    retryable=True,
+                )
+            await asyncio.sleep(0.05)
+
+    async def mark_stored_object_ready_and_create_source(
+        self,
+        *,
+        stored_object_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        filename: str,
+        doc_type: DocType,
+    ) -> SourceRecord:
+        async with self._session_factory() as session:
+            obj = (
+                await session.execute(
+                    select(StoredObject)
+                    .where(StoredObject.id == stored_object_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            ws = (
+                await session.execute(
+                    select(Workspace).where(
+                        Workspace.id == workspace_id,
+                        Workspace.owner_id == owner_id,
+                        Workspace.is_demo.is_(False),
+                    )
+                )
+            ).scalar_one_or_none()
+            if obj is None or ws is None:
+                await session.rollback()
+                raise AppError(
+                    status_code=404,
+                    code="WORKSPACE_NOT_FOUND",
+                    message="Workspace was not found.",
+                )
+            now = _utcnow()
+            obj.state = "ready"
+            obj.ref_count += 1
+            obj.updated_at = now
+            ws.updated_at = now
+
+            src = SourceDocument(
+                id=uuid.uuid4(),
+                workspace_id=workspace_id,
+                owner_id=owner_id,
+                stored_object_id=stored_object_id,
+                filename=filename,
+                doc_type=doc_type,
+                status=SourceStatus.PENDING,
+                total_pages=None,
+                processed_pages=0,
+                retryable=False,
+                extraction_summary={},
+                created_at=now,
+                updated_at=now,
+                heartbeat_at=now,
+            )
+            session.add(src)
+            await session.commit()
+            await session.refresh(src)
+            return self._to_source_record(src, obj)
+
+    async def create_source_for_existing_object(
+        self,
+        *,
+        stored_object_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        filename: str,
+        doc_type: DocType,
+    ) -> SourceRecord:
+        async with self._session_factory() as session:
+            obj = (
+                await session.execute(
+                    select(StoredObject).where(StoredObject.id == stored_object_id)
+                )
+            ).scalar_one_or_none()
+            ws = (
+                await session.execute(
+                    select(Workspace).where(
+                        Workspace.id == workspace_id,
+                        Workspace.owner_id == owner_id,
+                        Workspace.is_demo.is_(False),
+                    )
+                )
+            ).scalar_one_or_none()
+            if obj is None or ws is None:
+                await session.rollback()
+                raise AppError(
+                    status_code=404,
+                    code="WORKSPACE_NOT_FOUND",
+                    message="Workspace was not found.",
+                )
+            now = _utcnow()
+            ws.updated_at = now
+            src = SourceDocument(
+                id=uuid.uuid4(),
+                workspace_id=workspace_id,
+                owner_id=owner_id,
+                stored_object_id=stored_object_id,
+                filename=filename,
+                doc_type=doc_type,
+                status=SourceStatus.PENDING,
+                total_pages=None,
+                processed_pages=0,
+                retryable=False,
+                extraction_summary={},
+                created_at=now,
+                updated_at=now,
+                heartbeat_at=now,
+            )
+            session.add(src)
+            await session.commit()
+            await session.refresh(src)
+            return self._to_source_record(src, obj)
+
+    async def rollback_failed_upload(self, stored_object_id: UUID) -> None:
+        async with self._session_factory() as session:
+            obj = (
+                await session.execute(
+                    select(StoredObject)
+                    .where(StoredObject.id == stored_object_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if obj is not None:
+                if obj.ref_count == 0:
+                    await session.delete(obj)
+                else:
+                    obj.state = "failed"
+                    obj.updated_at = _utcnow()
+            await session.commit()
+
+    async def release_unused_object_ref(
+        self, stored_object_id: UUID
+    ) -> DeletionResult | None:
+        async with self._session_factory() as session:
+            obj = (
+                await session.execute(
+                    select(StoredObject)
+                    .where(StoredObject.id == stored_object_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if obj is None:
+                await session.rollback()
+                return None
+            obj.ref_count = max(0, obj.ref_count - 1)
+            obj.updated_at = _utcnow()
+            should_delete = obj.ref_count == 0
+            if should_delete:
+                obj.state = "deleting"
+            result = DeletionResult(
+                stored_object_id=obj.id,
+                object_key=obj.object_key,
+                should_delete_remote=should_delete,
+            )
+            await session.commit()
+            return result
+
+    async def delete_stored_object_row(self, stored_object_id: UUID) -> None:
+        async with self._session_factory() as session:
+            await session.execute(
+                delete(StoredObject).where(
+                    StoredObject.id == stored_object_id,
+                    StoredObject.ref_count == 0,
+                )
+            )
+            await session.commit()
+
+    async def get_stored_object(self, stored_object_id: UUID) -> StoredObjectRecord | None:
+        async with self._session_factory() as session:
+            obj = (
+                await session.execute(
+                    select(StoredObject).where(StoredObject.id == stored_object_id)
+                )
+            ).scalar_one_or_none()
+            return self._to_object_record(obj) if obj else None
+
+    async def list_sources(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        *,
+        allow_demo: bool = True,
+    ) -> list[SourceRecord]:
+        ws = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
+        if ws is None:
+            return []
+        effective_owner = RESERVED_DEMO_OWNER_ID if ws.is_demo else ws.owner_id
+        async with self._session_factory() as session:
+            stmt = (
+                select(SourceDocument, StoredObject)
+                .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+                .where(
+                    SourceDocument.workspace_id == workspace_id,
+                    SourceDocument.owner_id == effective_owner,
+                )
+                .order_by(SourceDocument.created_at.desc())
+            )
+            rows = (await session.execute(stmt)).all()
+            return [self._to_source_record(src, obj) for src, obj in rows]
+
+    async def get_source(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+        owner_id: str | None,
+        *,
+        allow_demo: bool = True,
+    ) -> SourceRecord | None:
+        ws = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
+        if ws is None:
+            return None
+        effective_owner = RESERVED_DEMO_OWNER_ID if ws.is_demo else ws.owner_id
+        async with self._session_factory() as session:
+            stmt = (
+                select(SourceDocument, StoredObject)
+                .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+                .where(
+                    SourceDocument.id == source_id,
+                    SourceDocument.workspace_id == workspace_id,
+                    SourceDocument.owner_id == effective_owner,
+                )
+            )
+            row = (await session.execute(stmt)).one_or_none()
+            if row is None:
+                return None
+            return self._to_source_record(row[0], row[1])
+
+    async def get_source_by_id(self, source_id: UUID) -> SourceRecord | None:
+        async with self._session_factory() as session:
+            stmt = (
+                select(SourceDocument, StoredObject)
+                .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+                .where(SourceDocument.id == source_id)
+            )
+            row = (await session.execute(stmt)).one_or_none()
+            if row is None:
+                return None
+            return self._to_source_record(row[0], row[1])
+
+    async def update_source_progress(
+        self,
+        source_id: UUID,
+        *,
+        status: SourceStatus | None = None,
+        total_pages: int | None = None,
+        processed_pages: int | None = None,
+        extraction_summary: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        clear_error: bool = False,
+        retryable: bool | None = None,
+        touch_heartbeat: bool = True,
+    ) -> SourceRecord | None:
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(SourceDocument, StoredObject)
+                    .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+                    .where(SourceDocument.id == source_id)
+                )
+            ).one_or_none()
+            if row is None:
+                return None
+            src, obj = row
+            now = _utcnow()
+            if status is not None:
+                src.status = status
+            if total_pages is not None:
+                src.total_pages = total_pages
+            if processed_pages is not None:
+                src.processed_pages = processed_pages
+            if extraction_summary is not None:
+                src.extraction_summary = dict(extraction_summary)
+            if clear_error:
+                src.error_code = None
+                src.error_message = None
+            else:
+                if error_code is not None:
+                    src.error_code = error_code
+                if error_message is not None:
+                    src.error_message = error_message
+            if retryable is not None:
+                src.retryable = retryable
+            src.updated_at = now
+            if touch_heartbeat:
+                src.heartbeat_at = now
+            await session.commit()
+            await session.refresh(src)
+            return self._to_source_record(src, obj)
+
+    async def reset_source_for_retry(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+        owner_id: str,
+    ) -> SourceRecord | None:
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(SourceDocument, StoredObject)
+                    .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+                    .where(
+                        SourceDocument.id == source_id,
+                        SourceDocument.workspace_id == workspace_id,
+                        SourceDocument.owner_id == owner_id,
+                    )
+                    .with_for_update()
+                )
+            ).one_or_none()
+            if row is None:
+                await session.rollback()
+                return None
+            src, obj = row
+            if src.status != SourceStatus.FAILED or not src.retryable:
+                await session.rollback()
+                raise AppError(
+                    status_code=409,
+                    code="SOURCE_NOT_RETRYABLE",
+                    message="Only retryable failed sources can be retried.",
+                )
+            now = _utcnow()
+            src.status = SourceStatus.PENDING
+            src.total_pages = None
+            src.processed_pages = 0
+            src.extraction_summary = {}
+            src.error_code = None
+            src.error_message = None
+            src.retryable = False
+            src.updated_at = now
+            src.heartbeat_at = now
+            await session.commit()
+            await session.refresh(src)
+            return self._to_source_record(src, obj)
+
+    async def replace_source_chunks(
+        self,
+        source_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        chunks: list[ChunkCreate],
+    ) -> list[ChunkRecord]:
+        async with self._session_factory() as session:
+            await session.execute(
+                delete(Chunk).where(
+                    Chunk.source_id == source_id,
+                    Chunk.workspace_id == workspace_id,
+                    Chunk.owner_id == owner_id,
+                )
+            )
+            now = _utcnow()
+            orm_chunks = [
+                Chunk(
+                    id=uuid.uuid4(),
+                    workspace_id=workspace_id,
+                    source_id=source_id,
+                    owner_id=owner_id,
+                    ordinal=c.ordinal,
+                    text=c.text,
+                    section_heading=c.section_heading,
+                    content_type=c.content_type,
+                    page_start=c.page_start,
+                    page_end=c.page_end,
+                    page_segments_json=list(c.page_segments_json),
+                    extraction_method=c.extraction_method,
+                    embedding=None,
+                    content_sha256=c.content_sha256,
+                    created_at=now,
+                )
+                for c in chunks
+            ]
+            session.add_all(orm_chunks)
+            await session.commit()
+            return [self._to_chunk_record(c) for c in orm_chunks]
+
+    async def delete_source_chunks(self, source_id: UUID) -> None:
+        async with self._session_factory() as session:
+            await session.execute(delete(Chunk).where(Chunk.source_id == source_id))
+            await session.commit()
+
+    async def list_source_chunks(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+        owner_id: str | None,
+        *,
+        allow_demo: bool = True,
+    ) -> list[ChunkRecord]:
+        src = await self.get_source(workspace_id, source_id, owner_id, allow_demo=allow_demo)
+        if src is None:
+            return []
+        async with self._session_factory() as session:
+            stmt = (
+                select(Chunk)
+                .where(
+                    Chunk.source_id == source_id,
+                    Chunk.workspace_id == workspace_id,
+                    Chunk.owner_id == src.owner_id,
+                )
+                .order_by(Chunk.ordinal.asc())
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [self._to_chunk_record(c) for c in rows]
+
+    async def mark_source_deleting(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+        owner_id: str,
+    ) -> SourceRecord | None:
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(SourceDocument, StoredObject)
+                    .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+                    .where(
+                        SourceDocument.id == source_id,
+                        SourceDocument.workspace_id == workspace_id,
+                        SourceDocument.owner_id == owner_id,
+                    )
+                    .with_for_update()
+                )
+            ).one_or_none()
+            if row is None:
+                await session.rollback()
+                return None
+            src, obj = row
+            if src.status != SourceStatus.DELETING:
+                now = _utcnow()
+                src.status = SourceStatus.DELETING
+                src.updated_at = now
+                src.heartbeat_at = now
+                await session.commit()
+                await session.refresh(src)
+            else:
+                await session.rollback()
+            return self._to_source_record(src, obj)
+
+    async def finalize_source_deletion(self, source_id: UUID) -> DeletionResult | None:
+        async with self._session_factory() as session:
+            src = (
+                await session.execute(
+                    select(SourceDocument)
+                    .where(SourceDocument.id == source_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if src is None:
+                await session.rollback()
+                return None
+            obj = (
+                await session.execute(
+                    select(StoredObject)
+                    .where(StoredObject.id == src.stored_object_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+
+            await session.execute(delete(Chunk).where(Chunk.source_id == source_id))
+            await session.execute(
+                delete(SourceDocument).where(SourceDocument.id == source_id)
+            )
+
+            if obj is None:
+                await session.commit()
+                return None
+
+            obj.ref_count = max(0, obj.ref_count - 1)
+            obj.updated_at = _utcnow()
+            should_delete = obj.ref_count == 0
+            if should_delete:
+                obj.state = "deleting"
+            result = DeletionResult(
+                stored_object_id=obj.id,
+                object_key=obj.object_key,
+                should_delete_remote=should_delete,
+            )
+            await session.commit()
+            return result
+
+    async def reconcile_stale_sources(
+        self,
+        stale_before: datetime,
+    ) -> list[SourceRecord]:
+        async with self._session_factory() as session:
+            now = _utcnow()
+            stmt = (
+                select(SourceDocument, StoredObject)
+                .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+                .where(
+                    SourceDocument.status.in_((SourceStatus.PARSING, SourceStatus.INDEXING)),
+                    SourceDocument.heartbeat_at < stale_before,
+                )
+                .with_for_update()
+            )
+            rows = (await session.execute(stmt)).all()
+            updated: list[SourceRecord] = []
+            for src, obj in rows:
+                src.status = SourceStatus.FAILED
+                src.error_code = "INGESTION_STALE_TIMEOUT"
+                src.error_message = (
+                    "Document processing stalled without progress. Please retry."
+                )
+                src.retryable = True
+                src.updated_at = now
+                updated.append(self._to_source_record(src, obj))
+            await session.commit()
+            return updated
+
+    async def reconcile_interrupted_on_startup(
+        self,
+    ) -> tuple[list[SourceRecord], list[UUID]]:
+        async with self._session_factory() as session:
+            now = _utcnow()
+            stmt = (
+                select(SourceDocument, StoredObject)
+                .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
+                .where(
+                    SourceDocument.status.in_(
+                        (
+                            SourceStatus.PENDING,
+                            SourceStatus.PARSING,
+                            SourceStatus.INDEXING,
+                            SourceStatus.DELETING,
+                        )
+                    )
+                )
+                .with_for_update()
+            )
+            rows = (await session.execute(stmt)).all()
+            interrupted: list[SourceRecord] = []
+            deleting_ids: list[UUID] = []
+            for src, obj in rows:
+                if src.status == SourceStatus.DELETING:
+                    deleting_ids.append(src.id)
+                else:
+                    src.status = SourceStatus.FAILED
+                    src.error_code = "INGESTION_INTERRUPTED"
+                    src.error_message = (
+                        "Document processing was interrupted by a server restart. Please retry."
+                    )
+                    src.retryable = True
+                    src.updated_at = now
+                    interrupted.append(self._to_source_record(src, obj))
+            await session.commit()
+            return interrupted, deleting_ids
+
+    async def list_deleting_source_ids(self) -> list[UUID]:
+        async with self._session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(SourceDocument.id).where(
+                        SourceDocument.status == SourceStatus.DELETING
+                    )
+                )
+            ).scalars().all()
+            return list(rows)
+
+    async def seed_demo_workspace(
+        self,
+        *,
+        workspace_id: UUID,
+        workspace_name: str,
+        sources: list[DemoSeedSourceSpec],
+    ) -> WorkspaceRecord:
+        async with self._session_factory() as session:
+            now = _utcnow()
+            ws = (
+                await session.execute(
+                    select(Workspace).where(Workspace.id == workspace_id)
+                )
+            ).scalar_one_or_none()
+            if ws is None:
+                ws = Workspace(
+                    id=workspace_id,
+                    owner_id=RESERVED_DEMO_OWNER_ID,
+                    name=workspace_name,
+                    is_demo=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(ws)
+            else:
+                ws.name = workspace_name
+
+            for spec in sources:
+                obj = (
+                    await session.execute(
+                        select(StoredObject)
+                        .where(StoredObject.sha256 == spec.sha256)
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if obj is None:
+                    obj = StoredObject(
+                        id=uuid.uuid4(),
+                        sha256=spec.sha256,
+                        object_key=spec.object_key,
+                        size_bytes=spec.size_bytes,
+                        ref_count=0,
+                        state="ready",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    session.add(obj)
+                    await session.flush()
+
+                src = (
+                    await session.execute(
+                        select(SourceDocument).where(SourceDocument.id == spec.source_id)
+                    )
+                ).scalar_one_or_none()
+                if src is None:
+                    src = SourceDocument(
+                        id=spec.source_id,
+                        workspace_id=workspace_id,
+                        owner_id=RESERVED_DEMO_OWNER_ID,
+                        stored_object_id=obj.id,
+                        filename=spec.filename,
+                        doc_type=spec.doc_type,
+                        status=SourceStatus.READY,
+                        total_pages=spec.total_pages,
+                        processed_pages=spec.total_pages,
+                        retryable=False,
+                        extraction_summary=dict(spec.extraction_summary),
+                        created_at=now,
+                        updated_at=now,
+                        heartbeat_at=now,
+                    )
+                    session.add(src)
+                    obj.ref_count += 1
+
+                await session.execute(delete(Chunk).where(Chunk.source_id == spec.source_id))
+                session.add_all(
+                    [
+                        Chunk(
+                            id=uuid.uuid4(),
+                            workspace_id=workspace_id,
+                            source_id=spec.source_id,
+                            owner_id=RESERVED_DEMO_OWNER_ID,
+                            ordinal=c.ordinal,
+                            text=c.text,
+                            section_heading=c.section_heading,
+                            content_type=c.content_type,
+                            page_start=c.page_start,
+                            page_end=c.page_end,
+                            page_segments_json=list(c.page_segments_json),
+                            extraction_method=c.extraction_method,
+                            embedding=None,
+                            content_sha256=c.content_sha256,
+                            created_at=now,
+                        )
+                        for c in spec.chunks
+                    ]
+                )
+
+            await session.commit()
+            src_count, used_bytes = await self._workspace_stats(session, workspace_id)
+            return WorkspaceRecord(
+                id=ws.id,
+                owner_id=ws.owner_id,
+                name=ws.name,
+                is_demo=ws.is_demo,
+                source_count=src_count,
+                storage_used_bytes=used_bytes,
+                created_at=ws.created_at,
+                updated_at=ws.updated_at,
+            )
