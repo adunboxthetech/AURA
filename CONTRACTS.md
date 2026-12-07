@@ -162,7 +162,7 @@ All queries still include explicit workspace/owner predicates; indexes are not a
 
 ## 2. Authentication and authorization
 
-- Neon Auth owns sign-up/sign-in/session lifecycle. The frontend uses Neon Auth's supported client/API; it does not collect or store passwords itself.
+- Neon Auth owns sign-up/sign-in/session lifecycle. The frontend authenticates directly against Neon Auth's configured endpoints/SDK and never persists passwords or sends passwords to FastAPI.
 - Protected API requests use `Authorization: Bearer <Neon Auth access token>`. Backend validates signature from configured JWKS, issuer, audience, and expiry; `owner_id` is the verified `sub`. Reject a validly signed token whose `sub` equals reserved `__demo__` with `401 INVALID_AUTH_SUBJECT`. Verify the exact token/JWKS integration against current Neon Auth docs during implementation. Missing/invalid token returns `401`.
 - Every workspace/source/chunk/conversation/message/audit/file query includes owner scope. Child resource IDs alone never authorize access. Cross-owner access returns `404` to avoid existence disclosure.
 - Demo endpoints allow read-only access to seeded `is_demo=true`, `owner_id='__demo__'` workspace. No upload, mutation, delete, persisted chat, or audit creation is allowed there. Demo Q&A is nonpersistent and IP-rate-limited. Read-only demo audit GET endpoints may return pre-seeded audit results. `GET /api/demo/session` returns the demo workspace metadata.
@@ -189,7 +189,7 @@ Base path `/api`. JSON uses `application/json`; upload uses `multipart/form-data
 
 - `GET /api/workspaces` → owned workspaces only; response `{"items":[Workspace]}`. Demo workspace is obtained from demo endpoint.
 - `POST /api/workspaces` body `{ "name":"string" }` → `201 Workspace`.
-- `GET /api/workspaces/{workspace_id}` → `200 Workspace`.
+- `GET /api/workspaces/{workspace_id}` → `200 Workspace`; owner-scoped, allowing unauthenticated read access only for the seeded `is_demo=true` workspace.
 - `PATCH /api/workspaces/{workspace_id}` body `{ "name":"string" }` → `200 Workspace`.
 - `DELETE /api/workspaces/{workspace_id}` → `204`; cascades user rows and decrements object refs; demo workspace deletion is forbidden (`403`).
 
@@ -215,7 +215,7 @@ Base path `/api`. JSON uses `application/json`; upload uses `multipart/form-data
 - `GET /api/workspaces/{workspace_id}/conversations/{conversation_id}/messages?limit=50&before=<datetime>` → `200 {"items":[Message],"next_before":"datetime|null"}`.
 - `DELETE /api/workspaces/{workspace_id}/conversations/{conversation_id}/messages/{message_id}` → `204`, owner only. Only user messages may be individually removed; assistant messages are retained for citation integrity.
 
-`Conversation = {"id":"uuid","workspace_id":"uuid","title":"string","created_at":"datetime","updated_at":"datetime"}`. `Message = {"id":"uuid","conversation_id":"uuid","role":"user|assistant","content":"string","citations_json":[],"retrieval_trace_json":[],"abstained":false,"created_at":"datetime"}`. Demo chat is not persisted.
+`Conversation = {"id":"uuid","workspace_id":"uuid","title":"string","created_at":"datetime","updated_at":"datetime"}`. `Message = {"id":"uuid","conversation_id":"uuid","role":"user|assistant","content":"string","citations_json":[],"retrieval_trace_json":[],"abstained":false,"created_at":"datetime"}` (`Message` may also include optional `"abstention_reason":"string|null"`, `"original_question":"string|null"`, and `"rewritten_question":"string|null"`). Demo chat is not persisted.
 
 ### Q&A SSE
 
@@ -236,10 +236,10 @@ Base path `/api`. JSON uses `application/json`; upload uses `multipart/form-data
 ```
 
 Syllabus source must be ready and `doc_type=syllabus`; comparison IDs must be ready owned `notes` or `pyq` sources. Returns `202 {"audit_id":"uuid","status":"processing"}` for async work. Demo audit creation is forbidden (`403`).
-- `GET /api/workspaces/{workspace_id}/curriculum-audit/{audit_id}` → `200 Audit` when ready or failed; `202 {"id":"uuid","status":"processing"}` while processing. On the seeded demo workspace, return only pre-seeded audit rows with `owner_id='__demo__'`.
+- `GET /api/workspaces/{workspace_id}/curriculum-audit/{audit_id}` → `200 Audit` when ready or failed; `202 {"id":"uuid","status":"processing"}` (or the `Audit` payload with `"status":"processing"` and `"topics":[]`) while processing. On the seeded demo workspace, return only pre-seeded audit rows with `owner_id='__demo__'`.
 - `GET /api/workspaces/{workspace_id}/curriculum-audits` → `200 {"items":[AuditSummary]}` for owned workspaces and the seeded demo workspace; demo results are pre-seeded and read-only.
 
-`Audit = {"id":"uuid","workspace_id":"uuid","syllabus_source_id":"uuid","comparison_source_ids":["uuid"],"status":"processing|ready|failed","topics":[{"module":"string|null","topic":"string","status":"covered|weak|missing","coverage_score":0.0,"citations":[{"source_id":"uuid","source_name":"string","doc_type":"notes|pyq","page_start":1,"page_end":1,"chunk_id":"uuid","excerpt":"string"}]}],"error_code":"string|null","error_message":"string|null","created_at":"datetime","updated_at":"datetime"}`. `AuditSummary = {"id":"uuid","workspace_id":"uuid","syllabus_source_id":"uuid","status":"processing|ready|failed","topic_count":0,"error_code":"string|null","created_at":"datetime","updated_at":"datetime"}`. `topics` is empty while processing or failed. `coverage_score` is an experimental score, not a calibrated probability. `missing` topics have an empty citation array.
+`Audit = {"id":"uuid","workspace_id":"uuid","syllabus_source_id":"uuid","comparison_source_ids":["uuid"],"status":"processing|ready|failed","topics":[{"module":"string|null","topic":"string","status":"covered|weak|missing","coverage_score":0.0,"citations":[{"source_id":"uuid","source_name":"string","doc_type":"notes|pyq","page_start":1,"page_end":1,"chunk_id":"uuid","excerpt":"string","extraction_method":"embedded|ocr"}]}],"error_code":"string|null","error_message":"string|null","created_at":"datetime","updated_at":"datetime"}`. `AuditSummary = {"id":"uuid","workspace_id":"uuid","syllabus_source_id":"uuid","status":"processing|ready|failed","topic_count":0,"error_code":"string|null","created_at":"datetime","updated_at":"datetime"}`. `topics` is empty while processing or failed. `coverage_score` is an experimental score, not a calibrated probability. `missing` topics have an empty citation array. `Audit.topics[].citations[].extraction_method` is optional.
 
 ## 4. SSE event contract
 
@@ -266,10 +266,11 @@ Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `r
 | `APP_ENV` | `development` | Runtime environment |
 | `API_HOST` | `0.0.0.0` | Bind address |
 | `PORT` | `8000` | Container port |
-| `FRONTEND_ORIGINS` | local + placeholder Vercel origin | Allowed CORS origins |
+| `FRONTEND_ORIGINS` | `http://localhost:3000,http://localhost:5173,https://your-app.vercel.app` | Allowed CORS origins |
 | `CORS_EXPOSE_HEADERS` | `Accept-Ranges, Content-Range, Content-Length, ETag, Retry-After` | Response headers readable by cross-origin frontend |
 | `VITE_API_BASE_URL` | `http://localhost:8000/api` | Public frontend API base URL |
 | `VITE_NEON_AUTH_URL` | placeholder | Public Neon Auth endpoint for frontend SDK |
+| `VITE_OFFLINE_DEMO_MODE` | `true` | Frontend fixture-only demo toggle (no backend calls when true) |
 | `OFFLINE_DEMO_MODE` | `false` | Fixture-only mode; no external calls |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 | `DATABASE_URL` | placeholder asyncpg URL | Neon Postgres connection string |

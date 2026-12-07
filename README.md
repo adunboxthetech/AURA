@@ -20,4 +20,4 @@ Vercel Hobby hosts the React/Vite frontend. Neon Free provides Postgres (`pgvect
 - [Development plan](docs/DEVELOPMENT_PLAN.md)
 - [Environment placeholders](.env.example)
 
-This repository is a specification and handoff package; it is not an implemented application yet.
+The React/Vite frontend (including offline demo mode) is implemented in `frontend/`; backend phases are built incrementally per `docs/DEVELOPMENT_PLAN.md`.

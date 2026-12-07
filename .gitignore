@@ -9,3 +9,6 @@ __pycache__/
 node_modules/
 dist/
 .vercel/
+
+*.egg-info/
+.ruff_cache/

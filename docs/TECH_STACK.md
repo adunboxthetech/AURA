@@ -5,8 +5,8 @@
 | Layer | Choice | Purpose |
 |---|---|---|
 | Frontend | React + TypeScript + Vite, Vercel Hobby | Public student UI |
-| PDF viewer | `react-pdf` / PDF.js | Page navigation and text layer |
-| Chat rendering | `react-markdown`, `remark-math`, `rehype-katex` | Markdown, tables, formulas |
+| PDF viewer | `pdfjs-dist` (PDF.js) | Page navigation and text layer |
+| Chat rendering | `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex` | Markdown, tables, formulas |
 | Auth | Neon Auth / Managed Better Auth | Accounts and auth tokens; read-only demo path is separate |
 | API | Python + FastAPI in Docker | REST, SSE, async ingestion |
 | Database | Neon Postgres Free, async SQLAlchemy 2.x + `asyncpg` | Metadata, conversations, chunks, `pgvector`, `tsvector` |

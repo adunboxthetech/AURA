@@ -3,9 +3,10 @@
 ## Deployment
 
 ```text
-Browser ── Vercel Hobby: React + Vite
-  ├─ left: workspaces, PDF dropzone/status, Chat, Curriculum Audit, inspector
-  └─ right: react-pdf/PDF.js viewer
+Browser ── Vercel Hobby: React + Vite (Spaces Home gallery + 3-panel floating studio)
+  ├─ left: collapsible Sources rail (workspaces, PDF dropzone/status, selected sources)
+  ├─ center: Chat (streamed answers, Retrieval Inspector) & Curriculum Audit
+  └─ right: PDF.js (pdfjs-dist) viewer
        │ HTTPS / SSE / CORS
        ▼
 FastAPI Docker API (Azure Container Apps → later Render Free)
@@ -33,7 +34,7 @@ All persistent application data stays in Neon from day one. Moving the stateless
 ├── backend/Dockerfile
 ├── backend/app/{api,core,db,repositories,storage,documents,embeddings,retrieval,providers,services}/
 ├── backend/tests/
-├── frontend/src/{api,components,pages,types}/
+├── frontend/src/{api,assets,components,pages,types,utils}/
 ├── evaluation/
 └── demo-fixtures/
 ```
