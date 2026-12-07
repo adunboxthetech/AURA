@@ -719,6 +719,25 @@ class InMemoryPhase1Store:
                 if src["status"] == SourceStatus.DELETING
             ]
 
+    async def reconcile_orphaned_stored_objects(self) -> list[DeletionResult]:
+        async with self._lock:
+            now = _utcnow()
+            results: list[DeletionResult] = []
+            for obj in self._stored_objects.values():
+                if obj["state"] in ("uploading", "deleting") and obj["ref_count"] == 0:
+                    obj["state"] = "deleting"
+                    obj["updated_at"] = now
+                    results.append(
+                        DeletionResult(
+                            stored_object_id=obj["id"],
+                            object_key=obj["object_key"],
+                            should_delete_remote=True,
+                        )
+                    )
+            if results:
+                self._object_cond.notify_all()
+            return results
+
     async def seed_demo_workspace(
         self,
         *,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from datetime import UTC, datetime, timedelta
@@ -222,3 +223,47 @@ async def test_startup_reconciliation_marks_interrupted_and_cleans_deleting() ->
 
     assert await store.get_source_by_id(s_deleting) is None
     assert not await storage.has_object(f"objects/{'d' * 2}/{'d' * 64}.pdf")
+
+
+async def test_startup_reconciliation_cleans_orphaned_uploading_objects_for_reupload() -> None:
+    app, headers, store, storage, _ = _setup_app()
+    pdf = _valid_pdf("Orphaned upload recovery test document with enough text.")
+    sha256 = hashlib.sha256(pdf).hexdigest()
+    object_key = f"objects/{sha256[:2]}/{sha256}.pdf"
+
+    # Simulate a crash mid-upload: bytes landed in object storage and row is stuck in 'uploading' with ref_count=0
+    await storage.put_object(object_key, pdf)
+    acquired = await store.acquire_or_create_stored_object(
+        sha256=sha256,
+        size_bytes=len(pdf),
+        object_key=object_key,
+    )
+    assert acquired.already_existed is False
+    assert acquired.stored_object.state == "uploading"
+    assert acquired.stored_object.ref_count == 0
+
+    interrupted_count, cleaned_count = await run_startup_reconciliation(store, storage)
+    assert interrupted_count == 0
+    assert cleaned_count == 1
+    assert await store.get_stored_object(acquired.stored_object.id) is None
+    assert not await storage.has_object(object_key)
+
+    # Same PDF digest can now be uploaded cleanly without hanging on 'uploading'
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        ws_id = (
+            await client.post("/api/workspaces", json={"name": "Recovery"}, headers=headers)
+        ).json()["id"]
+        res = await client.post(
+            f"/api/workspaces/{ws_id}/sources",
+            headers=headers,
+            files={"file": ("recovered.pdf", pdf, "application/pdf")},
+        )
+        assert res.status_code == 202
+        src_id = UUID(res.json()["id"])
+        status_res = await client.get(
+            f"/api/workspaces/{ws_id}/sources/{src_id}", headers=headers
+        )
+        assert status_res.status_code == 200
+        assert status_res.json()["status"] == "ready"
+        assert await storage.has_object(object_key)

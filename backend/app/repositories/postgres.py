@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -282,19 +283,18 @@ class PostgresPhase1Store:
                 await session.rollback()
                 return None
 
-            ref_rows = (
+            deleted_object_ids = (
                 await session.execute(
-                    select(
-                        SourceDocument.stored_object_id,
-                        func.count(SourceDocument.id),
-                    )
+                    delete(SourceDocument)
                     .where(
                         SourceDocument.workspace_id == workspace_id,
                         SourceDocument.owner_id == owner_id,
                     )
-                    .group_by(SourceDocument.stored_object_id)
+                    .returning(SourceDocument.stored_object_id)
                 )
-            ).all()
+            ).scalars().all()
+
+            ref_counts = Counter(deleted_object_ids)
 
             await session.execute(
                 delete(Workspace).where(
@@ -306,7 +306,7 @@ class PostgresPhase1Store:
 
             deletions: list[DeletionResult] = []
             now = _utcnow()
-            for obj_id, dec in ref_rows:
+            for obj_id, dec in ref_counts.items():
                 obj = (
                     await session.execute(
                         select(StoredObject)
@@ -1000,6 +1000,33 @@ class PostgresPhase1Store:
                 )
             ).scalars().all()
             return list(rows)
+
+    async def reconcile_orphaned_stored_objects(self) -> list[DeletionResult]:
+        async with self._session_factory() as session:
+            now = _utcnow()
+            objs = (
+                await session.execute(
+                    select(StoredObject)
+                    .where(
+                        StoredObject.state.in_(("uploading", "deleting")),
+                        StoredObject.ref_count == 0,
+                    )
+                    .with_for_update()
+                )
+            ).scalars().all()
+            results: list[DeletionResult] = []
+            for obj in objs:
+                obj.state = "deleting"
+                obj.updated_at = now
+                results.append(
+                    DeletionResult(
+                        stored_object_id=obj.id,
+                        object_key=obj.object_key,
+                        should_delete_remote=True,
+                    )
+                )
+            await session.commit()
+            return results
 
     async def seed_demo_workspace(
         self,

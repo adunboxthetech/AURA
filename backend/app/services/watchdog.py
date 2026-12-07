@@ -47,14 +47,34 @@ async def run_watchdog_once(
     return len(stalled), cleaned
 
 
+async def _finish_orphaned_objects(
+    store: Phase1Store,
+    object_storage: ObjectStorage,
+) -> int:
+    orphaned = await store.reconcile_orphaned_stored_objects()
+    cleaned = 0
+    for res in orphaned:
+        try:
+            if res.should_delete_remote:
+                await object_storage.delete_object(res.object_key)
+                await store.delete_stored_object_row(res.stored_object_id)
+            cleaned += 1
+        except Exception:
+            logger.exception(
+                "Failed cleaning orphaned stored_object_id=%s", res.stored_object_id
+            )
+    return cleaned
+
+
 async def run_startup_reconciliation(
     store: Phase1Store,
     object_storage: ObjectStorage,
 ) -> tuple[int, int]:
-    """Mark in-process BackgroundTasks interrupted by restart as retryable failed and clean deletions."""
+    """Mark interrupted BackgroundTasks as retryable failed and clean deleting/orphaned state."""
     interrupted, deleting_ids = await store.reconcile_interrupted_on_startup()
     cleaned = await _finish_deleting_sources(store, object_storage, deleting_ids)
-    return len(interrupted), cleaned
+    orphans_cleaned = await _finish_orphaned_objects(store, object_storage)
+    return len(interrupted), cleaned + orphans_cleaned
 
 
 async def watchdog_loop(

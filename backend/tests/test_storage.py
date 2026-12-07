@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import io
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 from botocore.exceptions import ClientError
 
+from app.core.config import Settings
 from app.core.errors import AppError
 from app.storage.offline import OfflineNoopStorageAdapter
 from app.storage.s3_adapter import S3CompatibleStorageAdapter
@@ -106,3 +108,33 @@ async def test_offline_storage_adapter_blocks_writes_without_cloud_calls() -> No
         await adapter.put_object("any-key", b"%PDF-1.7")
     assert exc.value.status_code == 503
     assert exc.value.code == "OFFLINE_DEMO_MODE"
+
+
+def test_s3_adapter_from_settings_configures_neon_checksum_and_s3v4() -> None:
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        offline_demo_mode=False,
+        database_url="postgresql+asyncpg://user:pass@ep-test.aws.neon.tech/neondb?sslmode=require",
+        neon_auth_issuer="https://ep-test.aws.neon.tech",
+        neon_auth_audience="https://ep-test.aws.neon.tech",
+        neon_auth_jwks_url="https://ep-test.aws.neon.tech/neondb/auth/.well-known/jwks.json",
+        object_storage_endpoint="https://s3.us-east-1.amazonaws.com",
+        object_storage_region="auto",
+        object_storage_bucket="coursework-pdfs",
+        object_storage_access_key_id="key-id-123",
+        object_storage_secret_access_key="secret-key-123",
+        object_storage_addressing_style="path",
+    )
+
+    mock_client = MagicMock()
+    with patch("app.storage.s3_adapter.boto3.client", return_value=mock_client) as boto_mock:
+        adapter = S3CompatibleStorageAdapter.from_settings(settings)
+
+    assert adapter._client is mock_client
+    boto_mock.assert_called_once()
+    _, kwargs = boto_mock.call_args
+    cfg = kwargs["config"]
+    assert cfg.signature_version == "s3v4"
+    assert cfg.s3 == {"addressing_style": "path"}
+    assert cfg.request_checksum_calculation == "when_required"
+    assert cfg.response_checksum_validation == "when_required"

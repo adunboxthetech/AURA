@@ -79,28 +79,13 @@ def preflight_pdf_bytes(data: bytes, *, max_pages: int) -> int:
         doc.close()
 
 
-def _render_page_png(page: fitz.Page, *, render_dpi: int, max_pixels: int) -> bytes:
-    zoom = render_dpi / 72.0
-    rect = page.rect
-    width = max(1.0, float(rect.width))
-    height = max(1.0, float(rect.height))
-    projected_pixels = (width * zoom) * (height * zoom)
-    if projected_pixels > max_pixels:
-        zoom = math.sqrt(max_pixels / (width * height))
-    matrix = fitz.Matrix(zoom, zoom)
-    pixmap = page.get_pixmap(matrix=matrix, alpha=False)
-    return pixmap.tobytes("png")
-
-
-async def extract_pdf_pages(
+def _extract_embedded_pass(
     data: bytes,
     *,
-    settings: Settings,
-    ocr_engine: OcrEngine,
-    ocr_semaphore: asyncio.Semaphore,
-    on_page_done: Callable[[int, int, int, int], Awaitable[None]] | None = None,
-) -> ExtractedDocument:
-    """Extract per-page text with PyMuPDF and bounded sequential Tesseract OCR."""
+    max_pages: int,
+    ocr_min_text_chars: int,
+) -> tuple[int, list[str], list[bool], int]:
+    """Thread-confined PyMuPDF pass extracting embedded text and counting OCR pages."""
     if not data or not data.startswith(b"%PDF-"):
         raise InvalidPdfError("Uploaded file is not a valid PDF document.")
 
@@ -115,68 +100,111 @@ async def extract_pdf_pages(
         total_pages = int(doc.page_count)
         if total_pages < 1:
             raise InvalidPdfError("PDF document contains no pages.")
-        if total_pages > settings.max_pdf_pages:
-            raise PdfPageLimitExceededError(
-                page_count=total_pages, max_pages=settings.max_pdf_pages
-            )
+        if total_pages > max_pages:
+            raise PdfPageLimitExceededError(page_count=total_pages, max_pages=max_pages)
 
-        # First pass: fast embedded text extraction and OCR preflight count
         embedded_texts: list[str] = []
         needs_ocr: list[bool] = []
         ocr_required_count = 0
         for idx in range(total_pages):
             raw_text = str(doc[idx].get_text("text") or "")
             embedded_texts.append(raw_text)
-            page_needs_ocr = len(raw_text.strip()) < settings.ocr_min_text_chars
+            page_needs_ocr = len(raw_text.strip()) < ocr_min_text_chars
             needs_ocr.append(page_needs_ocr)
             if page_needs_ocr:
                 ocr_required_count += 1
 
-        if ocr_required_count > settings.max_ocr_pages:
-            raise OcrPageLimitExceededError(
-                ocr_pages=ocr_required_count, max_ocr_pages=settings.max_ocr_pages
-            )
-
-        pages: list[ExtractedPage] = []
-        embedded_done = 0
-        ocr_done = 0
-
-        for idx in range(total_pages):
-            page_number = idx + 1
-            if not needs_ocr[idx]:
-                text = embedded_texts[idx].strip()
-                method = ExtractionMethod.EMBEDDED
-                embedded_done += 1
-            else:
-                async with ocr_semaphore:
-                    png_bytes = _render_page_png(
-                        doc[idx],
-                        render_dpi=settings.ocr_render_dpi,
-                        max_pixels=settings.ocr_max_page_pixels,
-                    )
-                    recognized = await ocr_engine.recognize(
-                        png_bytes,
-                        timeout_seconds=settings.ocr_page_timeout_seconds,
-                    )
-                text = recognized.strip() or embedded_texts[idx].strip()
-                method = ExtractionMethod.OCR
-                ocr_done += 1
-
-            pages.append(
-                ExtractedPage(
-                    page_number=page_number,
-                    text=text,
-                    extraction_method=method,
-                )
-            )
-            if on_page_done is not None:
-                await on_page_done(page_number, total_pages, embedded_done, ocr_done)
-
-        return ExtractedDocument(
-            total_pages=total_pages,
-            embedded_pages=embedded_done,
-            ocr_pages=ocr_done,
-            pages=pages,
-        )
+        return total_pages, embedded_texts, needs_ocr, ocr_required_count
     finally:
         doc.close()
+
+
+def _render_single_page_png(
+    data: bytes,
+    *,
+    page_index: int,
+    render_dpi: int,
+    max_pixels: int,
+) -> bytes:
+    """Thread-confined PyMuPDF render of a single page to PNG bytes."""
+    doc = fitz.open(stream=data, filetype="pdf")
+    try:
+        page = doc[page_index]
+        zoom = render_dpi / 72.0
+        rect = page.rect
+        width = max(1.0, float(rect.width))
+        height = max(1.0, float(rect.height))
+        projected_pixels = (width * zoom) * (height * zoom)
+        if projected_pixels > max_pixels:
+            zoom = math.sqrt(max_pixels / (width * height))
+        matrix = fitz.Matrix(zoom, zoom)
+        pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+        return pixmap.tobytes("png")
+    finally:
+        doc.close()
+
+
+async def extract_pdf_pages(
+    data: bytes,
+    *,
+    settings: Settings,
+    ocr_engine: OcrEngine,
+    ocr_semaphore: asyncio.Semaphore,
+    on_page_done: Callable[[int, int, int, int], Awaitable[None]] | None = None,
+) -> ExtractedDocument:
+    """Extract per-page text with PyMuPDF and bounded sequential Tesseract OCR."""
+    total_pages, embedded_texts, needs_ocr, ocr_required_count = await asyncio.to_thread(
+        _extract_embedded_pass,
+        data,
+        max_pages=settings.max_pdf_pages,
+        ocr_min_text_chars=settings.ocr_min_text_chars,
+    )
+
+    if ocr_required_count > settings.max_ocr_pages:
+        raise OcrPageLimitExceededError(
+            ocr_pages=ocr_required_count, max_ocr_pages=settings.max_ocr_pages
+        )
+
+    pages: list[ExtractedPage] = []
+    embedded_done = 0
+    ocr_done = 0
+
+    for idx in range(total_pages):
+        page_number = idx + 1
+        if not needs_ocr[idx]:
+            text = embedded_texts[idx].strip()
+            method = ExtractionMethod.EMBEDDED
+            embedded_done += 1
+        else:
+            async with ocr_semaphore:
+                png_bytes = await asyncio.to_thread(
+                    _render_single_page_png,
+                    data,
+                    page_index=idx,
+                    render_dpi=settings.ocr_render_dpi,
+                    max_pixels=settings.ocr_max_page_pixels,
+                )
+                recognized = await ocr_engine.recognize(
+                    png_bytes,
+                    timeout_seconds=settings.ocr_page_timeout_seconds,
+                )
+            text = recognized.strip() or embedded_texts[idx].strip()
+            method = ExtractionMethod.OCR
+            ocr_done += 1
+
+        pages.append(
+            ExtractedPage(
+                page_number=page_number,
+                text=text,
+                extraction_method=method,
+            )
+        )
+        if on_page_done is not None:
+            await on_page_done(page_number, total_pages, embedded_done, ocr_done)
+
+    return ExtractedDocument(
+        total_pages=total_pages,
+        embedded_pages=embedded_done,
+        ocr_pages=ocr_done,
+        pages=pages,
+    )

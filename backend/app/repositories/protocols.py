@@ -268,6 +268,8 @@ class Phase1Store(Protocol):
 
     async def list_deleting_source_ids(self) -> list[UUID]: ...
 
+    async def reconcile_orphaned_stored_objects(self) -> list[DeletionResult]: ...
+
     async def seed_demo_workspace(
         self,
         *,

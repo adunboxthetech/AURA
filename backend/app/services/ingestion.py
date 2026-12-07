@@ -152,7 +152,11 @@ class IngestionService:
         sha256 = hasher.hexdigest()
 
         try:
-            preflight_pdf_bytes(pdf_bytes, max_pages=self._settings.max_pdf_pages)
+            await asyncio.to_thread(
+                preflight_pdf_bytes,
+                pdf_bytes,
+                max_pages=self._settings.max_pdf_pages,
+            )
         except InvalidPdfError as exc:
             raise AppError(
                 status_code=422,

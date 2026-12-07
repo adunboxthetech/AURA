@@ -43,6 +43,8 @@ class S3CompatibleStorageAdapter:
                 config=BotoConfig(
                     signature_version="s3v4",
                     s3={"addressing_style": addressing_style},
+                    request_checksum_calculation="when_required",
+                    response_checksum_validation="when_required",
                 ),
             )
 
