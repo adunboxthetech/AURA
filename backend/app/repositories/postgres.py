@@ -4,26 +4,47 @@ import asyncio
 import time
 import uuid
 from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy import (
+    Select,
+    and_,
+    cast,
+    column,
+    delete,
+    func,
+    literal_column,
+    or_,
+    select,
+    text,
+    update,
+    values,
+)
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import RESERVED_DEMO_OWNER_ID
+from app.core.config import RESERVED_DEMO_OWNER_ID, SCHEMA_EMBEDDING_DIMENSIONS
 from app.core.errors import AppError
 from app.db.models import Chunk, DocType, SourceDocument, SourceStatus, StoredObject, Workspace
 from app.repositories.protocols import (
+    DEMO_REINDEX_REQUIRED_MESSAGE,
+    REINDEX_REQUIRED_CODE,
+    REINDEX_REQUIRED_MESSAGE,
     AcquiredObjectResult,
+    ChunkCandidate,
     ChunkCreate,
     ChunkRecord,
     DeletionResult,
     DemoSeedSourceSpec,
+    SourceAbortedError,
     SourceRecord,
     StoredObjectRecord,
     UserQuotaSnapshot,
     WorkspaceRecord,
+    filter_ready_source_selection,
 )
 
 
@@ -65,6 +86,7 @@ class PostgresPhase1Store:
             filename=src.filename,
             doc_type=src.doc_type,
             status=src.status,
+            ingestion_attempt=src.ingestion_attempt,
             total_pages=src.total_pages,
             processed_pages=src.processed_pages,
             size_bytes=obj.size_bytes,
@@ -96,6 +118,7 @@ class PostgresPhase1Store:
             extraction_method=chunk.extraction_method,
             content_sha256=chunk.content_sha256,
             created_at=chunk.created_at,
+            embedding=list(map(float, chunk.embedding)) if chunk.embedding is not None else None,
         )
 
     async def _workspace_stats(
@@ -683,11 +706,56 @@ class PostgresPhase1Store:
                 return None
             return self._to_source_record(row[0], row[1])
 
+    @staticmethod
+    def _attempt_conditions(
+        source_id: UUID, expected_attempt: int, expected_status: SourceStatus | None
+    ):
+        conditions = [
+            SourceDocument.id == source_id,
+            SourceDocument.ingestion_attempt == expected_attempt,
+            SourceDocument.status != SourceStatus.DELETING,
+        ]
+        if expected_status is not None:
+            conditions.append(SourceDocument.status == expected_status)
+        return conditions
+
+    async def _lock_source_for_attempt(
+        self,
+        session: AsyncSession,
+        source_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        expected_attempt: int,
+        expected_status: SourceStatus | None,
+    ) -> None:
+        # The row lock serializes chunk writes with a retry, stale transition or deletion.
+        source = await session.scalar(
+            select(SourceDocument.id)
+            .where(
+                *self._attempt_conditions(source_id, expected_attempt, expected_status),
+                SourceDocument.workspace_id == workspace_id,
+                SourceDocument.owner_id == owner_id,
+            )
+            .with_for_update()
+        )
+        if source is None:
+            raise SourceAbortedError()
+
+    @staticmethod
+    def _chunk_scope(source_id: UUID, workspace_id: UUID, owner_id: str):
+        return (
+            Chunk.source_id == source_id,
+            Chunk.workspace_id == workspace_id,
+            Chunk.owner_id == owner_id,
+        )
+
     async def update_source_progress(
         self,
         source_id: UUID,
         *,
+        expected_attempt: int,
         status: SourceStatus | None = None,
+        expected_status: SourceStatus | None = None,
         total_pages: int | None = None,
         processed_pages: int | None = None,
         extraction_summary: dict[str, Any] | None = None,
@@ -696,18 +764,22 @@ class PostgresPhase1Store:
         clear_error: bool = False,
         retryable: bool | None = None,
         touch_heartbeat: bool = True,
-    ) -> SourceRecord | None:
+        start_new_attempt: bool = False,
+    ) -> SourceRecord:
         async with self._session_factory() as session:
             row = (
                 await session.execute(
                     select(SourceDocument, StoredObject)
                     .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
-                    .where(SourceDocument.id == source_id)
+                    .where(*self._attempt_conditions(source_id, expected_attempt, expected_status))
+                    .with_for_update(of=SourceDocument)
                 )
             ).one_or_none()
             if row is None:
-                return None
+                raise SourceAbortedError()
             src, obj = row
+            if start_new_attempt:
+                src.ingestion_attempt += 1
             now = _utcnow()
             if status is not None:
                 src.status = status
@@ -730,9 +802,9 @@ class PostgresPhase1Store:
             src.updated_at = now
             if touch_heartbeat:
                 src.heartbeat_at = now
+            record = self._to_source_record(src, obj)
             await session.commit()
-            await session.refresh(src)
-            return self._to_source_record(src, obj)
+            return record
 
     async def reset_source_for_retry(
         self,
@@ -766,6 +838,7 @@ class PostgresPhase1Store:
                 )
             now = _utcnow()
             src.status = SourceStatus.PENDING
+            src.ingestion_attempt += 1
             src.total_pages = None
             src.processed_pages = 0
             src.extraction_summary = {}
@@ -784,15 +857,17 @@ class PostgresPhase1Store:
         workspace_id: UUID,
         owner_id: str,
         chunks: list[ChunkCreate],
+        *,
+        expected_attempt: int,
+        expected_status: SourceStatus | None = None,
     ) -> list[ChunkRecord]:
         async with self._session_factory() as session:
-            await session.execute(
-                delete(Chunk).where(
-                    Chunk.source_id == source_id,
-                    Chunk.workspace_id == workspace_id,
-                    Chunk.owner_id == owner_id,
-                )
+            await self._lock_source_for_attempt(
+                session, source_id, workspace_id, owner_id, expected_attempt, expected_status
             )
+            await session.execute(delete(Chunk).where(*self._chunk_scope(
+                source_id, workspace_id, owner_id
+            )))
             now = _utcnow()
             orm_chunks = [
                 Chunk(
@@ -808,7 +883,7 @@ class PostgresPhase1Store:
                     page_end=c.page_end,
                     page_segments_json=list(c.page_segments_json),
                     extraction_method=c.extraction_method,
-                    embedding=None,
+                    embedding=c.embedding,
                     content_sha256=c.content_sha256,
                     created_at=now,
                 )
@@ -818,10 +893,22 @@ class PostgresPhase1Store:
             await session.commit()
             return [self._to_chunk_record(c) for c in orm_chunks]
 
-    async def delete_source_chunks(self, source_id: UUID) -> None:
-        async with self._session_factory() as session:
-            await session.execute(delete(Chunk).where(Chunk.source_id == source_id))
-            await session.commit()
+    async def delete_source_chunks(
+        self,
+        source_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        *,
+        expected_attempt: int,
+        expected_status: SourceStatus,
+    ) -> None:
+        async with self._session_factory.begin() as session:
+            await self._lock_source_for_attempt(
+                session, source_id, workspace_id, owner_id, expected_attempt, expected_status
+            )
+            await session.execute(delete(Chunk).where(*self._chunk_scope(
+                source_id, workspace_id, owner_id
+            )))
 
     async def list_source_chunks(
         self,
@@ -846,6 +933,208 @@ class PostgresPhase1Store:
             )
             rows = (await session.execute(stmt)).scalars().all()
             return [self._to_chunk_record(c) for c in rows]
+
+    async def list_chunks_for_indexing(
+        self, source_id: UUID, workspace_id: UUID, owner_id: str
+    ) -> list[ChunkRecord]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(Chunk)
+                .where(*self._chunk_scope(source_id, workspace_id, owner_id))
+                .order_by(Chunk.ordinal)
+            )
+            rows = (await session.scalars(stmt)).all()
+            return [self._to_chunk_record(chunk) for chunk in rows]
+
+    async def update_chunk_embeddings(
+        self,
+        source_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        embeddings: list[tuple[UUID, list[float]]],
+        *,
+        expected_attempt: int,
+    ) -> int:
+        vectors = dict(embeddings)
+        async with self._session_factory.begin() as session:
+            await self._lock_source_for_attempt(
+                session, source_id, workspace_id, owner_id, expected_attempt, SourceStatus.INDEXING
+            )
+            if not vectors:
+                return 0
+            table = Chunk.__table__
+            batch = values(
+                column("chunk_id", table.c.id.type),
+                column("embedding", table.c.embedding.type),
+                name="batch",
+            ).data(list(vectors.items()))
+            stmt = (
+                update(table)
+                .where(*self._chunk_scope(source_id, workspace_id, owner_id), table.c.id == batch.c.chunk_id)
+                .values(embedding=cast(batch.c.embedding, table.c.embedding.type))
+                .returning(table.c.id)
+            )
+            return len((await session.scalars(stmt)).all())
+
+    async def count_unembedded_chunks(
+        self, source_id: UUID, workspace_id: UUID, owner_id: str
+    ) -> int:
+        async with self._session_factory() as session:
+            count = await session.scalar(
+                select(func.count()).select_from(Chunk).where(
+                    *self._chunk_scope(source_id, workspace_id, owner_id),
+                    or_(
+                        Chunk.embedding.is_(None),
+                        func.vector_dims(Chunk.embedding) != SCHEMA_EMBEDDING_DIMENSIONS,
+                    ),
+                )
+            )
+            return count or 0
+
+    async def resolve_ready_source_ids(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        selected_source_ids: Sequence[UUID] | None,
+        *,
+        allow_demo: bool = True,
+    ) -> list[UUID]:
+        workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
+        if workspace is None:
+            raise AppError(
+                status_code=404, code="WORKSPACE_NOT_FOUND", message="Workspace was not found."
+            )
+        stmt = (
+            select(SourceDocument.id, SourceDocument.status)
+            .where(
+                SourceDocument.workspace_id == workspace_id,
+                SourceDocument.owner_id == workspace.owner_id,
+            )
+            .order_by(SourceDocument.id)
+        )
+        if selected_source_ids:
+            stmt = stmt.where(SourceDocument.id.in_(selected_source_ids))
+        async with self._session_factory() as session:
+            return filter_ready_source_selection(
+                (await session.execute(stmt)).tuples().all(), selected_source_ids
+            )
+
+    @staticmethod
+    def _ready_candidate_statement(
+        workspace_id: UUID, owner_id: str, source_ids: Sequence[UUID]
+    ) -> Select:
+        return (
+            select(
+                Chunk.id.label("chunk_id"),
+                Chunk.source_id,
+                SourceDocument.filename.label("source_name"),
+                Chunk.workspace_id,
+                Chunk.owner_id,
+                Chunk.ordinal,
+                Chunk.text,
+                Chunk.section_heading,
+                Chunk.content_type,
+                Chunk.page_start,
+                Chunk.page_end,
+                Chunk.page_segments_json,
+                Chunk.extraction_method,
+            )
+            .join(
+                SourceDocument,
+                and_(
+                    SourceDocument.id == Chunk.source_id,
+                    SourceDocument.workspace_id == Chunk.workspace_id,
+                    SourceDocument.owner_id == Chunk.owner_id,
+                ),
+            )
+            .where(
+                Chunk.workspace_id == workspace_id,
+                Chunk.owner_id == owner_id,
+                SourceDocument.status == SourceStatus.READY,
+                Chunk.source_id.in_(source_ids),
+            )
+        )
+
+    @staticmethod
+    async def _fetch_candidates(session: AsyncSession, stmt: Select) -> list[ChunkCandidate]:
+        rows = (await session.execute(stmt)).mappings()
+        return [ChunkCandidate(rank=rank, **row) for rank, row in enumerate(rows, 1)]
+
+    @staticmethod
+    async def _enable_iterative_hnsw(session: AsyncSession) -> bool:
+        try:
+            # A failed SET aborts its transaction. Keep the exact fallback usable.
+            async with session.begin_nested():
+                await session.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) not in {"42704", "42602", "22023"}:
+                raise
+            return False
+        return True
+
+    async def search_dense_chunks(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        query_embedding: list[float],
+        *,
+        source_ids: Sequence[UUID],
+        limit: int,
+        allow_demo: bool = True,
+    ) -> list[ChunkCandidate]:
+        if not source_ids or limit <= 0:
+            return []
+        workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
+        if workspace is None:
+            return []
+        distance = Chunk.embedding.cosine_distance(query_embedding)
+        stmt = (
+            self._ready_candidate_statement(workspace_id, workspace.owner_id, source_ids)
+            .add_columns((1.0 - distance).label("raw_score"))
+            .where(Chunk.embedding.is_not(None))
+            .limit(limit)
+        )
+        async with self._session_factory.begin() as session:
+            if await self._enable_iterative_hnsw(session):
+                ranked = await self._fetch_candidates(
+                    session, stmt.order_by(distance.asc(), Chunk.id.asc())
+                )
+                if len(ranked) == limit:
+                    return ranked
+
+            # The added constant prevents use of the global HNSW ordering.
+            exact_distance = distance + literal_column("0.0")
+            return await self._fetch_candidates(
+                session, stmt.order_by(exact_distance.asc(), Chunk.id.asc())
+            )
+
+    async def search_lexical_chunks(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        query_text: str,
+        *,
+        source_ids: Sequence[UUID],
+        limit: int,
+        allow_demo: bool = True,
+    ) -> list[ChunkCandidate]:
+        if not source_ids or not query_text.strip() or limit <= 0:
+            return []
+        workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
+        if workspace is None:
+            return []
+        # Match the generated tsvector's regconfig and bind the untrusted query text.
+        ts_query = func.websearch_to_tsquery(literal_column("'english'::regconfig"), query_text)
+        score = func.ts_rank_cd(Chunk.search_tsv, ts_query)
+        stmt = (
+            self._ready_candidate_statement(workspace_id, workspace.owner_id, source_ids)
+            .add_columns(score.label("raw_score"))
+            .where(Chunk.search_tsv.bool_op("@@")(ts_query))
+            .order_by(score.desc(), Chunk.id.asc())
+            .limit(limit)
+        )
+        async with self._session_factory() as session:
+            return await self._fetch_candidates(session, stmt)
 
     async def mark_source_deleting(
         self,
@@ -961,13 +1250,24 @@ class PostgresPhase1Store:
                 select(SourceDocument, StoredObject)
                 .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
                 .where(
-                    SourceDocument.status.in_(
-                        (
-                            SourceStatus.PENDING,
-                            SourceStatus.PARSING,
-                            SourceStatus.INDEXING,
-                            SourceStatus.DELETING,
-                        )
+                    or_(
+                        SourceDocument.status.in_(
+                            (
+                                SourceStatus.PENDING,
+                                SourceStatus.PARSING,
+                                SourceStatus.INDEXING,
+                                SourceStatus.DELETING,
+                            )
+                        ),
+                        and_(
+                            SourceDocument.status == SourceStatus.READY,
+                            select(Chunk.id)
+                            .where(
+                                Chunk.source_id == SourceDocument.id,
+                                Chunk.embedding.is_(None),
+                            )
+                            .exists(),
+                        ),
                     )
                 )
                 .with_for_update()
@@ -978,6 +1278,16 @@ class PostgresPhase1Store:
             for src, obj in rows:
                 if src.status == SourceStatus.DELETING:
                     deleting_ids.append(src.id)
+                elif src.status == SourceStatus.READY:
+                    src.status = SourceStatus.FAILED
+                    src.error_code = REINDEX_REQUIRED_CODE
+                    is_demo = src.owner_id == RESERVED_DEMO_OWNER_ID
+                    src.error_message = (
+                        DEMO_REINDEX_REQUIRED_MESSAGE if is_demo else REINDEX_REQUIRED_MESSAGE
+                    )
+                    src.retryable = not is_demo
+                    src.updated_at = now
+                    interrupted.append(self._to_source_record(src, obj))
                 else:
                     src.status = SourceStatus.FAILED
                     src.error_code = "INGESTION_INTERRUPTED"
@@ -1052,6 +1362,7 @@ class PostgresPhase1Store:
                     updated_at=now,
                 )
                 session.add(ws)
+                await session.flush()
             else:
                 ws.name = workspace_name
 
@@ -1101,6 +1412,7 @@ class PostgresPhase1Store:
                     )
                     session.add(src)
                     obj.ref_count += 1
+                    await session.flush()
 
                 await session.execute(delete(Chunk).where(Chunk.source_id == spec.source_id))
                 session.add_all(
@@ -1118,7 +1430,7 @@ class PostgresPhase1Store:
                             page_end=c.page_end,
                             page_segments_json=list(c.page_segments_json),
                             extraction_method=c.extraction_method,
-                            embedding=None,
+                            embedding=c.embedding,
                             content_sha256=c.content_sha256,
                             created_at=now,
                         )

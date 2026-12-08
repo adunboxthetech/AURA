@@ -23,6 +23,10 @@ def test_phase1_metadata_defines_exact_tables_enums_and_indexes() -> None:
     }
     assert expected_tables.issubset(set(Base.metadata.tables.keys()))
 
+    attempt = models.SourceDocument.__table__.c.ingestion_attempt
+    assert not attempt.nullable
+    assert str(attempt.server_default.arg) == "1"
+
     chunks_table = Base.metadata.tables["chunks"]
     assert isinstance(chunks_table.c.embedding.type, Vector)
     assert chunks_table.c.embedding.type.dim == 768
@@ -80,8 +84,9 @@ def test_alembic_revision_graph_loads_cleanly() -> None:
     script = ScriptDirectory.from_config(alembic_cfg)
 
     heads = script.get_heads()
-    assert heads == ["20261207_0002"]
+    assert heads == ["20261208_0003"]
 
     revisions = list(script.walk_revisions())
-    assert [rev.revision for rev in revisions] == ["20261207_0002", "20261206_0001"]
-    assert revisions[0].down_revision == "20261206_0001"
+    assert [rev.revision for rev in revisions] == ["20261208_0003", "20261207_0002", "20261206_0001"]
+    assert revisions[0].down_revision == "20261207_0002"
+    assert revisions[1].down_revision == "20261206_0001"

@@ -1,15 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import math
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 
-import fitz
+import pymupdf
 
 from app.core.config import Settings
 from app.db.models import ExtractionMethod
 from app.documents.ocr import OcrEngine
+
+_PYMUPDF_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pymupdf")
+atexit.register(_PYMUPDF_EXECUTOR.shutdown, wait=False)
+
+async def run_in_pymupdf_thread[**P, T](fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_PYMUPDF_EXECUTOR, partial(fn, *args, **kwargs))
+
 
 OCR_PAGE_LIMIT_RECOVERY_MESSAGE = (
     "This PDF has more scanned pages than this free demo can process. "
@@ -62,7 +73,7 @@ def preflight_pdf_bytes(data: bytes, *, max_pages: int) -> int:
         raise InvalidPdfError("Uploaded file is not a valid PDF document.")
 
     try:
-        doc = fitz.open(stream=data, filetype="pdf")
+        doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception as exc:
         raise InvalidPdfError("Uploaded PDF is corrupted or unreadable.") from exc
 
@@ -90,7 +101,7 @@ def _extract_embedded_pass(
         raise InvalidPdfError("Uploaded file is not a valid PDF document.")
 
     try:
-        doc = fitz.open(stream=data, filetype="pdf")
+        doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception as exc:
         raise InvalidPdfError("Uploaded PDF is corrupted or unreadable.") from exc
 
@@ -127,7 +138,7 @@ def _render_single_page_png(
     max_pixels: int,
 ) -> bytes:
     """Thread-confined PyMuPDF render of a single page to PNG bytes."""
-    doc = fitz.open(stream=data, filetype="pdf")
+    doc = pymupdf.open(stream=data, filetype="pdf")
     try:
         page = doc[page_index]
         zoom = render_dpi / 72.0
@@ -137,7 +148,7 @@ def _render_single_page_png(
         projected_pixels = (width * zoom) * (height * zoom)
         if projected_pixels > max_pixels:
             zoom = math.sqrt(max_pixels / (width * height))
-        matrix = fitz.Matrix(zoom, zoom)
+        matrix = pymupdf.Matrix(zoom, zoom)
         pixmap = page.get_pixmap(matrix=matrix, alpha=False)
         return pixmap.tobytes("png")
     finally:
@@ -153,7 +164,7 @@ async def extract_pdf_pages(
     on_page_done: Callable[[int, int, int, int], Awaitable[None]] | None = None,
 ) -> ExtractedDocument:
     """Extract per-page text with PyMuPDF and bounded sequential Tesseract OCR."""
-    total_pages, embedded_texts, needs_ocr, ocr_required_count = await asyncio.to_thread(
+    total_pages, embedded_texts, needs_ocr, ocr_required_count = await run_in_pymupdf_thread(
         _extract_embedded_pass,
         data,
         max_pages=settings.max_pdf_pages,
@@ -177,7 +188,7 @@ async def extract_pdf_pages(
             embedded_done += 1
         else:
             async with ocr_semaphore:
-                png_bytes = await asyncio.to_thread(
+                png_bytes = await run_in_pymupdf_thread(
                     _render_single_page_png,
                     data,
                     page_index=idx,

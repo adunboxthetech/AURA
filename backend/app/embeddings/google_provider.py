@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import asyncio
+import math
+import random
+import re
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+
+import httpx
+
+from app.core.config import SCHEMA_EMBEDDING_DIMENSIONS, Settings, is_missing_or_placeholder
+from app.embeddings.protocol import EmbeddingProviderError, EmbeddingTaskType, l2_normalize
+
+_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+_MAX_REQUESTS_PER_BATCH = 100
+_MAX_RETRY_DELAY_SECONDS = 60.0
+
+
+class GoogleEmbeddingProvider:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        dimensions: int = SCHEMA_EMBEDDING_DIMENSIONS,
+        batch_size: int = 64,
+        max_retries: int = 5,
+        backoff_base_seconds: float = 1.0,
+        timeout_seconds: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        model = model.strip().removeprefix("models/")
+        if is_missing_or_placeholder(api_key):
+            raise ValueError("GEMINI_API_KEY must be configured for Google embeddings.")
+        if is_missing_or_placeholder(model) or not re.fullmatch(
+            r"[a-zA-Z0-9][a-zA-Z0-9_-]*", model
+        ):
+            raise ValueError("EMBEDDING_MODEL must be a supported Google embedding model ID.")
+        if dimensions < 1 or batch_size < 1 or max_retries < 0:
+            raise ValueError(
+                "Embedding dimensions and batch size must be positive, retries nonnegative."
+            )
+        if not all(
+            math.isfinite(seconds) and seconds > 0
+            for seconds in (backoff_base_seconds, timeout_seconds)
+        ):
+            raise ValueError("Embedding timeout and backoff must be positive and finite.")
+
+        self._api_key = api_key.strip()
+        self._model = model
+        self._dimensions = dimensions
+        self._batch_size = min(batch_size, _MAX_REQUESTS_PER_BATCH)
+        self._max_retries = max_retries
+        self._backoff_base_seconds = backoff_base_seconds
+        self._timeout_seconds = timeout_seconds
+        self._transport = transport
+        self._sleep = sleep_fn
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> GoogleEmbeddingProvider:
+        if settings.embedding_provider != "google":
+            raise ValueError("EMBEDDING_PROVIDER must be google in live mode.")
+        key = settings.gemini_api_key
+        return cls(
+            api_key=key.get_secret_value() if key else "",
+            model=settings.embedding_model,
+            dimensions=settings.embedding_dimensions,
+            batch_size=settings.embedding_batch_size,
+            max_retries=settings.embedding_max_retries,
+            backoff_base_seconds=settings.embedding_backoff_base_seconds,
+        )
+
+    @property
+    def dimensions(self) -> int:
+        return self._dimensions
+
+    def _request_item(self, text: str, task_type: EmbeddingTaskType) -> dict[str, object]:
+        supports_task_type = not self._model.startswith("gemini-embedding-2")
+        if not supports_task_type:
+            # Embedding 2 takes retrieval instructions in the text instead of taskType.
+            prefix = (
+                "task: search result | query: " if task_type == "query" else "title: none | text: "
+            )
+            text = prefix + text
+        item = {
+            "model": f"models/{self._model}",
+            "content": {"parts": [{"text": text}]},
+            "outputDimensionality": self._dimensions,
+        }
+        if supports_task_type:
+            item["taskType"] = "RETRIEVAL_QUERY" if task_type == "query" else "RETRIEVAL_DOCUMENT"
+        return item
+
+    async def embed_texts(
+        self, texts: Sequence[str], *, task_type: EmbeddingTaskType = "document"
+    ) -> list[list[float]]:
+        if not texts:
+            return []
+
+        vectors: list[list[float]] = []
+        async with httpx.AsyncClient(
+            headers={"x-goog-api-key": self._api_key},
+            timeout=self._timeout_seconds,
+            transport=self._transport,
+        ) as client:
+            for start in range(0, len(texts), self._batch_size):
+                batch = texts[start : start + self._batch_size]
+                requests = [self._request_item(text, task_type) for text in batch]
+                response = await self._post_batch(client, requests)
+                vectors.extend(self._parse_embeddings(response, len(batch)))
+        return vectors
+
+    async def _post_batch(
+        self, client: httpx.AsyncClient, requests: list[dict[str, object]]
+    ) -> httpx.Response:
+        for attempt in range(self._max_retries + 1):
+            try:
+                async with asyncio.timeout(self._timeout_seconds):
+                    response = await client.post(
+                        f"{_MODELS_URL}/{self._model}:batchEmbedContents",
+                        json={"requests": requests},
+                    )
+            except (TimeoutError, httpx.TransportError):
+                error = EmbeddingProviderError("Google embedding transport failed.")
+            except httpx.RequestError:
+                raise EmbeddingProviderError(
+                    "Google embedding request failed.", retryable=False
+                ) from None
+            else:
+                if response.is_success:
+                    return response
+                status = response.status_code
+                retryable = status == 429 or 500 <= status < 600
+                error = EmbeddingProviderError(
+                    "Google embedding request was rejected.",
+                    retryable=retryable,
+                    status_code=status,
+                    retry_after_seconds=_retry_after_seconds(response) if retryable else None,
+                )
+            if not error.retryable or attempt == self._max_retries:
+                raise error
+
+            delay = error.retry_after_seconds
+            if delay is not None and delay > _MAX_RETRY_DELAY_SECONDS:
+                raise error
+            if delay is None:
+                delay = min(
+                    _MAX_RETRY_DELAY_SECONDS,
+                    self._backoff_base_seconds * 2**attempt
+                    + random.uniform(0, self._backoff_base_seconds * 0.25),
+                )
+            await self._sleep(delay)
+        raise AssertionError("Embedding retry loop exhausted without a result.")
+
+    def _parse_embeddings(self, response: httpx.Response, count: int) -> list[list[float]]:
+        try:
+            payload = response.json()
+            embeddings = payload["embeddings"]
+            if not isinstance(embeddings, list) or len(embeddings) != count:
+                raise ValueError
+            values = [item["values"] for item in embeddings]
+            if not all(isinstance(vector, list) for vector in values):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise EmbeddingProviderError(
+                "Google embedding response contained unexpected data.", retryable=False
+            ) from None
+        return [l2_normalize(vector, expected_dimensions=self._dimensions) for vector in values]
+
+
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    header = response.headers.get("Retry-After", "").strip()
+    if re.fullmatch(r"[0-9]+", header):
+        return float(header)
+    try:
+        retry_at = parsedate_to_datetime(header)
+    except (ValueError, OverflowError):
+        return None
+    # The obsolete asctime HTTP-date format omits the explicit GMT suffix.
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())

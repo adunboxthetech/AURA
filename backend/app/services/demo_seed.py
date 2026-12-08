@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from uuid import UUID
 
-import fitz
+import pymupdf
 
 from app.core.config import Settings
 from app.db.models import DocType, ExtractionMethod
 from app.documents.chunker import chunk_extracted_pages
-from app.documents.pdf_extractor import ExtractedPage
+from app.documents.pdf_extractor import ExtractedPage, run_in_pymupdf_thread
+from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
 from app.repositories.protocols import DemoSeedSourceSpec, Phase1Store
 from app.storage.protocol import ObjectStorage
 
@@ -17,7 +19,7 @@ DEMO_NOTES_SOURCE_ID = UUID("00000000-0000-4000-8000-000000000102")
 
 
 def _build_pdf_bytes(title: str, pages_text: list[str]) -> bytes:
-    doc = fitz.open()
+    doc = pymupdf.open()
     try:
         for idx, body in enumerate(pages_text, start=1):
             page = doc.new_page(width=595, height=842)
@@ -28,7 +30,8 @@ def _build_pdf_bytes(title: str, pages_text: list[str]) -> bytes:
         doc.close()
 
 
-def _make_demo_source_spec(
+async def _make_demo_source_spec(
+    provider: DeterministicOfflineEmbeddingProvider,
     *,
     source_id: UUID,
     filename: str,
@@ -36,7 +39,7 @@ def _make_demo_source_spec(
     title: str,
     page_bodies: list[str],
 ) -> tuple[DemoSeedSourceSpec, bytes]:
-    pdf_bytes = _build_pdf_bytes(title, page_bodies)
+    pdf_bytes = await run_in_pymupdf_thread(_build_pdf_bytes, title, page_bodies)
     sha256 = hashlib.sha256(pdf_bytes).hexdigest()
     object_key = f"objects/{sha256[:2]}/{sha256}.pdf"
     extracted_pages = [
@@ -48,6 +51,7 @@ def _make_demo_source_spec(
         for idx, body in enumerate(page_bodies, start=1)
     ]
     chunks = chunk_extracted_pages(extracted_pages)
+    vectors = await provider.embed_texts([chunk.text for chunk in chunks])
     spec = DemoSeedSourceSpec(
         source_id=source_id,
         filename=filename,
@@ -57,7 +61,10 @@ def _make_demo_source_spec(
         size_bytes=len(pdf_bytes),
         total_pages=len(page_bodies),
         extraction_summary={"embedded_pages": len(page_bodies), "ocr_pages": 0},
-        chunks=chunks,
+        chunks=[
+            replace(chunk, embedding=vector)
+            for chunk, vector in zip(chunks, vectors, strict=True)
+        ],
     )
     return spec, pdf_bytes
 
@@ -69,7 +76,9 @@ async def seed_offline_demo_corpus(
     settings: Settings,
 ) -> None:
     """Seed the read-only demo workspace and two lightweight academic PDFs in offline mode."""
-    syllabus_spec, syllabus_pdf = _make_demo_source_spec(
+    provider = DeterministicOfflineEmbeddingProvider(settings.embedding_dimensions)
+    syllabus_spec, syllabus_pdf = await _make_demo_source_spec(
+        provider,
         source_id=DEMO_SYLLABUS_SOURCE_ID,
         filename="CS701_Syllabus_2026.pdf",
         doc_type=DocType.SYLLABUS,
@@ -87,7 +96,8 @@ async def seed_offline_demo_corpus(
             ),
         ],
     )
-    notes_spec, notes_pdf = _make_demo_source_spec(
+    notes_spec, notes_pdf = await _make_demo_source_spec(
+        provider,
         source_id=DEMO_NOTES_SOURCE_ID,
         filename="OS_Algorithms_Lecture_Notes.pdf",
         doc_type=DocType.NOTES,

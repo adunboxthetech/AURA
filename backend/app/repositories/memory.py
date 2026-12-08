@@ -1,26 +1,48 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import re
 import time
 import uuid
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from app.core.config import RESERVED_DEMO_OWNER_ID
+from app.core.config import RESERVED_DEMO_OWNER_ID, SCHEMA_EMBEDDING_DIMENSIONS
 from app.core.errors import AppError
 from app.db.models import DocType, SourceStatus
 from app.repositories.protocols import (
+    DEMO_REINDEX_REQUIRED_MESSAGE,
+    REINDEX_REQUIRED_CODE,
+    REINDEX_REQUIRED_MESSAGE,
     AcquiredObjectResult,
+    ChunkCandidate,
     ChunkCreate,
     ChunkRecord,
     DeletionResult,
     DemoSeedSourceSpec,
+    SourceAbortedError,
     SourceRecord,
     StoredObjectRecord,
     UserQuotaSnapshot,
     WorkspaceRecord,
+    filter_ready_source_selection,
 )
+
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "been", "by", "for", "from", "has", "have",
+    "how", "i", "in", "is", "it", "its", "of", "on", "or", "that", "the", "their", "this",
+    "to", "was", "were", "what", "when", "where", "which", "who", "will", "with", "you", "your",
+})
+_WORD = re.compile(r"[^\W_]+")
+
+
+def _lexical_terms(text: str) -> list[str]:
+    return [word for word in _WORD.findall(text.casefold()) if word not in _STOPWORDS]
 
 
 def _utcnow() -> datetime:
@@ -86,6 +108,7 @@ class InMemoryPhase1Store:
             filename=row["filename"],
             doc_type=row["doc_type"],
             status=row["status"],
+            ingestion_attempt=row["ingestion_attempt"],
             total_pages=row["total_pages"],
             processed_pages=row["processed_pages"],
             size_bytes=obj["size_bytes"],
@@ -323,6 +346,7 @@ class InMemoryPhase1Store:
                 "filename": filename,
                 "doc_type": doc_type,
                 "status": SourceStatus.PENDING,
+                "ingestion_attempt": 1,
                 "total_pages": None,
                 "processed_pages": 0,
                 "error_code": None,
@@ -366,6 +390,7 @@ class InMemoryPhase1Store:
                 "filename": filename,
                 "doc_type": doc_type,
                 "status": SourceStatus.PENDING,
+                "ingestion_attempt": 1,
                 "total_pages": None,
                 "processed_pages": 0,
                 "error_code": None,
@@ -491,11 +516,41 @@ class InMemoryPhase1Store:
             src = self._sources.get(source_id)
             return self._to_source_record(src) if src else None
 
+    def _source_for_attempt(
+        self,
+        source_id: UUID,
+        expected_attempt: int,
+        *,
+        expected_status: SourceStatus | None = None,
+        workspace_id: UUID | None = None,
+        owner_id: str | None = None,
+    ) -> dict[str, Any]:
+        source = self._sources.get(source_id)
+        if (
+            source is None
+            or source["status"] == SourceStatus.DELETING
+            or source["ingestion_attempt"] != expected_attempt
+            or (expected_status is not None and source["status"] != expected_status)
+            or (workspace_id is not None and source["workspace_id"] != workspace_id)
+            or (owner_id is not None and source["owner_id"] != owner_id)
+        ):
+            raise SourceAbortedError()
+        return source
+
+    def _scoped_chunks(self, source_id: UUID, workspace_id: UUID, owner_id: str) -> list[ChunkRecord]:
+        return [
+            chunk for chunk in self._chunks.get(source_id, [])
+            if chunk.source_id == source_id and chunk.workspace_id == workspace_id
+            and chunk.owner_id == owner_id
+        ]
+
     async def update_source_progress(
         self,
         source_id: UUID,
         *,
+        expected_attempt: int,
         status: SourceStatus | None = None,
+        expected_status: SourceStatus | None = None,
         total_pages: int | None = None,
         processed_pages: int | None = None,
         extraction_summary: dict[str, Any] | None = None,
@@ -504,11 +559,14 @@ class InMemoryPhase1Store:
         clear_error: bool = False,
         retryable: bool | None = None,
         touch_heartbeat: bool = True,
-    ) -> SourceRecord | None:
+        start_new_attempt: bool = False,
+    ) -> SourceRecord:
         async with self._lock:
-            src = self._sources.get(source_id)
-            if src is None:
-                return None
+            src = self._source_for_attempt(
+                source_id, expected_attempt, expected_status=expected_status
+            )
+            if start_new_attempt:
+                src["ingestion_attempt"] += 1
             now = _utcnow()
             if status is not None:
                 src["status"] = status
@@ -555,6 +613,7 @@ class InMemoryPhase1Store:
                 )
             now = _utcnow()
             src["status"] = SourceStatus.PENDING
+            src["ingestion_attempt"] += 1
             src["total_pages"] = None
             src["processed_pages"] = 0
             src["extraction_summary"] = {}
@@ -571,15 +630,15 @@ class InMemoryPhase1Store:
         workspace_id: UUID,
         owner_id: str,
         chunks: list[ChunkCreate],
+        *,
+        expected_attempt: int,
+        expected_status: SourceStatus | None = None,
     ) -> list[ChunkRecord]:
         async with self._lock:
-            src = self._sources.get(source_id)
-            if (
-                src is None
-                or src["workspace_id"] != workspace_id
-                or src["owner_id"] != owner_id
-            ):
-                return []
+            self._source_for_attempt(
+                source_id, expected_attempt, expected_status=expected_status,
+                workspace_id=workspace_id, owner_id=owner_id,
+            )
             now = _utcnow()
             records = [
                 ChunkRecord(
@@ -597,14 +656,27 @@ class InMemoryPhase1Store:
                     extraction_method=c.extraction_method,
                     content_sha256=c.content_sha256,
                     created_at=now,
+                    embedding=list(c.embedding) if c.embedding is not None else None,
                 )
                 for c in chunks
             ]
             self._chunks[source_id] = records
             return list(records)
 
-    async def delete_source_chunks(self, source_id: UUID) -> None:
+    async def delete_source_chunks(
+        self,
+        source_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        *,
+        expected_attempt: int,
+        expected_status: SourceStatus,
+    ) -> None:
         async with self._lock:
+            self._source_for_attempt(
+                source_id, expected_attempt, expected_status=expected_status,
+                workspace_id=workspace_id, owner_id=owner_id,
+            )
             self._chunks.pop(source_id, None)
 
     async def list_source_chunks(
@@ -620,6 +692,165 @@ class InMemoryPhase1Store:
             return []
         async with self._lock:
             return list(self._chunks.get(source_id, []))
+
+    async def list_chunks_for_indexing(
+        self, source_id: UUID, workspace_id: UUID, owner_id: str
+    ) -> list[ChunkRecord]:
+        async with self._lock:
+            return sorted(
+                self._scoped_chunks(source_id, workspace_id, owner_id),
+                key=lambda chunk: chunk.ordinal,
+            )
+
+    async def update_chunk_embeddings(
+        self,
+        source_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        embeddings: list[tuple[UUID, list[float]]],
+        *,
+        expected_attempt: int,
+    ) -> int:
+        async with self._lock:
+            self._source_for_attempt(
+                source_id, expected_attempt, expected_status=SourceStatus.INDEXING,
+                workspace_id=workspace_id, owner_id=owner_id,
+            )
+            vectors = dict(embeddings)
+            updates = {
+                chunk.id: replace(chunk, embedding=list(vectors[chunk.id]))
+                for chunk in self._scoped_chunks(source_id, workspace_id, owner_id)
+                if chunk.id in vectors
+            }
+            self._chunks[source_id] = [
+                updates.get(chunk.id, chunk) for chunk in self._chunks.get(source_id, [])
+            ]
+            return len(updates)
+
+    async def count_unembedded_chunks(
+        self, source_id: UUID, workspace_id: UUID, owner_id: str
+    ) -> int:
+        async with self._lock:
+            return sum(
+                chunk.embedding is None or len(chunk.embedding) != SCHEMA_EMBEDDING_DIMENSIONS
+                for chunk in self._scoped_chunks(source_id, workspace_id, owner_id)
+            )
+
+    async def resolve_ready_source_ids(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        selected_source_ids: Sequence[UUID] | None,
+        *,
+        allow_demo: bool = True,
+    ) -> list[UUID]:
+        if await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo) is None:
+            raise AppError(
+                status_code=404, code="WORKSPACE_NOT_FOUND", message="Workspace was not found."
+            )
+        sources = await self.list_sources(workspace_id, owner_id, allow_demo=allow_demo)
+        statuses = sorted((source.id, source.status) for source in sources)
+        return filter_ready_source_selection(statuses, selected_source_ids)
+
+    async def _ready_chunks(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        source_ids: Sequence[UUID],
+        *,
+        allow_demo: bool,
+    ) -> list[tuple[ChunkRecord, str]]:
+        if not source_ids:
+            return []
+        workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
+        if workspace is None:
+            return []
+        async with self._lock:
+            return [
+                (chunk, source["filename"])
+                for source_id in dict.fromkeys(source_ids)
+                if (source := self._sources.get(source_id)) is not None
+                and source["workspace_id"] == workspace_id
+                and source["owner_id"] == workspace.owner_id
+                and source["status"] == SourceStatus.READY
+                for chunk in self._chunks.get(source_id, [])
+                if chunk.workspace_id == workspace_id and chunk.owner_id == workspace.owner_id
+            ]
+
+    @staticmethod
+    def _rank_candidates(
+        scored: list[tuple[float, ChunkRecord, str]], limit: int
+    ) -> list[ChunkCandidate]:
+        scored.sort(key=lambda row: (-row[0], str(row[1].id)))
+        return [
+            ChunkCandidate(
+                chunk_id=chunk.id,
+                source_id=chunk.source_id,
+                source_name=source_name,
+                workspace_id=chunk.workspace_id,
+                owner_id=chunk.owner_id,
+                ordinal=chunk.ordinal,
+                text=chunk.text,
+                section_heading=chunk.section_heading,
+                content_type=chunk.content_type,
+                page_start=chunk.page_start,
+                page_end=chunk.page_end,
+                page_segments_json=chunk.page_segments_json,
+                extraction_method=chunk.extraction_method,
+                rank=rank,
+                raw_score=score,
+            )
+            for rank, (score, chunk, source_name) in enumerate(scored[:limit], 1)
+        ]
+
+    async def search_dense_chunks(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        query_embedding: list[float],
+        *,
+        source_ids: Sequence[UUID],
+        limit: int,
+        allow_demo: bool = True,
+    ) -> list[ChunkCandidate]:
+        if limit <= 0:
+            return []
+        chunks = await self._ready_chunks(workspace_id, owner_id, source_ids, allow_demo=allow_demo)
+        scored = [
+            (sum(a * b for a, b in zip(query_embedding, chunk.embedding, strict=True)), chunk, name)
+            for chunk, name in chunks
+            if chunk.embedding is not None
+        ]
+        return self._rank_candidates(scored, limit)
+
+    async def search_lexical_chunks(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        query_text: str,
+        *,
+        source_ids: Sequence[UUID],
+        limit: int,
+        allow_demo: bool = True,
+    ) -> list[ChunkCandidate]:
+        query_terms = set(_lexical_terms(query_text))
+        if not query_terms or limit <= 0:
+            return []
+        chunks = await self._ready_chunks(workspace_id, owner_id, source_ids, allow_demo=allow_demo)
+        term_counts = [Counter(_lexical_terms(chunk.text)) for chunk, _ in chunks]
+        document_frequency = Counter(
+            term for counts in term_counts for term in query_terms.intersection(counts)
+        )
+        weights = {
+            term: math.log1p(len(chunks) / count)
+            for term, count in sorted(document_frequency.items())
+        }
+        scored = [
+            (score, chunk, name)
+            for (chunk, name), counts in zip(chunks, term_counts, strict=True)
+            if (score := sum(counts[term] * weight for term, weight in weights.items())) > 0
+        ]
+        return self._rank_candidates(scored, limit)
 
     async def mark_source_deleting(
         self,
@@ -707,6 +938,18 @@ class InMemoryPhase1Store:
                     src["retryable"] = True
                     src["updated_at"] = now
                     interrupted.append(self._to_source_record(src))
+                elif src["status"] == SourceStatus.READY and any(
+                    chunk.embedding is None for chunk in self._chunks.get(src["id"], [])
+                ):
+                    src["status"] = SourceStatus.FAILED
+                    src["error_code"] = REINDEX_REQUIRED_CODE
+                    is_demo = src["owner_id"] == RESERVED_DEMO_OWNER_ID
+                    src["error_message"] = (
+                        DEMO_REINDEX_REQUIRED_MESSAGE if is_demo else REINDEX_REQUIRED_MESSAGE
+                    )
+                    src["retryable"] = not is_demo
+                    src["updated_at"] = now
+                    interrupted.append(self._to_source_record(src))
                 elif src["status"] == SourceStatus.DELETING:
                     deleting_ids.append(src["id"])
             return interrupted, deleting_ids
@@ -787,6 +1030,7 @@ class InMemoryPhase1Store:
                         "filename": spec.filename,
                         "doc_type": spec.doc_type,
                         "status": SourceStatus.READY,
+                        "ingestion_attempt": 1,
                         "total_pages": spec.total_pages,
                         "processed_pages": spec.total_pages,
                         "error_code": None,
@@ -815,6 +1059,7 @@ class InMemoryPhase1Store:
                         extraction_method=c.extraction_method,
                         content_sha256=c.content_sha256,
                         created_at=now,
+                        embedding=list(c.embedding) if c.embedding is not None else None,
                     )
                     for c in spec.chunks
                 ]

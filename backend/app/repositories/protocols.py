@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
+from app.core.errors import AppError
 from app.db.models import ChunkContentType, DocType, ExtractionMethod, SourceStatus
+
+REINDEX_REQUIRED_CODE = "EMBEDDING_REINDEX_REQUIRED"
+REINDEX_REQUIRED_MESSAGE = "This source was indexed before embeddings were enabled. Please retry."
+DEMO_REINDEX_REQUIRED_MESSAGE = "This demo source needs embeddings from the configured provider."
+
+
+class SourceAbortedError(Exception):
+    """A worker lost its ingestion attempt or the source was deleted."""
 
 
 @dataclass(frozen=True)
@@ -41,6 +51,7 @@ class SourceRecord:
     filename: str
     doc_type: DocType
     status: SourceStatus
+    ingestion_attempt: int
     total_pages: int | None
     processed_pages: int
     size_bytes: int
@@ -66,6 +77,7 @@ class ChunkCreate:
     page_segments_json: list[dict[str, Any]]
     extraction_method: ExtractionMethod
     content_sha256: str
+    embedding: list[float] | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +96,40 @@ class ChunkRecord:
     extraction_method: ExtractionMethod
     content_sha256: str
     created_at: datetime
+    embedding: list[float] | None = None
+
+
+@dataclass(frozen=True)
+class ChunkCandidate:
+    chunk_id: UUID
+    source_id: UUID
+    source_name: str
+    workspace_id: UUID
+    owner_id: str
+    ordinal: int
+    text: str
+    section_heading: str | None
+    content_type: ChunkContentType
+    page_start: int
+    page_end: int
+    page_segments_json: list[dict[str, Any]]
+    extraction_method: ExtractionMethod
+    rank: int
+    raw_score: float
+
+
+def filter_ready_source_selection(
+    sources: Sequence[tuple[UUID, SourceStatus]], selected_source_ids: Sequence[UUID] | None
+) -> list[UUID]:
+    statuses = dict(sources)
+    selected = dict.fromkeys(selected_source_ids) if selected_source_ids else statuses
+    if not selected.keys() <= statuses.keys():
+        raise AppError(
+            status_code=422,
+            code="INVALID_SOURCE_SELECTION",
+            message="One or more selected sources are invalid.",
+        )
+    return [source_id for source_id in selected if statuses[source_id] == SourceStatus.READY]
 
 
 @dataclass(frozen=True)
@@ -211,7 +257,9 @@ class Phase1Store(Protocol):
         self,
         source_id: UUID,
         *,
+        expected_attempt: int,
         status: SourceStatus | None = None,
+        expected_status: SourceStatus | None = None,
         total_pages: int | None = None,
         processed_pages: int | None = None,
         extraction_summary: dict[str, Any] | None = None,
@@ -220,7 +268,8 @@ class Phase1Store(Protocol):
         clear_error: bool = False,
         retryable: bool | None = None,
         touch_heartbeat: bool = True,
-    ) -> SourceRecord | None: ...
+        start_new_attempt: bool = False,
+    ) -> SourceRecord: ...
 
     async def reset_source_for_retry(
         self,
@@ -235,9 +284,15 @@ class Phase1Store(Protocol):
         workspace_id: UUID,
         owner_id: str,
         chunks: list[ChunkCreate],
+        *,
+        expected_attempt: int,
+        expected_status: SourceStatus | None = None,
     ) -> list[ChunkRecord]: ...
 
-    async def delete_source_chunks(self, source_id: UUID) -> None: ...
+    async def delete_source_chunks(
+        self, source_id: UUID, workspace_id: UUID, owner_id: str, *,
+        expected_attempt: int, expected_status: SourceStatus,
+    ) -> None: ...
 
     async def list_source_chunks(
         self,
@@ -247,6 +302,50 @@ class Phase1Store(Protocol):
         *,
         allow_demo: bool = True,
     ) -> list[ChunkRecord]: ...
+
+    async def list_chunks_for_indexing(
+        self, source_id: UUID, workspace_id: UUID, owner_id: str
+    ) -> list[ChunkRecord]: ...
+
+    async def update_chunk_embeddings(
+        self, source_id: UUID, workspace_id: UUID, owner_id: str,
+        embeddings: list[tuple[UUID, list[float]]], *, expected_attempt: int,
+    ) -> int: ...
+
+    async def count_unembedded_chunks(
+        self, source_id: UUID, workspace_id: UUID, owner_id: str
+    ) -> int: ...
+
+    async def resolve_ready_source_ids(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        selected_source_ids: Sequence[UUID] | None,
+        *,
+        allow_demo: bool = True,
+    ) -> list[UUID]: ...
+
+    async def search_dense_chunks(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        query_embedding: list[float],
+        *,
+        source_ids: Sequence[UUID],
+        limit: int,
+        allow_demo: bool = True,
+    ) -> list[ChunkCandidate]: ...
+
+    async def search_lexical_chunks(
+        self,
+        workspace_id: UUID,
+        owner_id: str | None,
+        query_text: str,
+        *,
+        source_ids: Sequence[UUID],
+        limit: int,
+        allow_demo: bool = True,
+    ) -> list[ChunkCandidate]: ...
 
     async def mark_source_deleting(
         self,

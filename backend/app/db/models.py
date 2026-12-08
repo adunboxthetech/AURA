@@ -180,6 +180,9 @@ class SourceDocument(Base):
         default=SourceStatus.PENDING,
         server_default=sa_text("'pending'::source_status"),
     )
+    ingestion_attempt: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=sa_text("1")
+    )
     total_pages: Mapped[int | None] = mapped_column(Integer, nullable=True)
     processed_pages: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=sa_text("0")
@@ -208,6 +211,7 @@ class SourceDocument(Base):
             name="source_documents_total_pages_range",
         ),
         CheckConstraint("processed_pages >= 0", name="source_documents_processed_pages_nonneg"),
+        CheckConstraint("ingestion_attempt >= 1", name="ingestion_attempt_positive"),
         CheckConstraint(
             "total_pages IS NULL OR processed_pages <= total_pages",
             name="source_documents_processed_le_total",

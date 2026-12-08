@@ -22,8 +22,10 @@ from app.documents.pdf_extractor import (
     PdfPageLimitExceededError,
     extract_pdf_pages,
     preflight_pdf_bytes,
+    run_in_pymupdf_thread,
 )
-from app.repositories.protocols import Phase1Store, SourceRecord
+from app.embeddings.protocol import EmbeddingProviderError
+from app.repositories.protocols import Phase1Store, SourceAbortedError, SourceRecord
 from app.storage.protocol import ObjectStorage
 
 logger = logging.getLogger("aura.ingestion")
@@ -33,20 +35,9 @@ _ALLOWED_PDF_MIME_TYPES = frozenset({"", "application/pdf", "application/x-pdf",
 
 
 class ChunkIndexer(Protocol):
-    """Pluggable indexing hook (Phase 1 uses NoopChunkIndexer; Phase 2 plugs in embeddings)."""
+    """Indexes persisted chunks before ingestion marks a source ready."""
 
-    async def index_source(self, source_id: UUID) -> None: ...
-
-
-class NoopChunkIndexer:
-    """Phase 1 indexing placeholder; Phase 2 replaces this with hosted embedding batching."""
-
-    async def index_source(self, source_id: UUID) -> None:
-        return None
-
-
-class _SourceAbortedError(Exception):
-    """Internal signal when a source is deleted or superseded during background ingestion."""
+    async def index_source(self, source_id: UUID, *, expected_attempt: int) -> None: ...
 
 
 def _sanitize_upload_filename(raw_name: str | None) -> str:
@@ -68,14 +59,14 @@ class IngestionService:
         settings: Settings,
         ocr_engine: OcrEngine,
         ocr_semaphore: asyncio.Semaphore,
-        chunk_indexer: ChunkIndexer | None = None,
+        chunk_indexer: ChunkIndexer,
     ) -> None:
         self._store = store
         self._object_storage = object_storage
         self._settings = settings
         self._ocr_engine = ocr_engine
         self._ocr_semaphore = ocr_semaphore
-        self._chunk_indexer: ChunkIndexer = chunk_indexer or NoopChunkIndexer()
+        self._chunk_indexer: ChunkIndexer = chunk_indexer
 
     async def upload_source(
         self,
@@ -152,7 +143,7 @@ class IngestionService:
         sha256 = hasher.hexdigest()
 
         try:
-            await asyncio.to_thread(
+            await run_in_pymupdf_thread(
                 preflight_pdf_bytes,
                 pdf_bytes,
                 max_pages=self._settings.max_pdf_pages,
@@ -276,21 +267,28 @@ class IngestionService:
         # Note: FastAPI BackgroundTasks are in-process and not a durable job queue.
         # Reliability is provided by idempotent chunk writes, heartbeat updates,
         # the stale-job watchdog, and startup reconciliation.
-        background_tasks.add_task(self.process_source_ingestion, source.id)
+        background_tasks.add_task(
+            self.process_source_ingestion, source.id, expected_attempt=source.ingestion_attempt
+        )
         return source
 
-    async def process_source_ingestion(self, source_id: UUID) -> None:
-        source = await self._store.get_source_by_id(source_id)
-        if source is None or source.status in (SourceStatus.READY, SourceStatus.DELETING):
+    async def process_source_ingestion(self, source_id: UUID, *, expected_attempt: int) -> None:
+        try:
+            await self._process_source_ingestion(source_id, expected_attempt)
+        except SourceAbortedError:
             return
 
-        await self._store.update_source_progress(
+    async def _process_source_ingestion(self, source_id: UUID, expected_attempt: int) -> None:
+        stage = SourceStatus.PARSING
+        source = await self._store.update_source_progress(
             source_id,
-            status=SourceStatus.PARSING,
+            expected_attempt=expected_attempt,
+            expected_status=SourceStatus.PENDING,
+            status=stage,
             clear_error=True,
             retryable=False,
-            touch_heartbeat=True,
         )
+        scope = (source_id, source.workspace_id, source.owner_id)
 
         try:
             stream = await self._object_storage.get_object_range(source.object_key)
@@ -302,18 +300,13 @@ class IngestionService:
             async def _on_page_done(
                 processed: int, total: int, embedded: int, ocr: int
             ) -> None:
-                latest = await self._store.get_source_by_id(source_id)
-                if latest is None or latest.status == SourceStatus.DELETING:
-                    raise _SourceAbortedError()
                 await self._store.update_source_progress(
                     source_id,
+                    expected_attempt=expected_attempt,
+                    expected_status=SourceStatus.PARSING,
                     total_pages=total,
                     processed_pages=processed,
-                    extraction_summary={
-                        "embedded_pages": embedded,
-                        "ocr_pages": ocr,
-                    },
-                    touch_heartbeat=True,
+                    extraction_summary={"embedded_pages": embedded, "ocr_pages": ocr},
                 )
 
             extracted = await extract_pdf_pages(
@@ -323,21 +316,16 @@ class IngestionService:
                 ocr_semaphore=self._ocr_semaphore,
                 on_page_done=_on_page_done,
             )
-
-            chunks = chunk_extracted_pages(extracted.pages)
-            latest = await self._store.get_source_by_id(source_id)
-            if latest is None or latest.status == SourceStatus.DELETING:
-                return
-
             await self._store.replace_source_chunks(
-                source_id=source_id,
-                workspace_id=source.workspace_id,
-                owner_id=source.owner_id,
-                chunks=chunks,
+                *scope,
+                chunks=chunk_extracted_pages(extracted.pages),
+                expected_attempt=expected_attempt,
+                expected_status=stage,
             )
-
             await self._store.update_source_progress(
                 source_id,
+                expected_attempt=expected_attempt,
+                expected_status=stage,
                 status=SourceStatus.INDEXING,
                 total_pages=extracted.total_pages,
                 processed_pages=extracted.total_pages,
@@ -345,59 +333,66 @@ class IngestionService:
                     "embedded_pages": extracted.embedded_pages,
                     "ocr_pages": extracted.ocr_pages,
                 },
-                touch_heartbeat=True,
             )
-
-            await self._chunk_indexer.index_source(source_id)
-
-            latest = await self._store.get_source_by_id(source_id)
-            if latest is None or latest.status == SourceStatus.DELETING:
-                return
-
+            stage = SourceStatus.INDEXING
+            await self._chunk_indexer.index_source(source_id, expected_attempt=expected_attempt)
+            if await self._store.count_unembedded_chunks(*scope):
+                raise EmbeddingProviderError("Some chunks are missing valid embeddings.")
             await self._store.update_source_progress(
                 source_id,
+                expected_attempt=expected_attempt,
+                expected_status=stage,
                 status=SourceStatus.READY,
                 clear_error=True,
                 retryable=False,
-                touch_heartbeat=True,
+                touch_heartbeat=False,
             )
-        except _SourceAbortedError:
             return
-        except OcrPageLimitExceededError:
-            await self._store.delete_source_chunks(source_id)
-            await self._store.update_source_progress(
-                source_id,
-                status=SourceStatus.FAILED,
-                error_code="OCR_PAGE_LIMIT_EXCEEDED",
-                error_message=OCR_PAGE_LIMIT_RECOVERY_MESSAGE,
-                retryable=False,
-                touch_heartbeat=True,
+        except SourceAbortedError:
+            raise
+        except EmbeddingProviderError as exc:
+            code = "EMBEDDING_PROVIDER_FAILED"
+            message = "Document indexing failed while generating embeddings."
+            retryable = exc.retryable
+        except (InvalidPdfError, PdfPageLimitExceededError, OcrPageLimitExceededError) as exc:
+            await self._store.delete_source_chunks(
+                *scope, expected_attempt=expected_attempt, expected_status=stage
             )
-        except (InvalidPdfError, PdfPageLimitExceededError) as exc:
-            await self._store.delete_source_chunks(source_id)
-            code = (
-                "PDF_PAGE_LIMIT_EXCEEDED"
-                if isinstance(exc, PdfPageLimitExceededError)
-                else "INVALID_PDF"
-            )
-            await self._store.update_source_progress(
-                source_id,
-                status=SourceStatus.FAILED,
-                error_code=code,
-                error_message=str(exc),
-                retryable=False,
-                touch_heartbeat=True,
-            )
+            if isinstance(exc, OcrPageLimitExceededError):
+                code = "OCR_PAGE_LIMIT_EXCEEDED"
+                message = OCR_PAGE_LIMIT_RECOVERY_MESSAGE
+            else:
+                code = (
+                    "PDF_PAGE_LIMIT_EXCEEDED"
+                    if isinstance(exc, PdfPageLimitExceededError)
+                    else "INVALID_PDF"
+                )
+                message = str(exc)
+            retryable = False
         except Exception:
-            logger.exception("Ingestion failed for source_id=%s", source_id)
             await self._store.update_source_progress(
                 source_id,
+                expected_attempt=expected_attempt,
+                expected_status=stage,
                 status=SourceStatus.FAILED,
                 error_code="INGESTION_FAILED",
                 error_message="Document processing failed due to a temporary error. Please retry.",
                 retryable=True,
-                touch_heartbeat=True,
+                touch_heartbeat=False,
             )
+            logger.exception("Ingestion failed for source_id=%s", source_id)
+            return
+
+        await self._store.update_source_progress(
+            source_id,
+            expected_attempt=expected_attempt,
+            expected_status=stage,
+            status=SourceStatus.FAILED,
+            error_code=code,
+            error_message=message,
+            retryable=retryable,
+            touch_heartbeat=False,
+        )
 
     async def retry_source(
         self,
@@ -431,7 +426,9 @@ class IngestionService:
                 code="SOURCE_NOT_FOUND",
                 message="Source was not found.",
             )
-        background_tasks.add_task(self.process_source_ingestion, source.id)
+        background_tasks.add_task(
+            self.process_source_ingestion, source.id, expected_attempt=source.ingestion_attempt
+        )
         return source
 
     async def request_delete_source(

@@ -25,13 +25,13 @@ Build one demonstrable phase at a time. `CONTRACTS.md` is the API/schema/config 
 
 - Add hosted embedding provider abstraction and config-validated dimensions (default 768); batch 64, bounded backoff/retry for rate limits.
 - Implement dense `pgvector` and lexical `tsvector` candidate retrieval, source selection filters, and configurable RRF.
-- Persist compact retrieval trace and expose only to owning user.
+- Produce the contract-exact compact `RetrievalTraceItem` payload and enforce owner-only visibility for private traces. Public demo traces contain only demo data. The `messages.retrieval_trace_json` column is already in the schema.
 
 **Exit:** deterministic fixtures validate dense/lexical/RRF ranks, ownership filters, selected source behavior, retry cap and error handling, and storage footprint.
 
 ## Phase 3 — Persistent SSE Q&A and follow-up context
 
-- Add conversations/messages and SSE endpoint contract. Stream status/token/citations/retrieval_trace/abstained/error/done events.
+- Add conversations/messages and SSE endpoint contract. Stream status/token/citations/retrieval_trace/abstained/error/done events. Persist traces in authenticated `messages.retrieval_trace_json` rows and keep demo Q&A ephemeral.
 - Add follow-up rewriting using max last 3 turns; enforce max 3,500 context tokens including history/evidence.
 - Implement Groq primary with Gemini fallback before first token only; citation validation by retrieved chunk ID; abstention policy calibrated on development examples.
 - Implement nonpersistent demo questions and offline deterministic event flow.

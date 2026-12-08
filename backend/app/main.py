@@ -16,11 +16,16 @@ from app.core.middleware import RequestIDMiddleware
 from app.core.rate_limit import InMemorySlidingWindowRateLimiter, RateLimiter
 from app.db.session import create_engine_and_sessionmaker
 from app.documents.ocr import OcrEngine, TesseractOcrEngine, get_ocr_semaphore
+from app.embeddings.google_provider import GoogleEmbeddingProvider
+from app.embeddings.indexer import EmbeddingChunkIndexer
+from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
+from app.embeddings.protocol import EmbeddingProvider
 from app.repositories.memory import InMemoryPhase1Store
 from app.repositories.postgres import PostgresPhase1Store
 from app.repositories.protocols import Phase1Store
+from app.retrieval.service import HybridRetrievalService
 from app.services.demo_seed import seed_offline_demo_corpus
-from app.services.ingestion import ChunkIndexer, IngestionService, NoopChunkIndexer
+from app.services.ingestion import ChunkIndexer, IngestionService
 from app.services.watchdog import run_startup_reconciliation, watchdog_loop
 from app.storage.memory import InMemoryObjectStorage
 from app.storage.protocol import ObjectStorage
@@ -37,10 +42,21 @@ def create_app(
     ocr_engine: OcrEngine | None = None,
     ocr_semaphore: asyncio.Semaphore | None = None,
     chunk_indexer: ChunkIndexer | None = None,
+    embedding_provider: EmbeddingProvider | None = None,
+    retrieval_service: HybridRetrievalService | None = None,
     enable_watchdog: bool | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
+
+    if embedding_provider is not None:
+        resolved_provider = embedding_provider
+    elif resolved_settings.offline_demo_mode:
+        resolved_provider = DeterministicOfflineEmbeddingProvider(
+            resolved_settings.embedding_dimensions
+        )
+    else:
+        resolved_provider = GoogleEmbeddingProvider.from_settings(resolved_settings)
 
     engine = None
     session_factory = None
@@ -63,7 +79,12 @@ def create_app(
 
     resolved_ocr_engine: OcrEngine = ocr_engine or TesseractOcrEngine()
     resolved_ocr_semaphore = ocr_semaphore or get_ocr_semaphore()
-    resolved_indexer: ChunkIndexer = chunk_indexer or NoopChunkIndexer()
+    resolved_indexer = chunk_indexer or EmbeddingChunkIndexer(
+        store=resolved_store, embedding_provider=resolved_provider, settings=resolved_settings
+    )
+    resolved_retrieval = retrieval_service or HybridRetrievalService(
+        store=resolved_store, embedding_provider=resolved_provider, settings=resolved_settings
+    )
     resolved_ingestion = IngestionService(
         store=resolved_store,
         object_storage=resolved_storage,
@@ -126,6 +147,8 @@ def create_app(
     app.state.ocr_engine = resolved_ocr_engine
     app.state.ocr_semaphore = resolved_ocr_semaphore
     app.state.ingestion_service = resolved_ingestion
+    app.state.embedding_provider = resolved_provider
+    app.state.retrieval_service = resolved_retrieval
     app.state.demo_seeded = False
     app.state.demo_seed_lock = asyncio.Lock()
 
