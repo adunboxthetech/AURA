@@ -261,8 +261,8 @@ async def test_mixed_pdf_within_ocr_cap_records_provenance_progress_and_semaphor
         doc_type="notes",
     )
     await asyncio.gather(
-        app.state.ingestion_service.process_source_ingestion(src_a.id),
-        app.state.ingestion_service.process_source_ingestion(src_b.id),
+        app.state.ingestion_service.process_source_ingestion(src_a.id, expected_attempt=src_a.ingestion_attempt),
+        app.state.ingestion_service.process_source_ingestion(src_b.id, expected_attempt=src_b.ingestion_attempt),
     )
     assert fake_ocr.max_active == 1
 

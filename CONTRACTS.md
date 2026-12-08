@@ -49,6 +49,7 @@ source_documents (
   filename text NOT NULL,
   doc_type doc_type NOT NULL DEFAULT 'other',
   status source_status NOT NULL DEFAULT 'pending',
+  ingestion_attempt integer NOT NULL DEFAULT 1 CHECK (ingestion_attempt >= 1),
   total_pages integer NULL CHECK (total_pages IS NULL OR total_pages BETWEEN 1 AND 500),
   processed_pages integer NOT NULL DEFAULT 0 CHECK (processed_pages >= 0),
   error_code text NULL,
@@ -157,7 +158,7 @@ All queries still include explicit workspace/owner predicates; indexes are not a
 - `MAX_USER_SOURCES` counts a user's active source rows across all owned workspaces. `MAX_USER_STORAGE_MB` counts logical PDF bytes per user even when bytes are deduplicated. Also enforce project-wide circuit breakers: `MAX_GLOBAL_OBJECT_STORAGE_MB` checks unique stored-object bytes, and `MAX_GLOBAL_DB_USAGE_MB` checks `pg_database_size`; reject new ingestion before the configured headroom is consumed. Per-user quotas alone do not cap aggregate usage.
 - A source references one `stored_objects` row. `ref_count` must equal referencing source rows. On duplicate SHA-256, reuse the existing object only in `ready` state and increment ref count atomically. Serialize first-upload races on the digest; compensate/remove partial object on failed metadata commit.
 - Source deletion atomically removes derived records and source reference, then deletes remote object only when the final reference count becomes zero. `deleting` and recovery paths handle partial failures idempotently.
-- `processed_pages` ranges from 0 through `total_pages`; `total_pages` is populated after PyMuPDF validation. Enforce `processed_pages <= total_pages` once total_pages is non-null. Refresh `heartbeat_at` on each successful page/batch/stage progress; the stale watchdog measures time since heartbeat, not total job duration. Files over 500 pages return `413 PDF_PAGE_LIMIT_EXCEEDED`. Files requiring OCR on more than 40 pages return `413 OCR_PAGE_LIMIT_EXCEEDED` before embedding/indexing, with the user-facing message: “This PDF has more scanned pages than this free demo can process. Upload chapters separately or provide a searchable PDF.” Explain the same recovery path in the UI.
+- `processed_pages` ranges from 0 through `total_pages`; `total_pages` is populated after PyMuPDF validation. Enforce `processed_pages <= total_pages` once total_pages is non-null. Retry increments `ingestion_attempt` atomically; worker writes require the current attempt. Refresh `heartbeat_at` on each successful page/batch/stage progress; the stale watchdog measures time since heartbeat, not total job duration. Files over 500 pages return `413 PDF_PAGE_LIMIT_EXCEEDED`. Files requiring OCR on more than 40 pages return `413 OCR_PAGE_LIMIT_EXCEEDED` before embedding/indexing, with the user-facing message: “This PDF has more scanned pages than this free demo can process. Upload chapters separately or provide a searchable PDF.” Explain the same recovery path in the UI.
 - `search_tsv` is generated from chunk text. `embedding` is null until successful indexing. A source is `ready` only when all its chunks are indexed.
 
 ## 2. Authentication and authorization
@@ -225,7 +226,7 @@ Base path `/api`. JSON uses `application/json`; upload uses `multipart/form-data
 {"question":"string","conversation_id":"uuid|null","selected_source_ids":["uuid"]}
 ```
 
-`selected_source_ids` may be omitted or empty to include all ready sources; if supplied, every ID must belong to workspace and owner, otherwise `422 INVALID_SOURCE_SELECTION`. A null conversation creates one for authenticated users. Demo questions are ephemeral and `conversation_id` must be null. Response `200 text/event-stream`; events are defined below. Non-stream validation/auth failures use normal error envelope.
+`selected_source_ids` may be omitted or empty to include all ready sources; if supplied, every ID must belong to the workspace and owner, otherwise `422 INVALID_SOURCE_SELECTION`. Only ready sources from a valid selection are searched. A null conversation creates one for authenticated users. Demo questions are ephemeral and `conversation_id` must be null. Response `200 text/event-stream`; events are defined below. Non-stream validation/auth failures use normal error envelope.
 
 ### Curriculum Audit
 

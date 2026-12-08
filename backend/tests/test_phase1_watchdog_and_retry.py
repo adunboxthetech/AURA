@@ -103,6 +103,7 @@ async def test_retryable_vs_non_retryable_failed_source() -> None:
         # Simulate a retryable failure (e.g. stale timeout)
         await store.update_source_progress(
             src_id,
+            expected_attempt=(await store.get_source_by_id(src_id)).ingestion_attempt,
             status=SourceStatus.FAILED,
             error_code="INGESTION_STALE_TIMEOUT",
             error_message="Stalled",
@@ -120,6 +121,7 @@ async def test_retryable_vs_non_retryable_failed_source() -> None:
         # Simulate a non-retryable failure (e.g. OCR_PAGE_LIMIT_EXCEEDED) -> 409
         await store.update_source_progress(
             src_id,
+            expected_attempt=(await store.get_source_by_id(src_id)).ingestion_attempt,
             status=SourceStatus.FAILED,
             error_code="OCR_PAGE_LIMIT_EXCEEDED",
             error_message="Too many scanned pages",

@@ -11,21 +11,23 @@ from app import APP_VERSION
 DEMO_WORKSPACE_ID = "00000000-0000-4000-8000-000000000001"
 DEMO_WORKSPACE_NAME = "CS701 · Operating Systems & Algorithms (Demo)"
 RESERVED_DEMO_OWNER_ID = "__demo__"
+SCHEMA_EMBEDDING_DIMENSIONS = 768
 
 _PLACEHOLDER_MARKERS = (
     "replace-me",
     "your-neon-",
     "your-api-audience",
     "your-region",
-    "USER:PASSWORD@HOST",
+    "user:password@host",
+    "configure-current-supported-model",
 )
 
 
-def _is_missing_or_placeholder(value: str | SecretStr | None) -> bool:
+def is_missing_or_placeholder(value: str | SecretStr | None) -> bool:
     if value is None:
         return True
     raw = value.get_secret_value() if isinstance(value, SecretStr) else value
-    cleaned = raw.strip()
+    cleaned = raw.strip().lower()
     if not cleaned:
         return True
     return any(marker in cleaned for marker in _PLACEHOLDER_MARKERS)
@@ -89,7 +91,7 @@ class Settings(BaseSettings):
     # Embeddings and retrieval
     embedding_provider: str = "google"
     embedding_model: str = "configure-current-supported-model"
-    embedding_dimensions: int = Field(default=768, ge=1)
+    embedding_dimensions: int = SCHEMA_EMBEDDING_DIMENSIONS
     max_history_turns: int = Field(default=3, ge=0, le=20)
     max_context_tokens: int = Field(default=3500, ge=256)
     rrf_k: int = Field(default=60, ge=1)
@@ -139,6 +141,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_invariants(self) -> Settings:
+        if self.embedding_dimensions != SCHEMA_EMBEDDING_DIMENSIONS:
+            raise ValueError(
+                f"EMBEDDING_DIMENSIONS must be {SCHEMA_EMBEDDING_DIMENSIONS}. Changing it "
+                "requires a reviewed database migration and re-embedding."
+            )
         if self.max_ocr_pages > self.max_pdf_pages:
             raise ValueError("MAX_OCR_PAGES cannot exceed MAX_PDF_PAGES")
         if self.max_upload_mb > self.max_user_storage_mb:
@@ -159,7 +166,7 @@ class Settings(BaseSettings):
                 "OBJECT_STORAGE_SECRET_ACCESS_KEY": self.object_storage_secret_access_key,
             }
             for env_name, env_val in required_live.items():
-                if _is_missing_or_placeholder(env_val):
+                if is_missing_or_placeholder(env_val):
                     missing.append(env_name)
             if missing:
                 raise ValueError(
