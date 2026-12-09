@@ -106,6 +106,8 @@ messages (
   citations_json jsonb NOT NULL DEFAULT '[]'::jsonb,
   retrieval_trace_json jsonb NOT NULL DEFAULT '[]'::jsonb,
   abstained boolean NOT NULL DEFAULT false,
+  grounding_mode text NOT NULL DEFAULT 'sources' CHECK (grounding_mode IN ('sources','abstained','web_fallback')),
+  web_citations_json jsonb NOT NULL DEFAULT '[]'::jsonb,
   original_question text NULL,
   rewritten_question text NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -210,23 +212,26 @@ Base path `/api`. JSON uses `application/json`; upload uses `multipart/form-data
 ### Conversations and messages
 
 - `GET /api/workspaces/{workspace_id}/conversations` → `200 {"items":[Conversation]}` (owner only).
-- `POST /api/workspaces/{workspace_id}/conversations` body `{ "title":"string|null" }` → `201 Conversation`.
+- `POST /api/workspaces/{workspace_id}/conversations` body `{ "title":"string|null" }` → `201 Conversation`. Titles are trimmed and limited to 120 characters. An omitted or blank title becomes “New conversation.”
 - `GET /api/workspaces/{workspace_id}/conversations/{conversation_id}` → `200 Conversation`.
 - `DELETE /api/workspaces/{workspace_id}/conversations/{conversation_id}` → `204`, deleting messages.
-- `GET /api/workspaces/{workspace_id}/conversations/{conversation_id}/messages?limit=50&before=<datetime>` → `200 {"items":[Message],"next_before":"datetime|null"}`.
+- `GET /api/workspaces/{workspace_id}/conversations/{conversation_id}/messages?limit=50&before=<cursor>` → `200 {"items":[Message],"next_before":"string|null"}`. The limit is 1–100. Results are chronological and strictly older than the cursor. `before` accepts either an ISO-8601 UTC datetime or the tie-safe compound cursor `<iso_datetime>|<uuid>` emitted in `next_before`.
 - `DELETE /api/workspaces/{workspace_id}/conversations/{conversation_id}/messages/{message_id}` → `204`, owner only. Only user messages may be individually removed; assistant messages are retained for citation integrity.
 
-`Conversation = {"id":"uuid","workspace_id":"uuid","title":"string","created_at":"datetime","updated_at":"datetime"}`. `Message = {"id":"uuid","conversation_id":"uuid","role":"user|assistant","content":"string","citations_json":[],"retrieval_trace_json":[],"abstained":false,"created_at":"datetime"}` (`Message` may also include optional `"abstention_reason":"string|null"`, `"original_question":"string|null"`, and `"rewritten_question":"string|null"`). Demo chat is not persisted.
+`Conversation = {"id":"uuid","workspace_id":"uuid","title":"string","created_at":"datetime","updated_at":"datetime"}`. `Message = {"id":"uuid","conversation_id":"uuid","role":"user|assistant","content":"string","citations_json":[],"retrieval_trace_json":[],"abstained":false,"grounding_mode":"sources|abstained|web_fallback","web_citations_json":[],"created_at":"datetime"}` (`Message` may also include optional `"abstention_reason":"string|null"`, `"original_question":"string|null"`, and `"rewritten_question":"string|null"`). Demo chat is not persisted. Conversation and message routes require authentication and return `403 DEMO_READ_ONLY` for the demo workspace. Individual assistant deletes return `403 ASSISTANT_MESSAGE_PROTECTED`.
 
 ### Q&A SSE
 
 - `POST /api/workspaces/{workspace_id}/questions` requires bearer token except read-only demo access. Body:
 
 ```json
-{"question":"string","conversation_id":"uuid|null","selected_source_ids":["uuid"]}
+{"question":"string","conversation_id":"uuid|null","selected_source_ids":["uuid"],"allow_web_search":false,"preferred_provider":"default"}
 ```
 
-`selected_source_ids` may be omitted or empty to include all ready sources; if supplied, every ID must belong to the workspace and owner, otherwise `422 INVALID_SOURCE_SELECTION`. Only ready sources from a valid selection are searched. A null conversation creates one for authenticated users. Demo questions are ephemeral and `conversation_id` must be null. Response `200 text/event-stream`; events are defined below. Non-stream validation/auth failures use normal error envelope.
+`selected_source_ids` may be omitted or empty to include all ready sources; if supplied, every ID must belong to the workspace and owner, otherwise `422 INVALID_SOURCE_SELECTION`. Only ready sources from a valid selection are searched. A null conversation creates one for authenticated users. Demo questions are ephemeral and a non-null `conversation_id` returns `422 DEMO_NON_PERSISTENT_CHAT`. Response `200 text/event-stream`; events are defined below. Non-stream validation/auth failures use normal error envelope.
+
+- `allow_web_search` defaults to `false`. On a signed-in owned workspace, opt-in permits the configured web provider to try answering after uploaded sources fail the evidence check. The selected sources are always searched first. Demo opt-in returns `403 DEMO_WEB_SEARCH_FORBIDDEN`.
+- `preferred_provider` supports `default`, `groq`, and `gemini`. On an owned workspace this can prioritize a configured server provider for source-grounded answer generation. An unavailable preference leaves the configured order in effect. Model selection stays server-side. A non-default preference in the demo returns `403 DEMO_READ_ONLY`.
 
 ### Curriculum Audit
 
@@ -244,19 +249,20 @@ Syllabus source must be ready and `doc_type=syllabus`; comparison IDs must be re
 
 ## 4. SSE event contract
 
-Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `request_id`. IDs are strings. Events are ordered: `status` one or more; then either `abstained` or `token` events; then `citations`; optional `retrieval_trace` if requested; then `done`. A terminal `error` may occur at any point and is followed by stream close; no provider fallback after first token.
+Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `request_id`. IDs are strings. The stream starts with one or more `status` events, followed by `abstained` or `token` events, then `citations`, optional `web_citations`, optional `retrieval_trace`, and `done`. A persistent turn emits `status` with stage `saving` just before `done`. A terminal `error` closes the stream. Providers can fail over before the first text token.
 
 ```json
 {"event":"status","data":{"request_id":"uuid","stage":"rewriting|retrieving|generating|saving","message":"string"}}
 {"event":"token","data":{"request_id":"uuid","text":"string"}}
 {"event":"citations","data":{"request_id":"uuid","items":[{"chunk_id":"uuid","source_id":"uuid","source_name":"string","page_start":1,"page_end":2,"excerpt":"string","extraction_method":"embedded|ocr"}]}}
+{"event":"web_citations","data":{"request_id":"uuid","grounding_mode":"web_fallback","items":[{"title":"string","url":"string"}]}}
 {"event":"retrieval_trace","data":{"request_id":"uuid","items":[{"chunk_id":"uuid","source_name":"string","page_start":1,"dense_rank":1,"lexical_rank":null,"rrf_score":0.03,"extraction_method":"embedded|ocr"}]}}
 {"event":"abstained","data":{"request_id":"uuid","abstained":true,"reason":"insufficient_evidence","message":"The selected sources do not contain enough evidence to answer this."}}
 {"event":"error","data":{"request_id":"uuid","code":"PROVIDER_RATE_LIMITED","message":"The answer service is temporarily unavailable. Please retry later.","retryable":true}}
-{"event":"done","data":{"request_id":"uuid","conversation_id":"uuid|null","user_message_id":"uuid|null","assistant_message_id":"uuid|null","abstained":false}}
+{"event":"done","data":{"request_id":"uuid","conversation_id":"uuid|null","user_message_id":"uuid|null","assistant_message_id":"uuid|null","abstained":false,"grounding_mode":"sources|abstained|web_fallback"}}
 ```
 
-`token.text` is a delta, not the complete answer. `citations.items` only contains citations validated against chunks retrieved for this request. Retrieval trace is owner-only and optional; public demo trace must not reveal user data. If abstaining, emit no `token`; citations may be empty. `done.abstained` reflects final state. In demo mode message IDs and conversation ID are null.
+`token.text` is a delta, not the complete answer. `citations.items` only contains citations validated against chunks retrieved for this request. Retrieval trace is owner-only and optional; public demo trace must not reveal user data. Without web fallback, abstention emits zero `token` events and empty citations. With web fallback, `web_citations` carries web links separately from the empty PDF citation list and `done.abstained` stays `true` to record insufficient evidence from uploaded sources. Consumers may use the optional `done.grounding_mode` field to distinguish these outcomes. In demo mode message IDs and conversation ID are null.
 
 ## 5. Environment variables
 
@@ -310,14 +316,17 @@ Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `r
 | `DENSE_CANDIDATE_LIMIT` | `30` | Dense candidate count |
 | `LEXICAL_CANDIDATE_LIMIT` | `30` | Lexical candidate count |
 | `RETRIEVAL_TOP_K` | `8` | Final evidence count |
-| `ABSTENTION_THRESHOLD` | placeholder | Evaluated evidence threshold, not a probability |
-| `LLM_PRIMARY` | `groq` | Primary streaming provider |
-| `LLM_FALLBACK` | `gemini` | Fallback before first token only |
+| `ABSTENTION_THRESHOLD` | `configure-after-evaluation` | Phase 3 uses a provisional RRF cutoff of 0.015 and checks lexical or semantic relevance |
+| `LLM_PRIMARY` | `groq` | Primary provider, `groq\|gemini` |
+| `LLM_FALLBACK` | `gemini` | Pre-first-token fallback, `gemini\|groq\|none` |
 | `GROQ_API_KEY` | placeholder | Server-side provider secret |
 | `GEMINI_API_KEY` | placeholder | Server-side provider secret |
 | `LLM_PRIMARY_MODEL` | `configure-current-supported-model` | Verified active primary model ID |
 | `LLM_FALLBACK_MODEL` | `configure-current-supported-model` | Verified active fallback model ID |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | `60` | Provider timeout |
+| `WEB_SEARCH_PROVIDER` | `none` | Optional web fallback, `none\|tavily` |
+| `TAVILY_API_KEY` | `replace-me` | Server-only Tavily credential |
+| `TRUSTED_PROXY_HOSTS` | `127.0.0.1,::1,testclient` | Comma-separated proxy hosts trusted to supply `X-Forwarded-For` |
 | `RATE_LIMIT_USER_PER_MINUTE` | `20` | Authenticated request rate |
 | `RATE_LIMIT_IP_PER_MINUTE` | `10` | Anonymous/demo IP rate |
 | `RATE_LIMIT_UPLOADS_PER_HOUR` | `10` | Per-user upload rate; independent of source quota |

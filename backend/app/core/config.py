@@ -101,15 +101,19 @@ class Settings(BaseSettings):
     abstention_threshold: float | None = None
 
     # LLM providers (server-side secrets)
-    llm_primary: str = "groq"
-    llm_fallback: str = "gemini"
+    llm_primary: Literal["groq", "gemini"] = "groq"
+    llm_fallback: Literal["gemini", "groq", "none"] = "gemini"
     groq_api_key: SecretStr | None = None
     gemini_api_key: SecretStr | None = None
     llm_primary_model: str = "configure-current-supported-model"
     llm_fallback_model: str = "configure-current-supported-model"
     llm_request_timeout_seconds: int = Field(default=60, ge=1)
 
-    # Rate limits
+    web_search_provider: Literal["none", "tavily"] = "none"
+    tavily_api_key: SecretStr | None = None
+
+    # Rate limits and proxy trust
+    trusted_proxy_hosts: str = "127.0.0.1,::1,testclient"
     rate_limit_user_per_minute: int = Field(default=20, ge=1)
     rate_limit_ip_per_minute: int = Field(default=10, ge=1)
     rate_limit_uploads_per_hour: int = Field(default=10, ge=1)
@@ -182,6 +186,10 @@ class Settings(BaseSettings):
     @property
     def cors_expose_headers_list(self) -> list[str]:
         return [h.strip() for h in self.cors_expose_headers.split(",") if h.strip()]
+
+    @property
+    def trusted_proxy_hosts_list(self) -> list[str]:
+        return [h.strip() for h in self.trusted_proxy_hosts.split(",") if h.strip()]
 
     @property
     def database_url_str(self) -> str | None:

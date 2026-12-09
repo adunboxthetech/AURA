@@ -39,6 +39,7 @@ class FusedChunk:
     dense_rank: int | None
     lexical_rank: int | None
     rrf_score: float
+    dense_similarity: float | None = None
 
     def to_trace_item(self) -> RetrievalTraceItem:
         return RetrievalTraceItem(
@@ -85,6 +86,7 @@ def fuse_reciprocal_rank(
                 dense_rank=dense_rank,
                 lexical_rank=lexical_rank,
                 rrf_score=score,
+                dense_similarity=dense[chunk_id].raw_score if dense_rank is not None else None,
             )
         )
     fused.sort(

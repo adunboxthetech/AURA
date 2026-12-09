@@ -7,14 +7,15 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 from app.core.config import RESERVED_DEMO_OWNER_ID, SCHEMA_EMBEDDING_DIMENSIONS
 from app.core.errors import AppError
-from app.db.models import DocType, SourceStatus
+from app.db.models import DocType, MessageRole, SourceStatus
 from app.repositories.protocols import (
     DEMO_REINDEX_REQUIRED_MESSAGE,
     REINDEX_REQUIRED_CODE,
@@ -23,14 +24,24 @@ from app.repositories.protocols import (
     ChunkCandidate,
     ChunkCreate,
     ChunkRecord,
+    ConversationRecord,
     DeletionResult,
     DemoSeedSourceSpec,
+    MessageRecord,
+    MessagesPageRecord,
     SourceAbortedError,
     SourceRecord,
     StoredObjectRecord,
     UserQuotaSnapshot,
     WorkspaceRecord,
+    conversation_not_found,
+    conversation_title,
     filter_ready_source_selection,
+    format_message_cursor,
+    parse_message_cursor,
+    require_conversation_workspace,
+    require_user_message,
+    take_recent_turns_desc,
 )
 
 _STOPWORDS = frozenset({
@@ -59,6 +70,8 @@ class InMemoryPhase1Store:
         self._stored_objects: dict[UUID, dict[str, Any]] = {}
         self._objects_by_sha: dict[str, UUID] = {}
         self._sources: dict[UUID, dict[str, Any]] = {}
+        self._conversations: dict[UUID, ConversationRecord] = {}
+        self._messages: dict[UUID, list[MessageRecord]] = {}
         self._chunks: dict[UUID, list[ChunkRecord]] = {}
         self.simulated_db_usage_bytes: int = simulated_db_usage_bytes
 
@@ -206,6 +219,10 @@ class InMemoryPhase1Store:
                 obj_id = src["stored_object_id"]
                 ref_decrements[obj_id] = ref_decrements.get(obj_id, 0) + 1
 
+            for conversation in list(self._conversations.values()):
+                if conversation.workspace_id == workspace_id and conversation.owner_id == owner_id:
+                    del self._conversations[conversation.id]
+                    del self._messages[conversation.id]
             del self._workspaces[workspace_id]
 
             deletions: list[DeletionResult] = []
@@ -227,6 +244,156 @@ class InMemoryPhase1Store:
                     )
             self._object_cond.notify_all()
             return deletions
+
+    async def list_conversations(
+        self, workspace_id: UUID, owner_id: str
+    ) -> list[ConversationRecord]:
+        async with self._lock:
+            records = [
+                row for row in self._conversations.values()
+                if row.workspace_id == workspace_id and row.owner_id == owner_id
+            ]
+            return sorted(records, key=lambda row: (row.updated_at, row.id), reverse=True)
+
+    def _new_conversation(
+        self, workspace_id: UUID, owner_id: str, conversation_id: UUID, title: str | None
+    ) -> ConversationRecord:
+        ws = self._workspaces.get(workspace_id)
+        require_conversation_workspace(
+            exists=ws is not None and ws["owner_id"] == owner_id,
+            is_demo=ws is not None and ws["is_demo"],
+        )
+        now = _utcnow()
+        return ConversationRecord(
+            conversation_id, workspace_id, owner_id, conversation_title(title), now, now
+        )
+
+    async def create_conversation(
+        self, workspace_id: UUID, owner_id: str, title: str | None
+    ) -> ConversationRecord:
+        async with self._lock:
+            row = self._new_conversation(workspace_id, owner_id, uuid.uuid4(), title)
+            self._conversations[row.id] = row
+            self._messages[row.id] = []
+            return row
+
+    def _owned_conversation(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str
+    ) -> ConversationRecord | None:
+        row = self._conversations.get(conversation_id)
+        if row and row.workspace_id == workspace_id and row.owner_id == owner_id:
+            return row
+        return None
+
+    async def get_conversation(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str
+    ) -> ConversationRecord | None:
+        async with self._lock:
+            return self._owned_conversation(workspace_id, conversation_id, owner_id)
+
+    async def delete_conversation(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str
+    ) -> bool:
+        async with self._lock:
+            if self._owned_conversation(workspace_id, conversation_id, owner_id) is None:
+                return False
+            del self._messages[conversation_id]
+            del self._conversations[conversation_id]
+            return True
+
+    async def list_messages(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str,
+        *, limit: int = 50, before: datetime | str | None = None,
+    ) -> MessagesPageRecord:
+        cursor = parse_message_cursor(before)
+        async with self._lock:
+            if self._owned_conversation(workspace_id, conversation_id, owner_id) is None:
+                raise conversation_not_found()
+            ordered = sorted(
+                self._messages[conversation_id],
+                key=lambda row: (row.created_at, row.id),
+            )
+            if cursor is not None:
+                cursor_ts, cursor_id = cursor
+                if cursor_id is not None:
+                    matching = [
+                        row for row in ordered if (row.created_at, row.id) < (cursor_ts, cursor_id)
+                    ]
+                else:
+                    matching = [row for row in ordered if row.created_at < cursor_ts]
+            else:
+                matching = ordered
+            page = matching[-limit:]
+            next_before = (
+                format_message_cursor(page[0].created_at, page[0].id)
+                if len(matching) > limit and page
+                else None
+            )
+            return MessagesPageRecord(deepcopy(page), next_before)
+
+    async def get_recent_history(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str, *, max_turns: int
+    ) -> list[MessageRecord]:
+        async with self._lock:
+            if max_turns and self._owned_conversation(workspace_id, conversation_id, owner_id):
+                ordered = sorted(
+                    self._messages[conversation_id],
+                    key=lambda row: (row.created_at, row.id),
+                )
+                rows_desc = list(reversed(ordered[-((max_turns + 1) * 4) :]))
+                return deepcopy(take_recent_turns_desc(rows_desc, max_turns))
+            return []
+
+    async def append_qa_turn(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str, *,
+        user_content: str, assistant_content: str, citations_json: list[dict[str, Any]],
+        retrieval_trace_json: list[dict[str, Any]], abstained: bool,
+        original_question: str, rewritten_question: str,
+        new_conversation_title: str | None = None,
+        grounding_mode: str = "sources",
+        web_citations_json: Sequence[dict[str, Any]] = (),
+    ) -> tuple[MessageRecord, MessageRecord]:
+        async with self._lock:
+            if new_conversation_title is not None and conversation_id not in self._conversations:
+                row = self._new_conversation(
+                    workspace_id, owner_id, conversation_id, new_conversation_title
+                )
+            else:
+                row = self._owned_conversation(workspace_id, conversation_id, owner_id)
+                if row is None:
+                    raise conversation_not_found()
+
+            step = timedelta(microseconds=1)
+            user_time = max(_utcnow(), row.updated_at + step)
+            assistant_time = user_time + step
+            user = MessageRecord(
+                uuid.uuid4(), conversation_id, workspace_id, owner_id, MessageRole.USER,
+                user_content, [], [], False, original_question, rewritten_question, user_time,
+                "sources", [],
+            )
+            assistant = MessageRecord(
+                uuid.uuid4(), conversation_id, workspace_id, owner_id, MessageRole.ASSISTANT,
+                assistant_content, deepcopy(citations_json), deepcopy(retrieval_trace_json),
+                abstained, None, None, assistant_time,
+                grounding_mode, deepcopy(list(web_citations_json)),
+            )
+            self._conversations[conversation_id] = replace(row, updated_at=assistant_time)
+            self._messages.setdefault(conversation_id, []).extend((user, assistant))
+            return deepcopy(user), deepcopy(assistant)
+
+    async def delete_user_message(
+        self, workspace_id: UUID, conversation_id: UUID, message_id: UUID, owner_id: str
+    ) -> None:
+        async with self._lock:
+            rows = (
+                self._messages[conversation_id]
+                if self._owned_conversation(workspace_id, conversation_id, owner_id)
+                else []
+            )
+            message = next((row for row in rows if row.id == message_id), None)
+            require_user_message(message.role if message is not None else None)
+            if message is not None:
+                rows.remove(message)
 
     async def get_user_quota_usage(self, owner_id: str) -> UserQuotaSnapshot:
         async with self._lock:

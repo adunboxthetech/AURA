@@ -5,7 +5,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -20,6 +20,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    tuple_,
     update,
     values,
 )
@@ -28,7 +29,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import RESERVED_DEMO_OWNER_ID, SCHEMA_EMBEDDING_DIMENSIONS
 from app.core.errors import AppError
-from app.db.models import Chunk, DocType, SourceDocument, SourceStatus, StoredObject, Workspace
+from app.db.models import (
+    Chunk,
+    Conversation,
+    DocType,
+    Message,
+    MessageRole,
+    SourceDocument,
+    SourceStatus,
+    StoredObject,
+    Workspace,
+)
 from app.repositories.protocols import (
     DEMO_REINDEX_REQUIRED_MESSAGE,
     REINDEX_REQUIRED_CODE,
@@ -37,14 +48,24 @@ from app.repositories.protocols import (
     ChunkCandidate,
     ChunkCreate,
     ChunkRecord,
+    ConversationRecord,
     DeletionResult,
     DemoSeedSourceSpec,
+    MessageRecord,
+    MessagesPageRecord,
     SourceAbortedError,
     SourceRecord,
     StoredObjectRecord,
     UserQuotaSnapshot,
     WorkspaceRecord,
+    conversation_not_found,
+    conversation_title,
     filter_ready_source_selection,
+    format_message_cursor,
+    parse_message_cursor,
+    require_conversation_workspace,
+    require_user_message,
+    take_recent_turns_desc,
 )
 
 
@@ -353,6 +374,214 @@ class PostgresPhase1Store:
 
             await session.commit()
             return deletions
+
+    @staticmethod
+    def _conversation_scope(workspace_id: UUID, conversation_id: UUID, owner_id: str):
+        return (
+            Conversation.id == conversation_id,
+            Conversation.workspace_id == workspace_id,
+            Conversation.owner_id == owner_id,
+        )
+
+    @staticmethod
+    def _message_scope(workspace_id: UUID, conversation_id: UUID, owner_id: str):
+        return (
+            Message.conversation_id == conversation_id,
+            Message.workspace_id == workspace_id,
+            Message.owner_id == owner_id,
+        )
+
+    @staticmethod
+    def _to_conversation_record(row: Conversation) -> ConversationRecord:
+        return ConversationRecord(
+            row.id, row.workspace_id, row.owner_id, row.title, row.created_at, row.updated_at
+        )
+
+    @staticmethod
+    def _to_message_record(row: Message) -> MessageRecord:
+        return MessageRecord(
+            row.id, row.conversation_id, row.workspace_id, row.owner_id, row.role, row.content,
+            row.citations_json, row.retrieval_trace_json, row.abstained,
+            row.original_question, row.rewritten_question, row.created_at,
+            row.grounding_mode, row.web_citations_json,
+        )
+
+    async def list_conversations(
+        self, workspace_id: UUID, owner_id: str
+    ) -> list[ConversationRecord]:
+        stmt = (
+            select(Conversation)
+            .where(Conversation.workspace_id == workspace_id, Conversation.owner_id == owner_id)
+            .order_by(Conversation.updated_at.desc(), Conversation.id.desc())
+        )
+        async with self._session_factory() as session:
+            return [self._to_conversation_record(row) for row in await session.scalars(stmt)]
+
+    async def _new_conversation(
+        self, session: AsyncSession, workspace_id: UUID, owner_id: str,
+        conversation_id: UUID, title: str | None,
+    ) -> Conversation:
+        workspace = await session.scalar(
+            select(Workspace).where(
+                Workspace.id == workspace_id,
+                or_(
+                    Workspace.owner_id == owner_id,
+                    and_(Workspace.is_demo.is_(True), Workspace.owner_id == RESERVED_DEMO_OWNER_ID),
+                ),
+            ).with_for_update(read=True, key_share=True)
+        )
+        require_conversation_workspace(
+            exists=workspace is not None,
+            is_demo=workspace is not None and workspace.is_demo,
+        )
+        now = _utcnow()
+        row = Conversation(
+            id=conversation_id, workspace_id=workspace_id, owner_id=owner_id,
+            title=conversation_title(title), created_at=now, updated_at=now,
+        )
+        session.add(row)
+        return row
+
+    async def create_conversation(
+        self, workspace_id: UUID, owner_id: str, title: str | None
+    ) -> ConversationRecord:
+        async with self._session_factory.begin() as session:
+            row = await self._new_conversation(session, workspace_id, owner_id, uuid.uuid4(), title)
+            return self._to_conversation_record(row)
+
+    async def get_conversation(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str
+    ) -> ConversationRecord | None:
+        scope = self._conversation_scope(workspace_id, conversation_id, owner_id)
+        async with self._session_factory() as session:
+            row = await session.scalar(select(Conversation).where(*scope))
+            return self._to_conversation_record(row) if row else None
+
+    async def delete_conversation(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str
+    ) -> bool:
+        scope = self._conversation_scope(workspace_id, conversation_id, owner_id)
+        async with self._session_factory.begin() as session:
+            deleted_id = await session.scalar(
+                delete(Conversation).where(*scope).returning(Conversation.id)
+            )
+            return deleted_id is not None
+
+    async def list_messages(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str,
+        *, limit: int = 50, before: datetime | str | None = None,
+    ) -> MessagesPageRecord:
+        cursor = parse_message_cursor(before)
+        conversation_scope = self._conversation_scope(workspace_id, conversation_id, owner_id)
+        stmt = (
+            select(Message)
+            .where(*self._message_scope(workspace_id, conversation_id, owner_id))
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(limit + 1)
+        )
+        if cursor is not None:
+            cursor_ts, cursor_id = cursor
+            if cursor_id is not None:
+                stmt = stmt.where(tuple_(Message.created_at, Message.id) < (cursor_ts, cursor_id))
+            else:
+                stmt = stmt.where(Message.created_at < cursor_ts)
+        async with self._session_factory.begin() as session:
+            existing_id = await session.scalar(
+                select(Conversation.id).where(*conversation_scope)
+                .with_for_update(read=True, key_share=True)
+            )
+            if existing_id is None:
+                raise conversation_not_found()
+            rows = (await session.scalars(stmt)).all()
+            page = [self._to_message_record(row) for row in reversed(rows[:limit])]
+            next_before = (
+                format_message_cursor(page[0].created_at, page[0].id)
+                if len(rows) > limit and page
+                else None
+            )
+            return MessagesPageRecord(page, next_before)
+
+    async def get_recent_history(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str, *, max_turns: int
+    ) -> list[MessageRecord]:
+        if not max_turns:
+            return []
+        stmt = (
+            select(Message)
+            .where(*self._message_scope(workspace_id, conversation_id, owner_id))
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit((max_turns + 1) * 4)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.scalars(stmt)).all()
+            records_desc = [self._to_message_record(row) for row in rows]
+            return take_recent_turns_desc(records_desc, max_turns)
+
+    async def append_qa_turn(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str, *,
+        user_content: str, assistant_content: str, citations_json: list[dict[str, Any]],
+        retrieval_trace_json: list[dict[str, Any]], abstained: bool,
+        original_question: str, rewritten_question: str,
+        new_conversation_title: str | None = None,
+        grounding_mode: str = "sources",
+        web_citations_json: Sequence[dict[str, Any]] = (),
+    ) -> tuple[MessageRecord, MessageRecord]:
+        scope = self._conversation_scope(workspace_id, conversation_id, owner_id)
+        async with self._session_factory.begin() as session:
+            if new_conversation_title is not None:
+                row = await self._new_conversation(
+                    session, workspace_id, owner_id, conversation_id, new_conversation_title
+                )
+                await session.flush()
+                latest = row.updated_at
+            else:
+                latest = await session.scalar(
+                    select(Conversation.updated_at).where(*scope).with_for_update()
+                )
+                if latest is None:
+                    raise conversation_not_found()
+                # Cover pre-existing rows whose timestamps may be newer than updated_at.
+                newest_message = await session.scalar(
+                    select(func.max(Message.created_at))
+                    .where(*self._message_scope(workspace_id, conversation_id, owner_id))
+                )
+                if newest_message is not None:
+                    latest = max(latest, newest_message)
+
+            step = timedelta(microseconds=1)
+            user_time = max(_utcnow(), latest + step)
+            assistant_time = user_time + step
+            ownership = {
+                "conversation_id": conversation_id, "workspace_id": workspace_id,
+                "owner_id": owner_id,
+            }
+            user = Message(
+                **ownership, id=uuid.uuid4(), role=MessageRole.USER, content=user_content,
+                original_question=original_question, rewritten_question=rewritten_question,
+                citations_json=[], retrieval_trace_json=[], abstained=False,
+                grounding_mode="sources", web_citations_json=[], created_at=user_time,
+            )
+            assistant = Message(
+                **ownership, id=uuid.uuid4(), role=MessageRole.ASSISTANT, content=assistant_content,
+                citations_json=citations_json, retrieval_trace_json=retrieval_trace_json,
+                abstained=abstained, grounding_mode=grounding_mode,
+                web_citations_json=list(web_citations_json), created_at=assistant_time,
+            )
+            session.add_all((user, assistant))
+            await session.execute(
+                update(Conversation).where(*scope).values(updated_at=assistant_time)
+            )
+            return self._to_message_record(user), self._to_message_record(assistant)
+
+    async def delete_user_message(
+        self, workspace_id: UUID, conversation_id: UUID, message_id: UUID, owner_id: str
+    ) -> None:
+        scope = (*self._message_scope(workspace_id, conversation_id, owner_id),
+                 Message.id == message_id)
+        async with self._session_factory.begin() as session:
+            role = await session.scalar(select(Message.role).where(*scope).with_for_update())
+            require_user_message(role)
+            await session.execute(delete(Message).where(*scope, Message.role == MessageRole.USER))
 
     async def get_user_quota_usage(self, owner_id: str) -> UserQuotaSnapshot:
         async with self._session_factory() as session:

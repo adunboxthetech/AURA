@@ -20,12 +20,16 @@ from app.embeddings.google_provider import GoogleEmbeddingProvider
 from app.embeddings.indexer import EmbeddingChunkIndexer
 from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
 from app.embeddings.protocol import EmbeddingProvider
+from app.providers.protocol import WebSearchLLMProvider
+from app.providers.router import FailoverLLMRouter
+from app.providers.web_search import build_web_search_provider
 from app.repositories.memory import InMemoryPhase1Store
 from app.repositories.postgres import PostgresPhase1Store
 from app.repositories.protocols import Phase1Store
 from app.retrieval.service import HybridRetrievalService
 from app.services.demo_seed import seed_offline_demo_corpus
 from app.services.ingestion import ChunkIndexer, IngestionService
+from app.services.qa_service import QAService
 from app.services.watchdog import run_startup_reconciliation, watchdog_loop
 from app.storage.memory import InMemoryObjectStorage
 from app.storage.protocol import ObjectStorage
@@ -44,6 +48,9 @@ def create_app(
     chunk_indexer: ChunkIndexer | None = None,
     embedding_provider: EmbeddingProvider | None = None,
     retrieval_service: HybridRetrievalService | None = None,
+    llm_router: FailoverLLMRouter | None = None,
+    web_search_provider: WebSearchLLMProvider | None = None,
+    qa_service: QAService | None = None,
     enable_watchdog: bool | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_settings()
@@ -84,6 +91,19 @@ def create_app(
     )
     resolved_retrieval = retrieval_service or HybridRetrievalService(
         store=resolved_store, embedding_provider=resolved_provider, settings=resolved_settings
+    )
+    resolved_llm = (
+        FailoverLLMRouter.from_settings(resolved_settings)
+        if resolved_settings.offline_demo_mode or llm_router is None else llm_router
+    )
+    resolved_web_search = None
+    if not resolved_settings.offline_demo_mode:
+        resolved_web_search = web_search_provider or build_web_search_provider(
+            resolved_settings, resolved_llm
+        )
+    resolved_qa = qa_service or QAService(
+        store=resolved_store, retrieval_service=resolved_retrieval, settings=resolved_settings,
+        llm_router=resolved_llm, web_search_provider=resolved_web_search,
     )
     resolved_ingestion = IngestionService(
         store=resolved_store,
@@ -149,6 +169,9 @@ def create_app(
     app.state.ingestion_service = resolved_ingestion
     app.state.embedding_provider = resolved_provider
     app.state.retrieval_service = resolved_retrieval
+    app.state.llm_router = resolved_llm
+    app.state.web_search_provider = resolved_web_search
+    app.state.qa_service = resolved_qa
     app.state.demo_seeded = False
     app.state.demo_seed_lock = asyncio.Lock()
 

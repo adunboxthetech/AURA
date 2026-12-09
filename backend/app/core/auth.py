@@ -101,7 +101,7 @@ class NeonAuthVerifier:
         self._settings = settings
         if key_provider is not None:
             self._key_provider: JWKSKeyProvider | None = key_provider
-        elif settings.neon_auth_jwks_url:
+        elif not settings.offline_demo_mode and settings.neon_auth_jwks_url:
             self._key_provider = HttpJWKSKeyProvider(settings.neon_auth_jwks_url)
         else:
             self._key_provider = None
