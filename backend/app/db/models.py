@@ -371,6 +371,12 @@ class Message(Base):
     abstained: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa_text("false")
     )
+    grounding_mode: Mapped[str] = mapped_column(
+        Text, nullable=False, default="sources", server_default=sa_text("'sources'")
+    )
+    web_citations_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
     original_question: Mapped[str | None] = mapped_column(Text, nullable=True)
     rewritten_question: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -378,6 +384,10 @@ class Message(Base):
     )
 
     __table_args__ = (
+        CheckConstraint(
+            "grounding_mode IN ('sources','abstained','web_fallback')",
+            name="messages_grounding_mode_valid",
+        ),
         ForeignKeyConstraint(
             ["conversation_id", "workspace_id", "owner_id"],
             ["conversations.id", "conversations.workspace_id", "conversations.owner_id"],

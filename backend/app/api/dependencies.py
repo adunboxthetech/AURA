@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import Depends, Header, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -69,14 +70,20 @@ async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
         yield session
 
 
-def _extract_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        first = forwarded.split(",", 1)[0].strip()
-        if first:
-            return first
-    if request.client and request.client.host:
-        return request.client.host
+def _extract_client_ip(request: Request, settings: Settings) -> str:
+    client_host = request.client.host if request.client and request.client.host else None
+    trusted_proxies = set(settings.trusted_proxy_hosts_list)
+    if client_host and client_host in trusted_proxies:
+        forwarded = request.headers.get("X-Forwarded-For")
+        if forwarded:
+            hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+            for hop in reversed(hops):
+                if hop not in trusted_proxies:
+                    return hop
+            if hops:
+                return hops[0]
+    if client_host:
+        return client_host
     return "unknown"
 
 
@@ -85,7 +92,7 @@ async def enforce_ip_rate_limit(
     settings: Annotated[Settings, Depends(get_app_settings)],
     limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> None:
-    client_ip = _extract_client_ip(request)
+    client_ip = _extract_client_ip(request, settings)
     result = await limiter.check(
         f"ip:{client_ip}",
         limit=settings.rate_limit_ip_per_minute,
@@ -178,25 +185,26 @@ async def enforce_upload_rate_limit(
 
 async def enforce_workspace_read_rate_limit(
     request: Request,
+    workspace_id: UUID,
     user: Annotated[AuthenticatedUser | None, Depends(get_optional_current_user)],
     settings: Annotated[Settings, Depends(get_app_settings)],
     limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> AuthenticatedUser | None:
-    if user is not None:
-        result = await limiter.check(
-            f"user:{user.owner_id}",
-            limit=settings.rate_limit_user_per_minute,
-            window_seconds=60,
-        )
-        msg = "Too many requests for this account. Please retry later."
-    else:
-        client_ip = _extract_client_ip(request)
+    if workspace_id == UUID(settings.demo_workspace_id) or user is None:
+        client_ip = _extract_client_ip(request, settings)
         result = await limiter.check(
             f"ip:{client_ip}",
             limit=settings.rate_limit_ip_per_minute,
             window_seconds=60,
         )
         msg = "Too many requests from this IP. Please retry later."
+    else:
+        result = await limiter.check(
+            f"user:{user.owner_id}",
+            limit=settings.rate_limit_user_per_minute,
+            window_seconds=60,
+        )
+        msg = "Too many requests for this account. Please retry later."
 
     if not result.allowed:
         raise AppError(

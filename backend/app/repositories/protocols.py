@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID
 
+from pydantic import AwareDatetime, TypeAdapter, ValidationError
+
 from app.core.errors import AppError
-from app.db.models import ChunkContentType, DocType, ExtractionMethod, SourceStatus
+from app.db.models import ChunkContentType, DocType, ExtractionMethod, MessageRole, SourceStatus
 
 REINDEX_REQUIRED_CODE = "EMBEDDING_REINDEX_REQUIRED"
 REINDEX_REQUIRED_MESSAGE = "This source was indexed before embeddings were enabled. Please retry."
@@ -28,6 +30,156 @@ class WorkspaceRecord:
     storage_used_bytes: int
     created_at: datetime
     updated_at: datetime
+
+
+@dataclass(frozen=True)
+class ConversationRecord:
+    id: UUID
+    workspace_id: UUID
+    owner_id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class MessageRecord:
+    id: UUID
+    conversation_id: UUID
+    workspace_id: UUID
+    owner_id: str
+    role: MessageRole
+    content: str
+    citations_json: list[dict[str, Any]]
+    retrieval_trace_json: list[dict[str, Any]]
+    abstained: bool
+    original_question: str | None
+    rewritten_question: str | None
+    created_at: datetime
+    grounding_mode: str = "sources"
+    web_citations_json: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class MessagesPageRecord:
+    items: list[MessageRecord]
+    next_before: str | None
+
+
+_AWARE_DT = TypeAdapter(AwareDatetime)
+
+
+def format_message_cursor(created_at: datetime, message_id: UUID) -> str:
+    return f"{created_at.astimezone(UTC).isoformat()}|{message_id}"
+
+
+def parse_message_cursor(before: datetime | str | None) -> tuple[datetime, UUID | None] | None:
+    if before is None:
+        return None
+    if isinstance(before, datetime):
+        if before.tzinfo is None or before.utcoffset() is None:
+            raise AppError(
+                status_code=422,
+                code="VALIDATION_ERROR",
+                message="Pagination cursor must include a timezone.",
+            )
+        return before, None
+    cleaned = before.strip()
+    if not cleaned:
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message="Invalid pagination cursor.",
+        )
+    if "|" in cleaned:
+        parts = cleaned.split("|")
+        if len(parts) != 2:
+            raise AppError(
+                status_code=422,
+                code="VALIDATION_ERROR",
+                message="Invalid pagination cursor.",
+            )
+        ts_part, id_part = parts
+        try:
+            ts = _AWARE_DT.validate_python(ts_part)
+            msg_id = UUID(id_part)
+        except (ValidationError, ValueError) as exc:
+            raise AppError(
+                status_code=422,
+                code="VALIDATION_ERROR",
+                message="Invalid pagination cursor.",
+            ) from exc
+        return ts, msg_id
+    try:
+        ts = _AWARE_DT.validate_python(cleaned)
+    except ValidationError as exc:
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message="Invalid pagination cursor.",
+        ) from exc
+    return ts, None
+
+
+def take_recent_turns_desc(
+    rows_desc: Sequence[MessageRecord], max_turns: int
+) -> list[MessageRecord]:
+    """Group descending messages into turns (assistant terminates a turn) and take last max_turns."""
+    if max_turns <= 0 or not rows_desc:
+        return []
+    turns: list[list[MessageRecord]] = []
+    idx = 0
+    total = len(rows_desc)
+    while idx < total and len(turns) < max_turns:
+        msg = rows_desc[idx]
+        if msg.role == MessageRole.ASSISTANT:
+            turn = [msg]
+            if idx + 1 < total and rows_desc[idx + 1].role == MessageRole.USER:
+                turn.append(rows_desc[idx + 1])
+                idx += 2
+            else:
+                idx += 1
+            turns.append(list(reversed(turn)))
+        else:
+            turns.append([msg])
+            idx += 1
+    ordered: list[MessageRecord] = []
+    for turn in reversed(turns):
+        ordered.extend(turn)
+    return ordered
+
+
+def conversation_title(title: str | None) -> str:
+    title = (title or "").strip()
+    if len(title) > 120 or "\x00" in title:
+        raise AppError(
+            status_code=422, code="VALIDATION_ERROR",
+            message="Enter a valid conversation title of at most 120 characters.",
+        )
+    return title or "New conversation"
+
+
+def conversation_not_found() -> AppError:
+    return AppError(
+        status_code=404, code="CONVERSATION_NOT_FOUND", message="Conversation was not found."
+    )
+
+
+def require_conversation_workspace(*, exists: bool, is_demo: bool) -> None:
+    if is_demo:
+        raise AppError(status_code=403, code="DEMO_READ_ONLY", message="Demo workspace is read-only.")
+    if not exists:
+        raise AppError(status_code=404, code="WORKSPACE_NOT_FOUND", message="Workspace was not found.")
+
+
+def require_user_message(role: MessageRole | None) -> None:
+    if role is None:
+        raise AppError(status_code=404, code="MESSAGE_NOT_FOUND", message="Message was not found.")
+    if role != MessageRole.USER:
+        raise AppError(
+            status_code=403, code="ASSISTANT_MESSAGE_PROTECTED",
+            message="Assistant messages are retained for citation integrity.",
+        )
 
 
 @dataclass(frozen=True)
@@ -187,6 +339,46 @@ class Phase1Store(Protocol):
     async def delete_workspace(
         self, workspace_id: UUID, owner_id: str
     ) -> list[DeletionResult] | None: ...
+
+    # Conversations and messages
+    async def list_conversations(
+        self, workspace_id: UUID, owner_id: str
+    ) -> list[ConversationRecord]: ...
+
+    async def create_conversation(
+        self, workspace_id: UUID, owner_id: str, title: str | None
+    ) -> ConversationRecord: ...
+
+    async def get_conversation(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str
+    ) -> ConversationRecord | None: ...
+
+    async def delete_conversation(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str
+    ) -> bool: ...
+
+    async def list_messages(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str,
+        *, limit: int = 50, before: datetime | str | None = None,
+    ) -> MessagesPageRecord: ...
+
+    async def get_recent_history(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str, *, max_turns: int
+    ) -> list[MessageRecord]: ...
+
+    async def append_qa_turn(
+        self, workspace_id: UUID, conversation_id: UUID, owner_id: str, *,
+        user_content: str, assistant_content: str, citations_json: list[dict[str, Any]],
+        retrieval_trace_json: list[dict[str, Any]], abstained: bool,
+        original_question: str, rewritten_question: str,
+        new_conversation_title: str | None = None,
+        grounding_mode: str = "sources",
+        web_citations_json: Sequence[dict[str, Any]] = (),
+    ) -> tuple[MessageRecord, MessageRecord]: ...
+
+    async def delete_user_message(
+        self, workspace_id: UUID, conversation_id: UUID, message_id: UUID, owner_id: str
+    ) -> None: ...
 
     # Quotas & circuit breakers
     async def get_user_quota_usage(self, owner_id: str) -> UserQuotaSnapshot: ...

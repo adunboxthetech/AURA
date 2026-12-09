@@ -83,3 +83,12 @@ def test_secret_fields_are_redacted_in_repr() -> None:
     dumped = repr(settings)
     assert "gsk_super_secret_value" not in dumped
     assert "gem_super_secret_value" not in dumped
+
+
+def test_gemini_web_search_provider_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            offline_demo_mode=True,
+            web_search_provider="gemini",  # type: ignore[arg-type]
+        )

@@ -112,6 +112,8 @@ async def seed_offline_demo_corpus(
             (
                 "1.2 Virtual Memory and Page Replacement\n"
                 "When a page fault occurs, the operating system loads the missing page from backing store. "
+                "Belady's anomaly occurs when increasing the number of page frames increases "
+                "page faults under FIFO replacement. "
                 "Least Recently Used (LRU) approximates Optimal replacement using recent access history "
                 "and avoids Belady's anomaly because it is a stack algorithm."
             ),

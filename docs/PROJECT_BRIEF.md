@@ -20,7 +20,8 @@ Visitors can open a one-click, read-only Demo Workspace without signup. The left
 - Hosted embeddings in batches of 64 with bounded exponential backoff/retry; PostgreSQL `pgvector` + `tsvector` hybrid retrieval and RRF.
 - Persistent conversations/messages; lightweight follow-up query rewriting uses at most the last three turns and stays within 3,500 context tokens.
 - Optional selected-source filtering for Q&A.
-- Groq-primary SSE answer generation, Gemini fallback before the first token, deterministic citation validation, evidence-based abstention, and persisted compact retrieval traces.
+- Configurable Groq/Gemini SSE answer generation with failover before the first token, deterministic citation validation, evidence-based abstention, and persisted compact retrieval traces.
+- Signed-in users can opt into Web Search when uploaded sources lack evidence. The search provider receives only the standalone question. Web references are displayed separately from PDF citations when the frontend integration is added.
 - Curriculum Coverage & Gap Analyzer: syllabus-tagged sources define topics; notes/PYQ chunks provide semantic + lexical evidence; results are `covered`, `weak`, or `missing`, with validated exact-page citations.
 - `OFFLINE_DEMO_MODE` uses pre-cached permitted fixtures with deterministic, visibly labeled responses and no provider calls.
 
