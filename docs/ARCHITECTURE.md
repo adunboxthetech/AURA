@@ -65,7 +65,7 @@ When a signed-in user opts into Web Search and the selected PDFs lack evidence, 
 
 ## Curriculum audit
 
-A user selects a ready syllabus and at least one ready notes or PYQ source. The audit service extracts up to 40 topics and scores each topic using normalized reciprocal rank fusion and distinctive term overlap. It stores the selected source IDs, algorithm version, status, and topic results in `curriculum_audits`. Covered and weak topics cite up to two retrieved chunks with their stored page and extraction details. Missing topics have an empty citation list. A restart marks interrupted audits failed so the owner can run them again. The offline demo seeds a read-only audit using its fixture syllabus and notes.
+A user selects a ready syllabus and at least one ready notes or PYQ source. The audit service extracts up to 40 topics and scores each topic using normalized reciprocal rank fusion and distinctive term overlap. It stores the selected source IDs, algorithm version, status, and topic results in `curriculum_audits`. Covered and weak topics cite up to two retrieved chunks with their stored page and extraction details. Missing topics have an empty citation list. Startup reconciliation and the periodic watchdog fail stale `processing` audits after the configured `INGESTION_STALE_TIMEOUT_SECONDS` timeout so the owner can run them again. The offline demo seeds a read-only audit using its fixture syllabus and notes.
 
 ## PDF viewer and caching
 

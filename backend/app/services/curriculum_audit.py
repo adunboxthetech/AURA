@@ -72,6 +72,15 @@ def _repeated_lines(chunks: Sequence[ChunkRecord]) -> set[str]:
     return {line for line, pages in pages_by_line.items() if len(pages) >= 2}
 
 
+def _is_noise_line(line: str, repeated: set[str]) -> bool:
+    cleaned = line.strip()
+    if not cleaned or _PAGE_NUMBER.fullmatch(cleaned):
+        return True
+    if _MODULE.match(cleaned) or _BULLET.match(cleaned):
+        return False
+    return cleaned.casefold() in repeated or bool(_FOOTER_BOILERPLATE.match(cleaned))
+
+
 def extract_topics(chunks: Sequence[ChunkRecord]) -> list[tuple[str | None, str]]:
     topics: dict[tuple[str | None, str], tuple[str | None, str]] = {}
     module: str | None = None
@@ -85,23 +94,18 @@ def extract_topics(chunks: Sequence[ChunkRecord]) -> list[tuple[str | None, str]
             topics.setdefault(key, (module, topic))
 
     for chunk in chunks:
-        lines = [line.strip() for line in chunk.text.splitlines()]
-        has_module_heading = any(_MODULE.match(line) for line in lines)
+        filtered_lines = [
+            cleaned
+            for raw in chunk.text.splitlines()
+            if not _is_noise_line(cleaned := raw.strip(), repeated)
+        ]
+        has_module_heading = any(_MODULE.match(line) for line in filtered_lines)
         found_structure = False
-        if (
-            not module and not has_module_heading and chunk.section_heading
-            and _MODULE.match(chunk.section_heading)
-        ):
-            module = _clean_topic(chunk.section_heading)
-        for line in lines:
-            if not line or _PAGE_NUMBER.fullmatch(line):
-                continue
-            if (
-                not _MODULE.match(line)
-                and not _BULLET.match(line)
-                and (line.casefold() in repeated or _FOOTER_BOILERPLATE.match(line))
-            ):
-                continue
+        heading = chunk.section_heading.strip() if chunk.section_heading else ""
+        safe_heading = heading if heading and not _is_noise_line(heading, repeated) else None
+        if not module and not has_module_heading and safe_heading and _MODULE.match(safe_heading):
+            module = _clean_topic(safe_heading)
+        for line in filtered_lines:
             if _MODULE.match(line):
                 next_module = _clean_topic(line)
                 if next_module != module:
@@ -123,8 +127,15 @@ def extract_topics(chunks: Sequence[ChunkRecord]) -> list[tuple[str | None, str]
                 if len(topics) >= MAX_TOPICS:
                     return list(topics.values())[:MAX_TOPICS]
         if not found_structure:
-            first_sentence = re.split(r"(?<=[.!?])\s+|\n", chunk.text.strip(), maxsplit=1)[0]
-            add(chunk.section_heading or first_sentence)
+            filtered_text = "\n".join(filtered_lines).strip()
+            first_sentence = (
+                re.split(r"(?<=[.!?])\s+|\n", filtered_text, maxsplit=1)[0]
+                if filtered_text
+                else ""
+            )
+            fallback = safe_heading or first_sentence
+            if fallback:
+                add(fallback)
     if module and not module_has_topics:
         add(_MODULE.sub("", module) or module)
     return list(topics.values())[:MAX_TOPICS]
@@ -250,7 +261,7 @@ class CurriculumAuditService:
             workspace_id, owner_id, comparison_source_ids, allow_demo=allow_demo,
         )
         topics = []
-        for idx, (module, topic) in enumerate(extract_topics(syllabus), start=1):
+        for module, topic in extract_topics(syllabus):
             result = await self._retrieval.retrieve(
                 workspace_id=workspace_id, owner_id=owner_id, query=topic,
                 selected_source_ids=comparison_source_ids, allow_demo=allow_demo, include_trace=False,
@@ -260,8 +271,10 @@ class CurriculumAuditService:
                 and (chunk.workspace_id, chunk.owner_id) == (workspace_id, owner_id)
             ]
             topics.append(_topic_result(module, topic, chunks, doc_types, self._rrf_k))
-            if audit_id is not None and idx % 5 == 0:
-                await self._store.touch_curriculum_audit(audit_id, workspace_id, owner_id)
+            if audit_id is not None and not await self._store.touch_curriculum_audit(
+                audit_id, workspace_id, owner_id
+            ):
+                break
         return {"topics": topics}
 
     async def run_audit(self, audit_id: UUID, workspace_id: UUID, owner_id: str) -> None:

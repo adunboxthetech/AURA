@@ -281,3 +281,34 @@ test('compressPdfLossless detects digitally signed PDFs and refuses rewriting', 
     (err) => err instanceof Error && err.message === DIGITAL_SIGNATURE_ERROR_MESSAGE,
   );
 });
+
+test('compressPdfLossless allows text form fields and blank unsigned signature boxes', async () => {
+  const { PDFDocument, PDFName } = await import('pdf-lib');
+
+  const formDoc = await PDFDocument.create();
+  formDoc.addPage();
+  const form = formDoc.getForm();
+  const textField = form.createTextField('studentName');
+  textField.setText('Alice');
+  const radio = form.createRadioGroup('consent');
+  radio.addOptionToPage('Yes', formDoc.getPage(0), { x: 20, y: 20, width: 12, height: 12 });
+  radio.select('Yes');
+
+  const blankSigField = formDoc.context.obj({
+    FT: PDFName.of('Sig'),
+    T: 'AdvisorSignature',
+  });
+  const blankSigRef = formDoc.context.register(blankSigField);
+  formDoc.catalog.getOrCreateAcroForm().addField(blankSigRef);
+
+  const formBytes = await formDoc.save({ useObjectStreams: false });
+  const reloadedForm = await PDFDocument.load(formBytes);
+  assert.equal(await hasPdfDigitalSignature(reloadedForm), false);
+
+  const formFile = new File([new Uint8Array(formBytes)], 'university-form.pdf', {
+    type: 'application/pdf',
+  });
+  const compressed = await compressPdfLossless(formFile);
+  assert.equal(compressed.file.name, 'university-form.pdf');
+  assert.ok(compressed.compressedBytes > 0);
+});

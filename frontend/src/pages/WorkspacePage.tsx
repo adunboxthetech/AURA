@@ -83,6 +83,16 @@ function readInitialTheme(): ThemeMode {
   return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
 }
 
+function isTerminalAuditPollError(error: unknown): boolean {
+  return (
+    error instanceof ApiClientError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.status !== 429
+  );
+}
+
 export function WorkspacePage() {
   const apiClient: AuraApiClient = useMemo(() => getAuraApiClient(), []);
 
@@ -376,11 +386,13 @@ export function WorkspacePage() {
     if (!activeWorkspaceId || !processingAuditId) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
+    let consecutiveErrors = 0;
     const interval = apiClient.isOfflineDemo ? 500 : 5_000;
     const poll = async () => {
       try {
         const updated = await apiClient.getCurriculumAudit(activeWorkspaceId, processingAuditId);
         if (!active) return;
+        consecutiveErrors = 0;
         setActiveAudit(updated);
         if (updated.status === 'processing') timer = setTimeout(poll, interval);
         else {
@@ -389,14 +401,20 @@ export function WorkspacePage() {
         }
       } catch (error) {
         if (!active) return;
-        if (error instanceof ApiClientError && error.status === 429) {
-          timer = setTimeout(poll, Math.max(interval, (error.retryAfterSeconds ?? 0) * 1_000));
-        } else {
+        if (isTerminalAuditPollError(error)) {
           setAuditPollDelayMs(null);
           setActiveAudit(null);
           setRunningAudit(false);
           setAuditError(error instanceof Error ? error.message : 'Unable to get audit results.');
+          return;
         }
+        consecutiveErrors += 1;
+        const backoff = Math.min(30_000, interval * 2 ** Math.min(consecutiveErrors - 1, 3));
+        const retryAfterMs =
+          error instanceof ApiClientError && error.retryAfterSeconds
+            ? error.retryAfterSeconds * 1_000
+            : 0;
+        timer = setTimeout(poll, Math.max(backoff, retryAfterMs));
       }
     };
     timer = setTimeout(poll, auditPollDelayMs ?? interval);
@@ -810,6 +828,15 @@ export function WorkspacePage() {
           switch (evt.event) {
             case 'status':
               setStreamStatus(evt.data.message);
+              if (evt.data.stage === 'generating' && /\bweb\b/i.test(evt.data.message)) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === tempAssistantId
+                      ? { ...m, grounding_mode: 'web_fallback' }
+                      : m,
+                  ),
+                );
+              }
               break;
             case 'token':
               setMessages((prev) =>
@@ -974,10 +1001,12 @@ export function WorkspacePage() {
           setRunningAudit(initial.status === 'processing');
         } catch (pollErr) {
           if (request !== auditRequestRef.current) return;
-          if (pollErr instanceof ApiClientError && pollErr.status === 429) {
-            setAuditPollDelayMs(
-              Math.max(interval, (pollErr.retryAfterSeconds ?? 0) * 1_000),
-            );
+          if (!isTerminalAuditPollError(pollErr)) {
+            const retryAfterMs =
+              pollErr instanceof ApiClientError && pollErr.retryAfterSeconds
+                ? pollErr.retryAfterSeconds * 1_000
+                : 0;
+            setAuditPollDelayMs(Math.max(interval, retryAfterMs));
             setRunningAudit(true);
           } else {
             setActiveAudit(null);

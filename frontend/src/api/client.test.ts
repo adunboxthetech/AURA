@@ -110,10 +110,10 @@ test('an invalid refreshed JWT produces one final 401', async (t) => {
   assert.equal(refreshes, 1);
 });
 
-function makeJwt(sub: string): string {
+function makeJwt(sub: string, jti = '1'): string {
   const encode = (obj: unknown) =>
     Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
-  return `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub })}.signature`;
+  return `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub, jti })}.signature`;
 }
 
 test('401 on Alice POST /workspaces is not replayed when Neon refresh returns Bob JWT', async (t) => {
@@ -186,4 +186,72 @@ test('failed Neon sign-out throws ApiClientError SIGNOUT_FAILED without dropping
       error.code === 'SIGNOUT_FAILED' &&
       error.retryable === true,
   );
+});
+
+test('transient 500 and network failures on /get-session preserve bearer token for retry', async (t) => {
+  const aliceJwt = makeJwt('user-alice', 'old');
+  const refreshedAliceJwt = makeJwt('user-alice', 'refreshed');
+  let sessionAttempt = 0;
+  const authHeadersSeen: Array<string | null> = [];
+
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    if (url === `${NEON}/get-session`) {
+      sessionAttempt += 1;
+      if (sessionAttempt === 1) {
+        return new Response(null, { status: 500 });
+      }
+      if (sessionAttempt === 2) {
+        throw new TypeError('Temporary network drop');
+      }
+      if (sessionAttempt === 3) {
+        return Response.json({}, { headers: { 'set-auth-jwt': refreshedAliceJwt } });
+      }
+      return new Response(null, { status: 401 });
+    }
+    const authHeader = new Headers(options.headers).get('Authorization');
+    authHeadersSeen.push(authHeader);
+    if (authHeader === `Bearer ${refreshedAliceJwt}`) {
+      return Response.json({ items: [] });
+    }
+    return new Response(null, { status: 401 });
+  });
+
+  const client = new HttpAuraApiClient(API, NEON);
+  client.setAccessToken(aliceJwt);
+
+  // 1st attempt: /get-session returns 500 -> rejects 401, but preserves aliceJwt
+  await assert.rejects(
+    client.listWorkspaces(),
+    (error) => error instanceof ApiClientError && error.status === 401,
+  );
+
+  // 2nd attempt: /get-session throws network error -> still sends aliceJwt & preserves it
+  await assert.rejects(
+    client.listWorkspaces(),
+    (error) => error instanceof ApiClientError && error.status === 401,
+  );
+
+  // 3rd attempt: /get-session recovers -> replays with refreshedAliceJwt and succeeds
+  const res = await client.listWorkspaces();
+  assert.deepEqual(res, { items: [] });
+  assert.deepEqual(authHeadersSeen, [
+    `Bearer ${aliceJwt}`,
+    `Bearer ${aliceJwt}`,
+    `Bearer ${aliceJwt}`,
+    `Bearer ${refreshedAliceJwt}`,
+  ]);
+
+  // 4th attempt: confirmed 401 from /get-session DOES clear the bearer token
+  client.setAccessToken(aliceJwt);
+  await assert.rejects(
+    client.listWorkspaces(),
+    (error) => error instanceof ApiClientError && error.status === 401,
+  );
+  // Next request has no bearer left and does not call /get-session again
+  const sessionsBefore = sessionAttempt;
+  await assert.rejects(
+    client.listWorkspaces(),
+    (error) => error instanceof ApiClientError && error.status === 401,
+  );
+  assert.equal(sessionAttempt, sessionsBefore);
 });

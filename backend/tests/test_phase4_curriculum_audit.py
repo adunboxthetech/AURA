@@ -222,9 +222,45 @@ async def test_run_audit_touches_updated_at_periodically(audit_workspace, monkey
 
     monkeypatch.setattr(store, "touch_curriculum_audit", spy_touch)
     await app.state.curriculum_audit_service.run_audit(audit.id, workspace.id, "alice")
-    assert touches == 2  # 12 topics -> touched at topic 5 and topic 10
+    assert touches == 12
     finished = await store.get_curriculum_audit(workspace.id, audit.id, "alice")
     assert finished is not None and finished.status == "ready"
+
+
+async def test_run_audit_stops_immediately_when_touch_returns_none_or_false(
+    audit_workspace, monkeypatch,
+):
+    app, _, workspace, ids, _ = audit_workspace
+    store = app.state.phase1_store
+    seed, = await store.list_source_chunks(workspace.id, ids["syllabus"], "alice")
+    many_topics = replace(
+        seed,
+        text="Module 1: Systems\n" + "\n".join(f"- Topic {i}" for i in range(6)),
+    )
+    await store.replace_source_chunks(
+        ids["syllabus"], workspace.id, "alice",
+        [replace(seed, text=many_topics.text)],
+        expected_attempt=(await store.get_source_by_id(ids["syllabus"])).ingestion_attempt,
+    )
+    audit = await store.create_curriculum_audit(
+        workspace.id, "alice", syllabus_source_id=ids["syllabus"],
+        comparison_source_ids=[ids["notes"]], algorithm_version=ALGORITHM_VERSION,
+    )
+    retrievals = 0
+    original_retrieve = app.state.retrieval_service.retrieve
+
+    async def spy_retrieve(**kwargs):
+        nonlocal retrievals
+        retrievals += 1
+        return await original_retrieve(**kwargs)
+
+    async def aborted_touch(_audit_id, _ws_id, _owner_id):
+        return None
+
+    monkeypatch.setattr(app.state.retrieval_service, "retrieve", spy_retrieve)
+    monkeypatch.setattr(store, "touch_curriculum_audit", aborted_touch)
+    await app.state.curriculum_audit_service.run_audit(audit.id, workspace.id, "alice")
+    assert retrievals == 1
 
 
 async def test_store_create_audit_validates_comparison_sources_atomically(audit_workspace):
@@ -350,6 +386,25 @@ async def test_extract_topics_preserves_last_topic_before_page_footer(audit_work
         ("Module 1: Process Management", "Deadlock Avoidance"),
         ("Module 1: Process Management", "Virtual Memory Paging"),
     ]
+
+    # Unstructured fallback should ignore filtered repeated headers, page numbers, and noise headings
+    fallback_p1 = replace(
+        seed,
+        page_start=1,
+        page_end=1,
+        page_segments_json=[],
+        section_heading="CS701 Official Syllabus",
+        text="CS701 Official Syllabus\nFormal language theory. Additional details.\n1",
+    )
+    fallback_p2 = replace(
+        seed,
+        page_start=2,
+        page_end=2,
+        page_segments_json=[],
+        section_heading="CS701 Official Syllabus",
+        text="CS701 Official Syllabus\n2",
+    )
+    assert extract_topics([fallback_p1, fallback_p2]) == [(None, "Formal language theory")]
 
 
 def test_multi_page_chunk_cites_supporting_page_segment():

@@ -5,7 +5,7 @@ export const DIGITAL_SIGNATURE_ERROR_MESSAGE =
 
 /** Detect PDF digital signatures in the catalog, AcroForm fields, or indirect signature dictionaries. */
 export async function hasPdfDigitalSignature(pdfDoc: PDFDocument): Promise<boolean> {
-  const { PDFAcroSignature, PDFDict, PDFName, PDFNumber } = await import('pdf-lib');
+  const { PDFAcroSignature, PDFDict, PDFName, PDFNull, PDFNumber } = await import('pdf-lib');
 
   const sigName = PDFName.of('Sig');
   const ftName = PDFName.of('FT');
@@ -15,22 +15,27 @@ export async function hasPdfDigitalSignature(pdfDoc: PDFDocument): Promise<boole
   const sigFlagsName = PDFName.of('SigFlags');
   const permsName = PDFName.of('Perms');
 
-  const perms = pdfDoc.catalog.lookupMaybe(permsName, PDFDict);
-  if (perms && (perms.has(PDFName.of('DocMDP')) || perms.has(PDFName.of('UR3')) || perms.has(PDFName.of('UR')))) {
+  const perms = pdfDoc.catalog.lookup(permsName);
+  if (
+    perms instanceof PDFDict &&
+    (perms.has(PDFName.of('DocMDP')) || perms.has(PDFName.of('UR3')) || perms.has(PDFName.of('UR')))
+  ) {
     return true;
   }
 
   const acroForm = pdfDoc.catalog.getAcroForm();
   if (acroForm) {
-    const sigFlags = acroForm.dict.lookupMaybe(sigFlagsName, PDFNumber);
-    if (sigFlags && sigFlags.asNumber() > 0) {
+    const sigFlags = acroForm.dict.lookup(sigFlagsName);
+    if (sigFlags instanceof PDFNumber && sigFlags.asNumber() > 0) {
       return true;
     }
     for (const [field] of acroForm.getAllFields()) {
-      if (field instanceof PDFAcroSignature) return true;
-      if (field.dict.lookup(ftName) === sigName) return true;
-      const value = field.dict.lookupMaybe(vName, PDFDict);
-      if (value && (value.lookup(typeName) === sigName || value.has(byteRangeName))) {
+      const value = field.dict.lookup(vName);
+      const isSigField = field instanceof PDFAcroSignature || field.dict.lookup(ftName) === sigName;
+      if (isSigField && value !== undefined && value !== PDFNull) {
+        return true;
+      }
+      if (value instanceof PDFDict && (value.lookup(typeName) === sigName || value.has(byteRangeName))) {
         return true;
       }
     }

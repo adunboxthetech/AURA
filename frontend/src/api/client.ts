@@ -237,18 +237,44 @@ export class HttpAuraApiClient implements AuraApiClient {
     return this.requestJson('/demo/session');
   }
 
-  private async fetchNeonAuthJwt(): Promise<string | null> {
-    if (!this.neonUrl) return null;
+  private async fetchNeonAuthJwt(): Promise<
+    | { status: 'ok'; token: string }
+    | { status: 'unauthenticated' }
+    | { status: 'transient' }
+  > {
+    if (!this.neonUrl) return { status: 'unauthenticated' };
     const options: RequestInit = { credentials: 'include', cache: 'no-store' };
-    const session = await fetch(`${this.neonUrl}/get-session`, options);
-    if (!session.ok) return null;
+    let session: Response;
+    try {
+      session = await fetch(`${this.neonUrl}/get-session`, options);
+    } catch {
+      return { status: 'transient' };
+    }
+    if (session.status >= 500 || session.status === 429) {
+      return { status: 'transient' };
+    }
+    if (!session.ok) return { status: 'unauthenticated' };
     const headerJwt = session.headers.get('set-auth-jwt');
-    if (isJwt(headerJwt)) return headerJwt;
+    if (isJwt(headerJwt)) return { status: 'ok', token: headerJwt };
 
-    const tokenResponse = await fetch(`${this.neonUrl}/token`, options);
-    if (!tokenResponse.ok) return null;
-    const data = await tokenResponse.json();
-    return isJwt(data?.token) ? data.token : null;
+    let tokenResponse: Response;
+    try {
+      tokenResponse = await fetch(`${this.neonUrl}/token`, options);
+    } catch {
+      return { status: 'transient' };
+    }
+    if (tokenResponse.status >= 500 || tokenResponse.status === 429) {
+      return { status: 'transient' };
+    }
+    if (!tokenResponse.ok) return { status: 'unauthenticated' };
+    try {
+      const data = await tokenResponse.json();
+      return isJwt(data?.token)
+        ? { status: 'ok', token: data.token }
+        : { status: 'unauthenticated' };
+    } catch {
+      return { status: 'transient' };
+    }
   }
 
   private refreshAccessToken(expectedSub?: string | null): Promise<string | null> {
@@ -256,10 +282,17 @@ export class HttpAuraApiClient implements AuraApiClient {
     if (!this.refreshing) {
       const generation = this.authGeneration;
       this.refreshing = this.fetchNeonAuthJwt()
-        .catch(() => null)
-        .then((token) => {
+        .then((outcome) => {
           if (generation !== this.authGeneration) return null;
-          if (token && expectedSub !== undefined && extractJwtSub(token) !== expectedSub) {
+          if (outcome.status === 'transient') {
+            return null;
+          }
+          if (outcome.status === 'unauthenticated') {
+            this.accessToken = null;
+            return null;
+          }
+          const { token } = outcome;
+          if (expectedSub !== undefined && extractJwtSub(token) !== expectedSub) {
             return token;
           }
           this.accessToken = token;

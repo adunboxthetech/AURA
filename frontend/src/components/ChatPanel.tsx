@@ -770,7 +770,11 @@ export const ChatPanel = memo(function ChatPanel({
               // Honest Abstention Card
               if (msg.abstained && msg.grounding_mode !== 'web_fallback') {
                 const previous = messages[msgIndex - 1];
-                const question = msg.original_question ?? (previous?.role === 'user' ? previous.content : null);
+                const precedingUserPrompt =
+                  msg.original_question?.trim() ||
+                  (previous?.role === 'user' ? previous.content.trim() : '') ||
+                  null;
+                const question = msg.rewritten_question?.trim() || precedingUserPrompt;
                 return (
                   <motion.div
                     key={msg.id}
