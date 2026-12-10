@@ -27,6 +27,7 @@ from app.repositories.memory import InMemoryPhase1Store
 from app.repositories.postgres import PostgresPhase1Store
 from app.repositories.protocols import Phase1Store
 from app.retrieval.service import HybridRetrievalService
+from app.services.curriculum_audit import CurriculumAuditService
 from app.services.demo_seed import seed_offline_demo_corpus
 from app.services.ingestion import ChunkIndexer, IngestionService
 from app.services.qa_service import QAService
@@ -133,7 +134,9 @@ def create_app(
                     )
                     app.state.demo_seeded = True
 
-        await run_startup_reconciliation(resolved_store, resolved_storage)
+        await run_startup_reconciliation(
+            resolved_store, resolved_storage, settings=resolved_settings
+        )
 
         if should_run_watchdog:
             watchdog_task = asyncio.create_task(
@@ -172,6 +175,9 @@ def create_app(
     app.state.llm_router = resolved_llm
     app.state.web_search_provider = resolved_web_search
     app.state.qa_service = resolved_qa
+    app.state.curriculum_audit_service = CurriculumAuditService(
+        store=resolved_store, retrieval_service=resolved_retrieval, rrf_k=resolved_settings.rrf_k,
+    )
     app.state.demo_seeded = False
     app.state.demo_seed_lock = asyncio.Lock()
 

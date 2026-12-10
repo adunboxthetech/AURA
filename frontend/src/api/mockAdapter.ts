@@ -11,6 +11,7 @@ import type {
   CurriculumAudit,
   DemoSessionResponse,
   DocType,
+  GroundingMode,
   HealthResponse,
   MessagesPageResponse,
   QuestionRequestBody,
@@ -18,6 +19,7 @@ import type {
   RetrievalTraceItem,
   SourceDeleteAccepted,
   SourceDocument,
+  WebCitationItem,
   Workspace,
 } from '../types/contracts';
 import { getGeneratedDemoPdfs } from '../utils/samplePdfs';
@@ -1474,13 +1476,25 @@ Based on **${primary.filename}**, the selected coursework covers:
 
     if (!isDemo) {
       this.requireAuth();
-    } else if (body.conversation_id !== null) {
-      throw new ApiClientError(422, {
-        code: 'DEMO_NON_PERSISTENT_CHAT',
-        message: 'Demo Q&A is non-persistent; conversation_id must be null.',
-        retryable: false,
-        request_id: makeUuid(),
-      });
+    } else {
+      const violation = body.allow_web_search
+        ? { status: 403, code: 'DEMO_WEB_SEARCH_FORBIDDEN', message: 'Web search is unavailable in Demo.' }
+        : body.preferred_provider && body.preferred_provider !== 'default'
+          ? { status: 403, code: 'DEMO_READ_ONLY', message: 'Answer engine settings are unavailable in Demo.' }
+          : body.conversation_id !== null
+            ? {
+                status: 422, code: 'DEMO_NON_PERSISTENT_CHAT',
+                message: 'Demo Q&A is non-persistent; conversation_id must be null.',
+              }
+            : null;
+      if (violation) {
+        throw new ApiClientError(violation.status, {
+          code: violation.code,
+          message: violation.message,
+          retryable: false,
+          request_id: makeUuid(),
+        });
+      }
     }
 
     const questionText = body.question.trim();
@@ -1560,101 +1574,56 @@ Based on **${primary.filename}**, the selected coursework covers:
       assistantMessageId = makeUuid();
     }
 
-    if (fixture.abstained) {
-      // Strictly follow CONTRACTS.md §4: emit NO token events when abstaining
+    const webFallback = Boolean(!isDemo && body.allow_web_search && fixture.abstained);
+    const groundingMode: GroundingMode = webFallback
+      ? 'web_fallback'
+      : fixture.abstained ? 'abstained' : 'sources';
+    const abstentionMessage =
+      fixture.abstentionMessage ?? 'The selected sources do not contain enough evidence to answer this.';
+    const content = webFallback
+      ? '**Offline preview.** This example shows how a web answer and its links appear when your selected PDFs lack evidence. No web search was performed.'
+      : fixture.abstained ? abstentionMessage : fixture.markdown;
+    const webCitations: WebCitationItem[] = webFallback ? [
+      { title: 'Example web source', url: 'https://example.com/' },
+    ] : [];
+
+    if (groundingMode === 'abstained') {
       onEvent({
         event: 'abstained',
         data: {
           request_id: requestId,
           abstained: true,
           reason: fixture.abstentionReason ?? 'insufficient_evidence',
-          message:
-            fixture.abstentionMessage ??
-            'The selected sources do not contain enough evidence to answer this.',
+          message: abstentionMessage,
         },
       });
-
+    } else {
       onEvent({
-        event: 'citations',
-        data: { request_id: requestId, items: [] },
-      });
-
-      if (fixture.retrievalTrace.length > 0) {
-        onEvent({
-          event: 'retrieval_trace',
-          data: { request_id: requestId, items: fixture.retrievalTrace },
-        });
-      }
-
-      if (!isDemo && conversationId && userMessageId && assistantMessageId) {
-        const list = this.messagesByConversation.get(conversationId) ?? [];
-        const ts = nowIso();
-        list.push(
-          {
-            id: userMessageId,
-            conversation_id: conversationId,
-            role: 'user',
-            content: questionText,
-            citations_json: [],
-            retrieval_trace_json: [],
-            abstained: false,
-            created_at: ts,
-          },
-          {
-            id: assistantMessageId,
-            conversation_id: conversationId,
-            role: 'assistant',
-            content:
-              fixture.abstentionMessage ??
-              'The selected sources do not contain enough evidence to answer this.',
-            citations_json: [],
-            retrieval_trace_json: fixture.retrievalTrace,
-            abstained: true,
-            abstention_reason: fixture.abstentionReason ?? 'insufficient_evidence',
-            created_at: nowIso(),
-          },
-        );
-        this.messagesByConversation.set(conversationId, list);
-      }
-
-      onEvent({
-        event: 'done',
+        event: 'status',
         data: {
           request_id: requestId,
-          conversation_id: conversationId,
-          user_message_id: userMessageId,
-          assistant_message_id: assistantMessageId,
-          abstained: true,
+          stage: 'generating',
+          message: webFallback
+            ? 'Preparing an offline web fallback preview…'
+            : 'Synthesizing source-grounded response…',
         },
       });
-      return;
+      await sleep(420, signal);
+
+      for (const text of chunkStreamTokens(content, 28)) {
+        onEvent({ event: 'token', data: { request_id: requestId, text } });
+        await sleep(22, signal);
+      }
     }
 
-    // Stage 3: Generating tokens
-    onEvent({
-      event: 'status',
-      data: {
-        request_id: requestId,
-        stage: 'generating',
-        message: 'Synthesizing source-grounded response…',
-      },
-    });
-    await sleep(420, signal);
-
-    // Stream token deltas losslessly (preserving blank lines and KaTeX blocks)
-    const chunks = chunkStreamTokens(fixture.markdown, 28);
-    for (const token of chunks) {
+    const citations = fixture.abstained ? [] : fixture.citations;
+    onEvent({ event: 'citations', data: { request_id: requestId, items: citations } });
+    if (webFallback) {
       onEvent({
-        event: 'token',
-        data: { request_id: requestId, text: token },
+        event: 'web_citations',
+        data: { request_id: requestId, grounding_mode: 'web_fallback', items: webCitations },
       });
-      await sleep(22, signal);
     }
-
-    onEvent({
-      event: 'citations',
-      data: { request_id: requestId, items: fixture.citations },
-    });
 
     onEvent({
       event: 'retrieval_trace',
@@ -1688,10 +1657,14 @@ Based on **${primary.filename}**, the selected coursework covers:
           id: assistantMessageId,
           conversation_id: conversationId,
           role: 'assistant',
-          content: fixture.markdown,
-          citations_json: fixture.citations,
+          content,
+          original_question: questionText,
+          citations_json: citations,
           retrieval_trace_json: fixture.retrievalTrace,
-          abstained: false,
+          abstained: Boolean(fixture.abstained),
+          abstention_reason: fixture.abstentionReason,
+          grounding_mode: groundingMode,
+          web_citations_json: webCitations,
           created_at: nowIso(),
         },
       );
@@ -1709,7 +1682,8 @@ Based on **${primary.filename}**, the selected coursework covers:
         conversation_id: conversationId,
         user_message_id: userMessageId,
         assistant_message_id: assistantMessageId,
-        abstained: false,
+        abstained: Boolean(fixture.abstained),
+        grounding_mode: groundingMode,
       },
     });
   }

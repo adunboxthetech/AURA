@@ -114,6 +114,26 @@ export interface AuraApiClient {
   ): Promise<CreateAuditAccepted>;
 }
 
+function isJwt(token: unknown): token is string {
+  return typeof token === 'string' && /^[\w-]+\.[\w-]+\.[\w-]+$/.test(token);
+}
+
+/** Decode the `sub` claim from a JWT's base64url payload without external dependencies. */
+export function extractJwtSub(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    const payload = JSON.parse(new TextDecoder().decode(bytes)) as { sub?: unknown };
+    return typeof payload?.sub === 'string' && payload.sub.length > 0 ? payload.sub : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Production HTTP client implementing CONTRACTS.md REST & SSE paths.
  * Activated when VITE_OFFLINE_DEMO_MODE is false and VITE_API_BASE_URL is set.
@@ -121,39 +141,62 @@ export interface AuraApiClient {
 export class HttpAuraApiClient implements AuraApiClient {
   readonly isOfflineDemo = false;
   private readonly baseUrl: string;
+  private readonly neonUrl?: string;
   private accessToken: string | null = null;
+  private authGeneration = 0;
+  private refreshing: Promise<string | null> | null = null;
+  private signingOut = false;
 
-  constructor(baseUrl: string) {
+  constructor(baseUrl: string, neonUrl = import.meta.env?.VITE_NEON_AUTH_URL as string | undefined) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
+    this.neonUrl = neonUrl?.trim().replace(/\/+$/, '');
   }
 
   setAccessToken(token: string | null): void {
     this.accessToken = token;
+    this.authGeneration += 1;
+    this.refreshing = null;
   }
 
-  private buildHeaders(extra?: Record<string, string>): Record<string, string> {
-    const headers: Record<string, string> = { ...extra };
-    if (this.accessToken) {
-      headers.Authorization = `Bearer ${this.accessToken}`;
+  private async fetchApi(path: string, init: RequestInit = {}): Promise<Response> {
+    const token = this.accessToken;
+    const generation = this.authGeneration;
+    const headers = new Headers(init.headers);
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const response = await fetch(`${this.baseUrl}${path}`, { ...init, headers });
+    if (response.status !== 401 || !token || !this.neonUrl || generation !== this.authGeneration) {
+      return response;
     }
-    return headers;
+
+    const originalSub = extractJwtSub(token);
+    const renewed = this.accessToken && this.accessToken !== token
+      ? this.accessToken
+      : await this.refreshAccessToken(originalSub);
+    init.signal?.throwIfAborted();
+    if (!renewed) return response;
+
+    const refreshedSub = extractJwtSub(renewed);
+    if (originalSub !== refreshedSub) {
+      void response.body?.cancel().catch(() => {});
+      this.setAccessToken(null);
+      throw new ApiClientError(401, {
+        code: 'ACCOUNT_CHANGED',
+        message: 'Your session changed in another tab. Reload the page and sign in again.',
+        retryable: false,
+        request_id: crypto.randomUUID(),
+      });
+    }
+    if (generation !== this.authGeneration) return response;
+
+    void response.body?.cancel().catch(() => {});
+    headers.set('Authorization', `Bearer ${renewed}`);
+    return fetch(`${this.baseUrl}${path}`, { ...init, headers });
   }
 
-  private async requestJson<T>(
-    path: string,
-    init: RequestInit = {},
-  ): Promise<T> {
-    const response = await fetch(`${this.baseUrl}${path}`, {
-      ...init,
-      headers: this.buildHeaders(
-        init.body instanceof FormData
-          ? (init.headers as Record<string, string> | undefined)
-          : {
-              'Content-Type': 'application/json',
-              ...(init.headers as Record<string, string> | undefined),
-            },
-      ),
-    });
+  private async requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers = new Headers(init.headers);
+    if (!(init.body instanceof FormData)) headers.set('Content-Type', 'application/json');
+    const response = await this.fetchApi(path, { ...init, headers });
 
     if (response.status === 204) {
       return undefined as T;
@@ -194,21 +237,55 @@ export class HttpAuraApiClient implements AuraApiClient {
     return this.requestJson('/demo/session');
   }
 
+  private async fetchNeonAuthJwt(): Promise<string | null> {
+    if (!this.neonUrl) return null;
+    const options: RequestInit = { credentials: 'include', cache: 'no-store' };
+    const session = await fetch(`${this.neonUrl}/get-session`, options);
+    if (!session.ok) return null;
+    const headerJwt = session.headers.get('set-auth-jwt');
+    if (isJwt(headerJwt)) return headerJwt;
+
+    const tokenResponse = await fetch(`${this.neonUrl}/token`, options);
+    if (!tokenResponse.ok) return null;
+    const data = await tokenResponse.json();
+    return isJwt(data?.token) ? data.token : null;
+  }
+
+  private refreshAccessToken(expectedSub?: string | null): Promise<string | null> {
+    if (this.signingOut) return Promise.resolve(null);
+    if (!this.refreshing) {
+      const generation = this.authGeneration;
+      this.refreshing = this.fetchNeonAuthJwt()
+        .catch(() => null)
+        .then((token) => {
+          if (generation !== this.authGeneration) return null;
+          if (token && expectedSub !== undefined && extractJwtSub(token) !== expectedSub) {
+            return token;
+          }
+          this.accessToken = token;
+          return token;
+        })
+        .finally(() => {
+          if (generation === this.authGeneration) this.refreshing = null;
+        });
+    }
+    return this.refreshing;
+  }
+
   async getAuthSession(): Promise<AuthSessionResponse | null> {
-    if (!this.accessToken) return null;
+    if (!this.accessToken && !(await this.refreshAccessToken())) return null;
     try {
       return await this.requestJson<AuthSessionResponse>('/auth/session');
     } catch (err) {
-      if (err instanceof ApiClientError && err.status === 401) {
-        return null;
-      }
+      if (err instanceof ApiClientError && err.status === 401) return null;
       throw err;
     }
   }
 
-  async signInWithEmail(email: string, password: string): Promise<AuthSessionResponse> {
-    const neonUrl = import.meta.env.VITE_NEON_AUTH_URL as string | undefined;
-    if (!neonUrl) {
+  private async authenticateEmail(
+    operation: 'sign-in' | 'sign-up', email: string, password: string,
+  ): Promise<AuthSessionResponse> {
+    if (!this.neonUrl) {
       throw new ApiClientError(503, {
         code: 'NEON_AUTH_NOT_CONFIGURED',
         message: 'VITE_NEON_AUTH_URL is not configured for live authentication.',
@@ -216,28 +293,38 @@ export class HttpAuraApiClient implements AuraApiClient {
         request_id: crypto.randomUUID(),
       });
     }
-    const res = await fetch(`${neonUrl.replace(/\/+$/, '')}/sign-in/email`, {
+    const signup = operation === 'sign-up';
+    const res = await fetch(`${this.neonUrl}/${operation}/email`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({
+        email,
+        password,
+        ...(signup ? { name: email.split('@')[0] || 'AURA user' } : {}),
+      }),
     });
     if (!res.ok) {
       throw new ApiClientError(res.status, {
-        code: 'AUTH_FAILED',
-        message: 'Sign in failed. Verify your email and password.',
+        code: signup ? 'SIGNUP_FAILED' : 'AUTH_FAILED',
+        message: signup
+          ? 'Account creation failed. Check your details and try again.'
+          : 'Sign in failed. Verify your email and password.',
         retryable: false,
         request_id: crypto.randomUUID(),
       });
     }
-    const data = await res.json();
-    if (data?.token) {
-      this.setAccessToken(data.token);
-    }
+    const headerJwt = res.headers.get('set-auth-jwt');
+    const body = isJwt(headerJwt) ? null : await res.json();
+    const jwt = isJwt(headerJwt) ? headerJwt : isJwt(body?.token) ? body.token : null;
+    this.setAccessToken(jwt);
     const session = await this.getAuthSession();
     if (!session) {
       throw new ApiClientError(401, {
         code: 'SESSION_INVALID',
-        message: 'Unable to validate Neon Auth session.',
+        message: signup
+          ? 'No active session was created. Check your email for a verification link, then sign in.'
+          : 'Unable to validate Neon Auth session.',
         retryable: false,
         request_id: crypto.randomUUID(),
       });
@@ -245,47 +332,42 @@ export class HttpAuraApiClient implements AuraApiClient {
     return session;
   }
 
-  async signUpWithEmail(email: string, password: string): Promise<AuthSessionResponse> {
-    const neonUrl = import.meta.env.VITE_NEON_AUTH_URL as string | undefined;
-    if (!neonUrl) {
-      throw new ApiClientError(503, {
-        code: 'NEON_AUTH_NOT_CONFIGURED',
-        message: 'VITE_NEON_AUTH_URL is not configured for live authentication.',
-        retryable: false,
-        request_id: crypto.randomUUID(),
-      });
-    }
-    const res = await fetch(`${neonUrl.replace(/\/+$/, '')}/sign-up/email`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-    });
-    if (!res.ok) {
-      throw new ApiClientError(res.status, {
-        code: 'SIGNUP_FAILED',
-        message: 'Account creation failed. Check your details and try again.',
-        retryable: false,
-        request_id: crypto.randomUUID(),
-      });
-    }
-    const data = await res.json();
-    if (data?.token) {
-      this.setAccessToken(data.token);
-    }
-    const session = await this.getAuthSession();
-    if (!session) {
-      throw new ApiClientError(401, {
-        code: 'SESSION_INVALID',
-        message: 'Unable to validate Neon Auth session.',
-        retryable: false,
-        request_id: crypto.randomUUID(),
-      });
-    }
-    return session;
+  signInWithEmail(email: string, password: string): Promise<AuthSessionResponse> {
+    return this.authenticateEmail('sign-in', email, password);
+  }
+
+  signUpWithEmail(email: string, password: string): Promise<AuthSessionResponse> {
+    return this.authenticateEmail('sign-up', email, password);
   }
 
   async signOut(): Promise<void> {
-    this.setAccessToken(null);
+    this.signingOut = true;
+    try {
+      if (this.neonUrl) {
+        let res: Response;
+        try {
+          res = await fetch(`${this.neonUrl}/sign-out`, { method: 'POST', credentials: 'include' });
+        } catch {
+          throw new ApiClientError(502, {
+            code: 'SIGNOUT_FAILED',
+            message: 'Could not complete sign-out with Neon Auth. Please try again.',
+            retryable: true,
+            request_id: crypto.randomUUID(),
+          });
+        }
+        if (!res.ok) {
+          throw new ApiClientError(res.status, {
+            code: 'SIGNOUT_FAILED',
+            message: 'Could not complete sign-out with Neon Auth. Please try again.',
+            retryable: true,
+            request_id: crypto.randomUUID(),
+          });
+        }
+      }
+      this.setAccessToken(null);
+    } finally {
+      this.signingOut = false;
+    }
   }
 
   listWorkspaces(): Promise<{ items: Workspace[] }> {
@@ -349,10 +431,7 @@ export class HttpAuraApiClient implements AuraApiClient {
   }
 
   async getSourceFileData(workspaceId: string, sourceId: string): Promise<Uint8Array> {
-    const res = await fetch(
-      `${this.baseUrl}/workspaces/${workspaceId}/sources/${sourceId}/file`,
-      { headers: this.buildHeaders() },
-    );
+    const res = await this.fetchApi(`/workspaces/${workspaceId}/sources/${sourceId}/file`);
     if (!res.ok) {
       throw new ApiClientError(res.status, {
         code: 'FILE_FETCH_FAILED',
@@ -428,12 +507,9 @@ export class HttpAuraApiClient implements AuraApiClient {
     onEvent: (event: QuestionSseEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {
-    const res = await fetch(`${this.baseUrl}/workspaces/${workspaceId}/questions`, {
+    const res = await this.fetchApi(`/workspaces/${workspaceId}/questions`, {
       method: 'POST',
-      headers: this.buildHeaders({
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-      }),
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
       body: JSON.stringify(body),
       signal,
     });

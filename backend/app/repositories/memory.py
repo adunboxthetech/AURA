@@ -17,14 +17,19 @@ from app.core.config import RESERVED_DEMO_OWNER_ID, SCHEMA_EMBEDDING_DIMENSIONS
 from app.core.errors import AppError
 from app.db.models import DocType, MessageRole, SourceStatus
 from app.repositories.protocols import (
+    AUDIT_STALE_TIMEOUT_CODE,
+    AUDIT_STALE_TIMEOUT_MESSAGE,
     DEMO_REINDEX_REQUIRED_MESSAGE,
     REINDEX_REQUIRED_CODE,
     REINDEX_REQUIRED_MESSAGE,
     AcquiredObjectResult,
+    AuditStatus,
+    AuditSummaryRecord,
     ChunkCandidate,
     ChunkCreate,
     ChunkRecord,
     ConversationRecord,
+    CurriculumAuditRecord,
     DeletionResult,
     DemoSeedSourceSpec,
     MessageRecord,
@@ -70,6 +75,7 @@ class InMemoryPhase1Store:
         self._stored_objects: dict[UUID, dict[str, Any]] = {}
         self._objects_by_sha: dict[str, UUID] = {}
         self._sources: dict[UUID, dict[str, Any]] = {}
+        self._audits: dict[UUID, CurriculumAuditRecord] = {}
         self._conversations: dict[UUID, ConversationRecord] = {}
         self._messages: dict[UUID, list[MessageRecord]] = {}
         self._chunks: dict[UUID, list[ChunkRecord]] = {}
@@ -223,6 +229,7 @@ class InMemoryPhase1Store:
                 if conversation.workspace_id == workspace_id and conversation.owner_id == owner_id:
                     del self._conversations[conversation.id]
                     del self._messages[conversation.id]
+            self._delete_audits(workspace_id, owner_id)
             del self._workspaces[workspace_id]
 
             deletions: list[DeletionResult] = []
@@ -244,6 +251,172 @@ class InMemoryPhase1Store:
                     )
             self._object_cond.notify_all()
             return deletions
+
+    async def list_curriculum_audits(
+        self, workspace_id: UUID, owner_id: str | None, *, allow_demo: bool = True,
+    ) -> list[AuditSummaryRecord]:
+        workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
+        if workspace is None:
+            return []
+        async with self._lock:
+            audits = sorted(
+                (
+                    audit for audit in self._audits.values()
+                    if (audit.workspace_id, audit.owner_id) == (workspace_id, workspace.owner_id)
+                ),
+                key=lambda audit: (audit.created_at, audit.id),
+                reverse=True,
+            )
+            return [audit.summary() for audit in audits]
+
+    async def get_curriculum_audit(
+        self, workspace_id: UUID, audit_id: UUID, owner_id: str | None, *,
+        allow_demo: bool = True,
+    ) -> CurriculumAuditRecord | None:
+        workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
+        if workspace is None:
+            return None
+        async with self._lock:
+            audit = self._audits.get(audit_id)
+            if audit and (audit.workspace_id, audit.owner_id) == (workspace_id, workspace.owner_id):
+                return deepcopy(audit)
+            return None
+
+    async def create_curriculum_audit(
+        self, workspace_id: UUID, owner_id: str, *, syllabus_source_id: UUID,
+        comparison_source_ids: Sequence[UUID], algorithm_version: str,
+    ) -> CurriculumAuditRecord:
+        now = _utcnow()
+        comparisons = list(dict.fromkeys(comparison_source_ids))
+        async with self._lock:
+            workspace = self._workspaces.get(workspace_id)
+            if not workspace or workspace["is_demo"] or workspace["owner_id"] != owner_id:
+                raise AppError(
+                    status_code=404, code="WORKSPACE_NOT_FOUND", message="Workspace was not found.",
+                )
+            syllabus = self._sources.get(syllabus_source_id)
+            if (
+                not syllabus or (syllabus["workspace_id"], syllabus["owner_id"]) != (
+                    workspace_id, owner_id,
+                )
+                or syllabus["status"] != SourceStatus.READY
+                or syllabus["doc_type"] != DocType.SYLLABUS
+            ):
+                raise AppError(
+                    status_code=422, code="INVALID_SYLLABUS_SOURCE",
+                    message="Select a ready syllabus source.",
+                )
+            if not comparisons or any(
+                (comp := self._sources.get(cid)) is None
+                or (comp["workspace_id"], comp["owner_id"]) != (workspace_id, owner_id)
+                or comp["status"] != SourceStatus.READY
+                or comp["doc_type"] not in (DocType.NOTES, DocType.PYQ)
+                for cid in comparisons
+            ):
+                raise AppError(
+                    status_code=422, code="INVALID_COMPARISON_SOURCES",
+                    message="Select one or more ready lecture notes or PYQ sources.",
+                )
+            audit = CurriculumAuditRecord(
+                uuid.uuid4(), workspace_id, owner_id, syllabus_source_id,
+                comparisons, algorithm_version, "processing", {"topics": []},
+                None, None, now, now,
+            )
+            self._audits[audit.id] = audit
+            return deepcopy(audit)
+
+    async def touch_curriculum_audit(
+        self, audit_id: UUID, workspace_id: UUID, owner_id: str,
+    ) -> bool:
+        async with self._lock:
+            audit = self._audits.get(audit_id)
+            if (
+                owner_id == RESERVED_DEMO_OWNER_ID
+                or audit is None
+                or (audit.workspace_id, audit.owner_id) != (workspace_id, owner_id)
+                or audit.status != "processing"
+            ):
+                return False
+            self._audits[audit_id] = replace(audit, updated_at=_utcnow())
+            return True
+
+    async def reconcile_stale_audits(
+        self, stale_before: datetime,
+    ) -> list[CurriculumAuditRecord]:
+        async with self._lock:
+            now = _utcnow()
+            updated: list[CurriculumAuditRecord] = []
+            for audit_id, audit in list(self._audits.items()):
+                if (
+                    audit.status == "processing"
+                    and audit.owner_id != RESERVED_DEMO_OWNER_ID
+                    and audit.updated_at < stale_before
+                ):
+                    failed = replace(
+                        audit,
+                        status="failed",
+                        result_json={"topics": []},
+                        updated_at=now,
+                        error_code=AUDIT_STALE_TIMEOUT_CODE,
+                        error_message=AUDIT_STALE_TIMEOUT_MESSAGE,
+                    )
+                    self._audits[audit_id] = failed
+                    updated.append(deepcopy(failed))
+            return updated
+
+    async def update_curriculum_audit(
+        self, audit_id: UUID, workspace_id: UUID, owner_id: str, *, status: AuditStatus,
+        result_json: dict[str, Any] | None = None, error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> CurriculumAuditRecord | None:
+        async with self._lock:
+            audit = self._audits.get(audit_id)
+            if (
+                owner_id == RESERVED_DEMO_OWNER_ID or audit is None
+                or (audit.workspace_id, audit.owner_id) != (workspace_id, owner_id)
+                or audit.status != "processing"
+            ):
+                return None
+            updated = replace(
+                audit, status=status, updated_at=_utcnow(), error_code=error_code,
+                error_message=error_message,
+                result_json=deepcopy(result_json) if result_json is not None else audit.result_json,
+            )
+            self._audits[audit_id] = updated
+            return deepcopy(updated)
+
+    async def seed_demo_audit(
+        self, *, audit_id: UUID, workspace_id: UUID, syllabus_source_id: UUID,
+        comparison_source_ids: Sequence[UUID], algorithm_version: str,
+        result_json: dict[str, Any],
+    ) -> None:
+        scope = (workspace_id, RESERVED_DEMO_OWNER_ID)
+        async with self._lock:
+            workspace = self._workspaces.get(workspace_id)
+            if not workspace or not workspace["is_demo"] or workspace["owner_id"] != scope[1]:
+                return
+            for source_id in [syllabus_source_id, *comparison_source_ids]:
+                source = self._sources.get(source_id)
+                if not source or (source["workspace_id"], source["owner_id"]) != scope:
+                    return
+            old = self._audits.get(audit_id)
+            if old and (old.workspace_id, old.owner_id) != scope:
+                return
+            now = _utcnow()
+            self._audits[audit_id] = CurriculumAuditRecord(
+                audit_id, *scope, syllabus_source_id, list(comparison_source_ids),
+                algorithm_version, "ready", deepcopy(result_json),
+                None, None, old.created_at if old else now, now,
+            )
+
+    def _delete_audits(
+        self, workspace_id: UUID, owner_id: str, *, syllabus_source_id: UUID | None = None,
+    ) -> None:
+        for audit in list(self._audits.values()):
+            if (audit.workspace_id, audit.owner_id) == (workspace_id, owner_id) and (
+                syllabus_source_id is None or audit.syllabus_source_id == syllabus_source_id
+            ):
+                del self._audits[audit.id]
 
     async def list_conversations(
         self, workspace_id: UUID, owner_id: str
@@ -1046,6 +1219,7 @@ class InMemoryPhase1Store:
             self._chunks.pop(source_id, None)
             if src is None:
                 return None
+            self._delete_audits(src["workspace_id"], src["owner_id"], syllabus_source_id=source_id)
             obj_id = src["stored_object_id"]
             obj = self._stored_objects.get(obj_id)
             if obj is None:

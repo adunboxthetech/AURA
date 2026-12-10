@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from typing import cast as cast_status
 from uuid import UUID
 
 from sqlalchemy import (
@@ -24,6 +25,7 @@ from sqlalchemy import (
     update,
     values,
 )
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -32,6 +34,7 @@ from app.core.errors import AppError
 from app.db.models import (
     Chunk,
     Conversation,
+    CurriculumAudit,
     DocType,
     Message,
     MessageRole,
@@ -41,14 +44,19 @@ from app.db.models import (
     Workspace,
 )
 from app.repositories.protocols import (
+    AUDIT_STALE_TIMEOUT_CODE,
+    AUDIT_STALE_TIMEOUT_MESSAGE,
     DEMO_REINDEX_REQUIRED_MESSAGE,
     REINDEX_REQUIRED_CODE,
     REINDEX_REQUIRED_MESSAGE,
     AcquiredObjectResult,
+    AuditStatus,
+    AuditSummaryRecord,
     ChunkCandidate,
     ChunkCreate,
     ChunkRecord,
     ConversationRecord,
+    CurriculumAuditRecord,
     DeletionResult,
     DemoSeedSourceSpec,
     MessageRecord,
@@ -405,6 +413,222 @@ class PostgresPhase1Store:
             row.original_question, row.rewritten_question, row.created_at,
             row.grounding_mode, row.web_citations_json,
         )
+
+    @staticmethod
+    def _to_audit_record(row: CurriculumAudit) -> CurriculumAuditRecord:
+        return CurriculumAuditRecord(
+            id=row.id, workspace_id=row.workspace_id, owner_id=row.owner_id,
+            syllabus_source_id=row.syllabus_source_id,
+            comparison_source_ids=row.comparison_source_ids, algorithm_version=row.algorithm_version,
+            status=cast_status(AuditStatus, row.status), result_json=row.result_json,
+            error_code=row.error_code, error_message=row.error_message,
+            created_at=row.created_at, updated_at=row.updated_at,
+        )
+
+    async def list_curriculum_audits(
+        self, workspace_id: UUID, owner_id: str | None, *, allow_demo: bool = True,
+    ) -> list[AuditSummaryRecord]:
+        workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
+        if workspace is None:
+            return []
+        async with self._session_factory() as session:
+            rows = await session.scalars(
+                select(CurriculumAudit).where(
+                    CurriculumAudit.workspace_id == workspace_id,
+                    CurriculumAudit.owner_id == workspace.owner_id,
+                ).order_by(CurriculumAudit.created_at.desc(), CurriculumAudit.id.desc())
+            )
+            return [self._to_audit_record(row).summary() for row in rows]
+
+    async def get_curriculum_audit(
+        self, workspace_id: UUID, audit_id: UUID, owner_id: str | None, *,
+        allow_demo: bool = True,
+    ) -> CurriculumAuditRecord | None:
+        workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
+        if workspace is None:
+            return None
+        async with self._session_factory() as session:
+            row = await session.scalar(
+                select(CurriculumAudit).where(
+                    CurriculumAudit.id == audit_id,
+                    CurriculumAudit.workspace_id == workspace_id,
+                    CurriculumAudit.owner_id == workspace.owner_id,
+                )
+            )
+            return self._to_audit_record(row) if row is not None else None
+
+    async def create_curriculum_audit(
+        self, workspace_id: UUID, owner_id: str, *, syllabus_source_id: UUID,
+        comparison_source_ids: Sequence[UUID], algorithm_version: str,
+    ) -> CurriculumAuditRecord:
+        comparisons = list(dict.fromkeys(comparison_source_ids))
+        candidate_ids = sorted({syllabus_source_id, *comparisons})
+        async with self._session_factory() as session:
+            workspace = await session.scalar(
+                select(Workspace.id).where(
+                    Workspace.id == workspace_id, Workspace.owner_id == owner_id,
+                    Workspace.is_demo.is_(False),
+                ).with_for_update(read=True, key_share=True)
+            )
+            if workspace is None:
+                raise AppError(
+                    status_code=404, code="WORKSPACE_NOT_FOUND", message="Workspace was not found.",
+                )
+            locked_sources = list(
+                await session.scalars(
+                    select(SourceDocument)
+                    .where(
+                        SourceDocument.id.in_(candidate_ids),
+                        SourceDocument.workspace_id == workspace_id,
+                        SourceDocument.owner_id == owner_id,
+                    )
+                    .order_by(SourceDocument.id.asc())
+                    .with_for_update(read=True)
+                )
+            )
+            by_id = {src.id: src for src in locked_sources}
+            syllabus = by_id.get(syllabus_source_id)
+            if (
+                syllabus is None
+                or syllabus.status != SourceStatus.READY
+                or syllabus.doc_type != DocType.SYLLABUS
+            ):
+                raise AppError(
+                    status_code=422, code="INVALID_SYLLABUS_SOURCE",
+                    message="Select a ready syllabus source.",
+                )
+            if not comparisons or any(
+                (comp := by_id.get(cid)) is None
+                or comp.status != SourceStatus.READY
+                or comp.doc_type not in (DocType.NOTES, DocType.PYQ)
+                for cid in comparisons
+            ):
+                raise AppError(
+                    status_code=422, code="INVALID_COMPARISON_SOURCES",
+                    message="Select one or more ready lecture notes or PYQ sources.",
+                )
+            row = CurriculumAudit(
+                workspace_id=workspace_id, owner_id=owner_id, syllabus_source_id=syllabus_source_id,
+                comparison_source_ids=comparisons, algorithm_version=algorithm_version,
+                status="processing", result_json={"topics": []},
+            )
+            session.add(row)
+            await session.flush()
+            record = self._to_audit_record(row)
+            await session.commit()
+            return record
+
+    async def touch_curriculum_audit(
+        self, audit_id: UUID, workspace_id: UUID, owner_id: str,
+    ) -> bool:
+        if owner_id == RESERVED_DEMO_OWNER_ID:
+            return False
+        async with self._session_factory() as session:
+            touched_id = await session.scalar(
+                update(CurriculumAudit)
+                .where(
+                    CurriculumAudit.id == audit_id,
+                    CurriculumAudit.workspace_id == workspace_id,
+                    CurriculumAudit.owner_id == owner_id,
+                    CurriculumAudit.status == "processing",
+                )
+                .values(updated_at=_utcnow())
+                .returning(CurriculumAudit.id)
+            )
+            await session.commit()
+            return touched_id is not None
+
+    async def reconcile_stale_audits(
+        self, stale_before: datetime,
+    ) -> list[CurriculumAuditRecord]:
+        async with self._session_factory() as session:
+            now = _utcnow()
+            rows = await session.scalars(
+                update(CurriculumAudit)
+                .where(
+                    CurriculumAudit.status == "processing",
+                    CurriculumAudit.updated_at < stale_before,
+                    CurriculumAudit.workspace_id == Workspace.id,
+                    CurriculumAudit.owner_id == Workspace.owner_id,
+                    Workspace.is_demo.is_(False),
+                )
+                .values(
+                    status="failed",
+                    result_json={"topics": []},
+                    updated_at=now,
+                    error_code=AUDIT_STALE_TIMEOUT_CODE,
+                    error_message=AUDIT_STALE_TIMEOUT_MESSAGE,
+                )
+                .returning(CurriculumAudit)
+            )
+            records = [self._to_audit_record(row) for row in rows.all()]
+            await session.commit()
+            return records
+
+    async def update_curriculum_audit(
+        self, audit_id: UUID, workspace_id: UUID, owner_id: str, *, status: AuditStatus,
+        result_json: dict[str, Any] | None = None, error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> CurriculumAuditRecord | None:
+        if owner_id == RESERVED_DEMO_OWNER_ID:
+            return None
+        fields = {
+            "status": status, "error_code": error_code,
+            "error_message": error_message, "updated_at": _utcnow(),
+        }
+        if result_json is not None:
+            fields["result_json"] = result_json
+        async with self._session_factory() as session:
+            row = await session.scalar(
+                update(CurriculumAudit).where(
+                    CurriculumAudit.id == audit_id,
+                    CurriculumAudit.workspace_id == workspace_id, CurriculumAudit.owner_id == owner_id,
+                    CurriculumAudit.status == "processing",
+                ).values(**fields).returning(CurriculumAudit)
+            )
+            record = self._to_audit_record(row) if row is not None else None
+            await session.commit()
+            return record
+
+    async def seed_demo_audit(
+        self, *, audit_id: UUID, workspace_id: UUID, syllabus_source_id: UUID,
+        comparison_source_ids: Sequence[UUID], algorithm_version: str,
+        result_json: dict[str, Any],
+    ) -> None:
+        source_ids = {syllabus_source_id, *comparison_source_ids}
+        async with self._session_factory() as session:
+            ids = await session.scalars(
+                select(SourceDocument.id).join(
+                    Workspace,
+                    and_(Workspace.id == SourceDocument.workspace_id,
+                         Workspace.owner_id == SourceDocument.owner_id),
+                ).where(
+                    SourceDocument.id.in_(source_ids),
+                    SourceDocument.workspace_id == workspace_id,
+                    SourceDocument.owner_id == RESERVED_DEMO_OWNER_ID,
+                    Workspace.is_demo.is_(True),
+                ).with_for_update(read=True, key_share=True)
+            )
+            if set(ids) != source_ids:
+                return
+            fields = {
+                "syllabus_source_id": syllabus_source_id,
+                "comparison_source_ids": list(comparison_source_ids),
+                "algorithm_version": algorithm_version, "status": "ready",
+                "result_json": result_json, "error_code": None, "error_message": None,
+                "updated_at": _utcnow(),
+            }
+            stmt = pg_insert(CurriculumAudit).values(
+                id=audit_id, workspace_id=workspace_id, owner_id=RESERVED_DEMO_OWNER_ID, **fields,
+            )
+            await session.execute(stmt.on_conflict_do_update(
+                index_elements=[CurriculumAudit.id], set_=fields,
+                where=and_(
+                    CurriculumAudit.workspace_id == workspace_id,
+                    CurriculumAudit.owner_id == RESERVED_DEMO_OWNER_ID,
+                ),
+            ))
+            await session.commit()
 
     async def list_conversations(
         self, workspace_id: UUID, owner_id: str

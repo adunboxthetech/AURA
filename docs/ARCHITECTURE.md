@@ -65,7 +65,7 @@ When a signed-in user opts into Web Search and the selected PDFs lack evidence, 
 
 ## Curriculum audit
 
-A user selects a syllabus source and optionally notes/PYQ sources. Service extracts syllabus modules/topics from ready syllabus chunks, computes semantic and lexical coverage against ready notes and PYQ chunks, and returns `covered`, `weak`, or `missing`. Every non-missing status includes only validated source/page evidence; missing status has no fabricated citation. Persist input source IDs, algorithm/config versions, structured result JSON, and timestamp in `curriculum_audits`; allow later retrieval. Audit is owner scoped and respects selected source types and readiness. Demo users may GET pre-seeded audit rows read-only; POST audit creation remains forbidden.
+A user selects a ready syllabus and at least one ready notes or PYQ source. The audit service extracts up to 40 topics and scores each topic using normalized reciprocal rank fusion and distinctive term overlap. It stores the selected source IDs, algorithm version, status, and topic results in `curriculum_audits`. Covered and weak topics cite up to two retrieved chunks with their stored page and extraction details. Missing topics have an empty citation list. A restart marks interrupted audits failed so the owner can run them again. The offline demo seeds a read-only audit using its fixture syllabus and notes.
 
 ## PDF viewer and caching
 

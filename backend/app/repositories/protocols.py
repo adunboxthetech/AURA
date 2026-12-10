@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 from pydantic import AwareDatetime, TypeAdapter, ValidationError
@@ -14,6 +14,53 @@ from app.db.models import ChunkContentType, DocType, ExtractionMethod, MessageRo
 REINDEX_REQUIRED_CODE = "EMBEDDING_REINDEX_REQUIRED"
 REINDEX_REQUIRED_MESSAGE = "This source was indexed before embeddings were enabled. Please retry."
 DEMO_REINDEX_REQUIRED_MESSAGE = "This demo source needs embeddings from the configured provider."
+
+
+AuditStatus = Literal["processing", "ready", "failed"]
+AUDIT_STALE_TIMEOUT_CODE = "AUDIT_STALE_TIMEOUT"
+AUDIT_STALE_TIMEOUT_MESSAGE = (
+    "Curriculum audit stalled without progress. Please run it again."
+)
+
+
+@dataclass(frozen=True)
+class AuditSummaryRecord:
+    id: UUID
+    workspace_id: UUID
+    syllabus_source_id: UUID
+    status: AuditStatus
+    topic_count: int
+    error_code: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class CurriculumAuditRecord:
+    id: UUID
+    workspace_id: UUID
+    owner_id: str
+    syllabus_source_id: UUID
+    comparison_source_ids: list[UUID]
+    algorithm_version: str
+    status: AuditStatus
+    result_json: dict[str, Any]
+    error_code: str | None
+    error_message: str | None
+    created_at: datetime
+    updated_at: datetime
+
+    def summary(self) -> AuditSummaryRecord:
+        return AuditSummaryRecord(
+            id=self.id,
+            workspace_id=self.workspace_id,
+            syllabus_source_id=self.syllabus_source_id,
+            status=self.status,
+            topic_count=len(self.result_json.get("topics", [])),
+            error_code=self.error_code,
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+        )
 
 
 class SourceAbortedError(Exception):
@@ -341,6 +388,40 @@ class Phase1Store(Protocol):
     ) -> list[DeletionResult] | None: ...
 
     # Conversations and messages
+    async def list_curriculum_audits(
+        self, workspace_id: UUID, owner_id: str | None, *, allow_demo: bool = True,
+    ) -> list[AuditSummaryRecord]: ...
+
+    async def get_curriculum_audit(
+        self, workspace_id: UUID, audit_id: UUID, owner_id: str | None, *,
+        allow_demo: bool = True,
+    ) -> CurriculumAuditRecord | None: ...
+
+    async def create_curriculum_audit(
+        self, workspace_id: UUID, owner_id: str, *, syllabus_source_id: UUID,
+        comparison_source_ids: Sequence[UUID], algorithm_version: str,
+    ) -> CurriculumAuditRecord: ...
+
+    async def update_curriculum_audit(
+        self, audit_id: UUID, workspace_id: UUID, owner_id: str, *, status: AuditStatus,
+        result_json: dict[str, Any] | None = None, error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> CurriculumAuditRecord | None: ...
+
+    async def touch_curriculum_audit(
+        self, audit_id: UUID, workspace_id: UUID, owner_id: str,
+    ) -> bool: ...
+
+    async def reconcile_stale_audits(
+        self, stale_before: datetime,
+    ) -> list[CurriculumAuditRecord]: ...
+
+    async def seed_demo_audit(
+        self, *, audit_id: UUID, workspace_id: UUID, syllabus_source_id: UUID,
+        comparison_source_ids: Sequence[UUID], algorithm_version: str,
+        result_json: dict[str, Any],
+    ) -> None: ...
+
     async def list_conversations(
         self, workspace_id: UUID, owner_id: str
     ) -> list[ConversationRecord]: ...

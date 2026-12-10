@@ -23,11 +23,12 @@ export function PrivacyBanner({ onDismiss }: PrivacyBannerProps) {
         />
         <p className="leading-snug">
           <span className="font-medium text-[#18181B] dark:text-[#E4E4E7]">
-            Privacy:
+            Privacy
           </span>{' '}
           Uploaded PDFs are stored in private cloud object storage, embeddings use a
           hosted provider, and Q&amp;A sends only your question plus selected excerpts
-          to the LLM.
+          to the LLM. Optional Web Search sends only your standalone question to the
+          search provider. Uploaded PDFs stay private.
         </p>
       </div>
       <button

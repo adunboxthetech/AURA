@@ -125,6 +125,10 @@ export interface RetrievalTraceItem {
   extraction_method: ExtractionMethod;
 }
 
+export type GroundingMode = 'sources' | 'abstained' | 'web_fallback';
+export type PreferredProvider = 'default' | 'groq' | 'gemini';
+export type WebCitationItem = { title: string; url: string };
+
 export interface ChatMessage {
   id: string;
   conversation_id: string | null;
@@ -133,6 +137,8 @@ export interface ChatMessage {
   citations_json: CitationItem[];
   retrieval_trace_json: RetrievalTraceItem[];
   abstained: boolean;
+  grounding_mode?: GroundingMode;
+  web_citations_json?: WebCitationItem[];
   abstention_reason?: string | null;
   original_question?: string | null;
   rewritten_question?: string | null;
@@ -148,6 +154,8 @@ export interface QuestionRequestBody {
   question: string;
   conversation_id: string | null;
   selected_source_ids?: string[];
+  allow_web_search?: boolean;
+  preferred_provider?: PreferredProvider;
 }
 
 /* ---------- SSE Event Payloads (CONTRACTS.md Section 4) ---------- */
@@ -166,6 +174,12 @@ export interface SseTokenData {
 export interface SseCitationsData {
   request_id: string;
   items: CitationItem[];
+}
+
+export interface SseWebCitationsData {
+  request_id: string;
+  grounding_mode: 'web_fallback';
+  items: WebCitationItem[];
 }
 
 export interface SseRetrievalTraceData {
@@ -193,12 +207,14 @@ export interface SseDoneData {
   user_message_id: string | null;
   assistant_message_id: string | null;
   abstained: boolean;
+  grounding_mode?: GroundingMode;
 }
 
 export type QuestionSseEvent =
   | { event: 'status'; data: SseStatusData }
   | { event: 'token'; data: SseTokenData }
   | { event: 'citations'; data: SseCitationsData }
+  | { event: 'web_citations'; data: SseWebCitationsData }
   | { event: 'retrieval_trace'; data: SseRetrievalTraceData }
   | { event: 'abstained'; data: SseAbstainedData }
   | { event: 'error'; data: SseErrorData }

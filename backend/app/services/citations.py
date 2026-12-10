@@ -41,15 +41,17 @@ def extract_and_validate_citations(
         if chunk.chunk_id in seen:
             continue
         seen.add(chunk.chunk_id)
-        items.append(
-            {
-                "chunk_id": str(chunk.chunk_id),
-                "source_id": str(chunk.source_id),
-                "source_name": chunk.source_name,
-                "page_start": chunk.page_start,
-                "page_end": chunk.page_end,
-                "excerpt": " ".join(chunk.text.split())[:320].rstrip(),
-                "extraction_method": chunk.extraction_method.value,
-            }
-        )
+        items.append(chunk_citation(chunk))
     return items
+
+
+def chunk_citation(chunk: FusedChunk) -> dict[str, Any]:
+    return {
+        "chunk_id": str(chunk.chunk_id),
+        "source_id": str(chunk.source_id),
+        "source_name": chunk.source_name,
+        "page_start": chunk.page_start,
+        "page_end": chunk.page_end,
+        "excerpt": " ".join(chunk.text.split())[:320].rstrip(),
+        "extraction_method": chunk.extraction_method.value,
+    }

@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -19,8 +20,12 @@ import {
   ArrowUpRight,
   BookOpen,
   FileSearch,
+  ExternalLink,
+  Globe,
+  Lock,
   MessageSquarePlus,
   ShieldAlert,
+  SlidersHorizontal,
   Square,
   Trash2,
 } from 'lucide-react';
@@ -29,6 +34,7 @@ import type {
   ChatMessage,
   CitationItem,
   Conversation,
+  PreferredProvider,
   RetrievalTraceItem,
   SourceDocument,
 } from '../types/contracts';
@@ -70,6 +76,10 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   onCite,
   onInspectChunk,
 }: AssistantMessageCardProps) {
+  const webFallback = msg.grounding_mode === 'web_fallback';
+  const webCitations = webFallback
+    ? (msg.web_citations_json ?? []).filter((citation) => /^https?:\/\//i.test(citation.url))
+    : [];
   return (
     <motion.div
       initial={{ opacity: 0, y: 8 }}
@@ -83,6 +93,12 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
         surface="card"
         className="bg-[#FAF9F7]/92 dark:bg-[#09090B]/84 backdrop-blur-md p-5"
       >
+        {webFallback && (
+          <div className="mb-3 flex items-center gap-2 rounded-lg bg-[#E2A44D]/14 px-3 py-2 text-xs font-medium text-[#8F5B12] dark:text-[#F6C87E]">
+            <Globe className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>Not in your uploaded sources · Answered via Web Search</span>
+          </div>
+        )}
         <div className="aura-prose min-w-0">
           <ReactMarkdown
             remarkPlugins={MARKDOWN_REMARK_PLUGINS}
@@ -137,6 +153,28 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
           </div>
         )}
 
+        {webCitations.length > 0 && (
+          <div className="mt-4 space-y-2 border-t border-black/[0.06] pt-3 dark:border-white/[0.06]">
+            <div className="text-[11px] font-medium text-[#71717A] dark:text-[#8E92A4]">
+              Web sources
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {webCitations.map((citation) => (
+                <a
+                  key={citation.url}
+                  href={citation.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-[#D4943A]/25 bg-[#E2A44D]/12 px-2.5 py-1 text-xs font-medium text-[#8F5B12] hover:bg-[#E2A44D]/22 focus-visible:outline-2 focus-visible:outline-[#D4943A] dark:text-[#F6C87E]"
+                >
+                  <ExternalLink className="size-3 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{citation.title || citation.url}</span>
+                </a>
+              ))}
+            </div>
+          </div>
+        )}
+
         <RetrievalInspector
           items={msg.retrieval_trace_json}
           onInspectChunk={onInspectChunk}
@@ -165,8 +203,126 @@ interface ChatPanelProps {
   onDeleteConversation: (conversationId: string) => Promise<void>;
   onDeleteUserMessage: (messageId: string) => Promise<void>;
   onSendQuestion: (question: string) => Promise<void>;
+  preferredProvider: PreferredProvider;
+  allowWebSearch: boolean;
+  onChangePreferredProvider: (provider: PreferredProvider) => void;
+  onToggleWebSearch: (enabled: boolean) => void;
+  onRetryWithWebSearch: (question: string) => Promise<void>;
   onStopStreaming: () => void;
   onCitationClick: (target: ActiveCitationTarget) => void;
+}
+
+const ANSWER_ENGINES = [
+  { value: 'default', label: 'Auto' },
+  { value: 'groq', label: 'Groq' },
+  { value: 'gemini', label: 'Gemini' },
+] as const;
+
+function StudioSettings({
+  isDemoWorkspace,
+  preferredProvider,
+  allowWebSearch,
+  onChangePreferredProvider,
+  onToggleWebSearch,
+}: Pick<ChatPanelProps,
+  'isDemoWorkspace' | 'preferredProvider' | 'allowWebSearch'
+  | 'onChangePreferredProvider' | 'onToggleWebSearch'
+>) {
+  const [open, setOpen] = useState(false);
+  const settingsId = useId();
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!containerRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div ref={containerRef} className="relative shrink-0">
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label="Studio settings"
+        aria-expanded={open}
+        aria-controls={open ? settingsId : undefined}
+        title="Studio settings"
+        onClick={() => setOpen((value) => !value)}
+        className="grid size-7 place-items-center rounded-lg text-[#52525B] dark:text-[#A1A1AA] hover:bg-black/[0.04] dark:hover:bg-white/[0.08] aria-expanded:bg-black/[0.06] dark:aria-expanded:bg-white/[0.1] focus-visible:outline-2 focus-visible:outline-[#D4943A]"
+      >
+        <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+      </button>
+      {open && (
+        <div className="absolute right-0 top-full mt-2 w-64 max-w-[calc(100vw-3rem)]">
+          <Squircle
+            id={settingsId}
+            radius={15}
+            surface="modal"
+            role="region"
+            aria-label="Studio settings"
+            className="space-y-3 bg-[#FAF9F7] p-3 text-[#27272A] shadow-lg dark:bg-[#111113] dark:text-[#E4E4E7]"
+          >
+            <fieldset disabled={isDemoWorkspace} className="space-y-1.5 disabled:opacity-60">
+              <legend className="font-semibold">Answer Engine</legend>
+              <div className="grid grid-cols-3 gap-1 rounded-lg bg-black/[0.04] p-0.5 dark:bg-white/[0.06]">
+                {ANSWER_ENGINES.map(({ value, label }) => (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-pressed={preferredProvider === value}
+                    onClick={() => onChangePreferredProvider(value)}
+                    className="rounded-md px-2 py-1.5 font-medium aria-pressed:bg-white aria-pressed:shadow-sm dark:aria-pressed:bg-white/[0.15] focus-visible:outline-2 focus-visible:outline-[#D4943A]"
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+            <div className="border-t border-black/[0.08] pt-2.5 dark:border-white/[0.08]">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="font-semibold">Web Search Fallback</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Web Search Fallback"
+                  aria-checked={allowWebSearch}
+                  aria-describedby={`${settingsId}-web-hint`}
+                  disabled={isDemoWorkspace}
+                  onClick={() => onToggleWebSearch(!allowWebSearch)}
+                  className="rounded-full bg-black/[0.06] px-2.5 py-1 font-medium dark:bg-white/[0.08] aria-checked:bg-[#E2A44D]/20 aria-checked:text-[#8F5B12] dark:aria-checked:text-[#F6C87E] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-[#D4943A]"
+                >
+                  {allowWebSearch ? 'On' : 'Off'}
+                </button>
+              </div>
+              <p id={`${settingsId}-web-hint`} className="mt-1 text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                Only searches the web when your uploaded PDFs lack evidence.
+              </p>
+            </div>
+            {isDemoWorkspace && (
+              <p className="flex items-center gap-1.5 text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                <Lock className="size-3 shrink-0" aria-hidden="true" />
+                Sign in to customize engine or enable web fallback
+              </p>
+            )}
+          </Squircle>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export const ChatPanel = memo(function ChatPanel({
@@ -187,6 +343,11 @@ export const ChatPanel = memo(function ChatPanel({
   onDeleteConversation,
   onDeleteUserMessage,
   onSendQuestion,
+  preferredProvider,
+  allowWebSearch,
+  onChangePreferredProvider,
+  onToggleWebSearch,
+  onRetryWithWebSearch,
   onStopStreaming,
   onCitationClick,
 }: ChatPanelProps) {
@@ -382,15 +543,25 @@ export const ChatPanel = memo(function ChatPanel({
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={onNewConversation}
-          disabled={isStreaming}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[#52525B] dark:text-[#A1A1AA] hover:text-[#141518] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.08] rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-40"
-        >
-          <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
-          New Chat
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={onNewConversation}
+            disabled={isStreaming}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[#52525B] dark:text-[#A1A1AA] hover:text-[#141518] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.08] rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-40"
+          >
+            <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
+            New Chat
+          </button>
+          <StudioSettings
+            key={workspaceId}
+            isDemoWorkspace={isDemoWorkspace}
+            preferredProvider={preferredProvider}
+            allowWebSearch={allowWebSearch}
+            onChangePreferredProvider={onChangePreferredProvider}
+            onToggleWebSearch={onToggleWebSearch}
+          />
+        </div>
       </div>
 
       {/* Chat Body Stage with Architectural Study Lamp & Non-Overlapping Subject Sculpture */}
@@ -597,7 +768,9 @@ export const ChatPanel = memo(function ChatPanel({
               }
 
               // Honest Abstention Card
-              if (msg.abstained) {
+              if (msg.abstained && msg.grounding_mode !== 'web_fallback') {
+                const previous = messages[msgIndex - 1];
+                const question = msg.original_question ?? (previous?.role === 'user' ? previous.content : null);
                 return (
                   <motion.div
                     key={msg.id}
@@ -636,6 +809,17 @@ export const ChatPanel = memo(function ChatPanel({
                           Enable additional sources in the Sources rail or upload notes
                           covering this topic.
                         </p>
+                        {!isDemoWorkspace && question && (
+                          <button
+                            type="button"
+                            disabled={isStreaming || activeSourceCount === 0}
+                            onClick={() => void onRetryWithWebSearch(question)}
+                            className="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-[#D4943A]/30 px-2.5 py-1.5 text-xs font-medium text-[#8F5B12] hover:bg-[#E2A44D]/12 disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#D4943A] dark:text-[#F6C87E]"
+                          >
+                            <Globe className="size-3.5" aria-hidden="true" />
+                            Search the web instead
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -718,6 +902,12 @@ export const ChatPanel = memo(function ChatPanel({
             />
 
             <div className="h-8 flex items-center gap-2.5 shrink-0">
+              {!isDemoWorkspace && allowWebSearch && (
+                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-[#E2A44D]/12 px-2 py-1 text-[10px] text-[#8F5B12] dark:text-[#F6C87E]">
+                  <Globe className="size-3" aria-hidden="true" />
+                  Web fallback
+                </span>
+              )}
               <span className="hidden xl:inline font-mono text-[11px] leading-none text-[#71717A] dark:text-[#8E92A4] tabular-nums whitespace-nowrap">
                 {activeSourceCount} {activeSourceCount === 1 ? 'source' : 'sources'}
               </span>

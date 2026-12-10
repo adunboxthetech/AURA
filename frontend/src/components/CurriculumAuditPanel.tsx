@@ -322,19 +322,20 @@ export function CurriculumAuditPanel({
             </div>
           </div>
 
-          {auditError && (
-            <div className="relative">
-              <Squircle
-                radius={13}
-                surface="danger"
-                role="alert"
-                className="px-3.5 py-2.5 bg-red-500/10 flex items-start gap-2 text-xs text-red-700 dark:text-red-300"
-              >
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>{auditError}</span>
-              </Squircle>
-            </div>
-          )}
+          </Squircle>
+        </div>
+      )}
+
+      {auditError && (
+        <div className="relative">
+          <Squircle
+            radius={13}
+            surface="danger"
+            role="alert"
+            className="px-3.5 py-2.5 bg-red-500/10 flex items-start gap-2 text-xs text-red-700 dark:text-red-300"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{auditError}</span>
           </Squircle>
         </div>
       )}
