@@ -48,7 +48,9 @@ class QueryProvider:
         return [QUERY_VECTOR] * len(texts)
 
 
-async def _add_source(store, workspace, name, *, status=SourceStatus.READY, texts=(), vectors=()):
+async def _add_source(
+    store, workspace, name, *, status=SourceStatus.READY, doc_type=DocType.NOTES, texts=(), vectors=(),
+):
     digest = sha256(uuid4().bytes).hexdigest()
     acquired = await store.acquire_or_create_stored_object(
         sha256=digest, object_key=f"objects/{digest}.pdf", size_bytes=100
@@ -58,7 +60,7 @@ async def _add_source(store, workspace, name, *, status=SourceStatus.READY, text
         workspace_id=workspace.id,
         owner_id=workspace.owner_id,
         filename=name,
-        doc_type=DocType.NOTES,
+        doc_type=doc_type,
     )
     chunks = []
     for i, (text, embedding) in enumerate(zip(texts, vectors, strict=True)):

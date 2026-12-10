@@ -36,15 +36,16 @@ async def run_watchdog_once(
     *,
     now: datetime | None = None,
 ) -> tuple[int, int]:
-    """Reconcile stalled parsing/indexing jobs (by heartbeat age) and finish deleting rows."""
+    """Reconcile stalled parsing/indexing jobs and stale audits, and finish deleting rows."""
     reference_now = now or datetime.now(UTC)
     stale_before = reference_now - timedelta(
         seconds=settings.ingestion_stale_timeout_seconds
     )
-    stalled = await store.reconcile_stale_sources(stale_before)
+    stalled_sources = await store.reconcile_stale_sources(stale_before)
+    stalled_audits = await store.reconcile_stale_audits(stale_before)
     deleting_ids = await store.list_deleting_source_ids()
     cleaned = await _finish_deleting_sources(store, object_storage, deleting_ids)
-    return len(stalled), cleaned
+    return len(stalled_sources) + len(stalled_audits), cleaned
 
 
 async def _finish_orphaned_objects(
@@ -69,12 +70,23 @@ async def _finish_orphaned_objects(
 async def run_startup_reconciliation(
     store: Phase1Store,
     object_storage: ObjectStorage,
+    settings: Settings | None = None,
+    *,
+    now: datetime | None = None,
 ) -> tuple[int, int]:
-    """Mark interrupted BackgroundTasks as retryable failed and clean deleting/orphaned state."""
+    """Mark interrupted ingestion jobs and stale audits failed and clean deleting/orphaned state."""
+    timeout_seconds = (
+        settings.ingestion_stale_timeout_seconds
+        if settings is not None
+        else 300
+    )
+    reference_now = now or datetime.now(UTC)
+    stale_before = reference_now - timedelta(seconds=timeout_seconds)
     interrupted, deleting_ids = await store.reconcile_interrupted_on_startup()
+    stale_audits = await store.reconcile_stale_audits(stale_before)
     cleaned = await _finish_deleting_sources(store, object_storage, deleting_ids)
     orphans_cleaned = await _finish_orphaned_objects(store, object_storage)
-    return len(interrupted), cleaned + orphans_cleaned
+    return len(interrupted) + len(stale_audits), cleaned + orphans_cleaned
 
 
 async def watchdog_loop(

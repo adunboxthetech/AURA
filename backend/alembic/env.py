@@ -29,9 +29,8 @@ def _get_database_url() -> tuple[str, dict]:
 
 
 def run_migrations_offline() -> None:
-    url, _ = _get_database_url()
     context.configure(
-        url=url,
+        dialect_name="postgresql",
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},

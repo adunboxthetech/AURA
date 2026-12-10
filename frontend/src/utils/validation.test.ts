@@ -11,6 +11,11 @@ import {
   validatePdfUpload,
 } from './validation';
 import { detectSubjectDomain } from './subjectDomain';
+import {
+  DIGITAL_SIGNATURE_ERROR_MESSAGE,
+  compressPdfLossless,
+  hasPdfDigitalSignature,
+} from './pdfCompress';
 import type { SourceDocument } from '../types/contracts';
 
 test('validatePdfUpload accepts valid PDF within all limits and quotas', () => {
@@ -201,3 +206,109 @@ test('detectSubjectDomain resolves disciplines from workspace titles, filenames,
 });
 
 
+
+test('parseSseBuffer retains web citations and grounding mode across partial frames', () => {
+  const webCitations = {
+    request_id: 'req-1',
+    grounding_mode: 'web_fallback',
+    items: [{ title: 'Web evidence', url: 'https://example.com/evidence' }],
+  };
+  const encoded = JSON.stringify(webCitations);
+  const partial = parseSseBuffer(`event: web_citations\r\ndata: ${encoded.slice(0, 23)}`);
+  assert.deepEqual(partial.events, []);
+  const done = {
+    request_id: 'req-1',
+    conversation_id: 'conv-1',
+    user_message_id: 'msg-1',
+    assistant_message_id: 'msg-2',
+    grounding_mode: 'web_fallback',
+    abstained: true,
+  };
+  const result = parseSseBuffer(
+    `${partial.remainder}${encoded.slice(23)}\r\n\r\nevent: done\r\ndata: ${JSON.stringify(done)}\r\n\r\n`,
+  );
+  assert.deepEqual(result, {
+    events: [
+      { event: 'web_citations', data: webCitations },
+      { event: 'done', data: done },
+    ],
+    remainder: '',
+  });
+});
+
+test('compressPdfLossless detects digitally signed PDFs and refuses rewriting', async () => {
+  const { PDFArray, PDFDocument, PDFHexString, PDFName, PDFNumber } = await import('pdf-lib');
+
+  const unsignedDoc = await PDFDocument.create();
+  unsignedDoc.addPage();
+  assert.equal(await hasPdfDigitalSignature(unsignedDoc), false);
+
+  const signedDoc = await PDFDocument.create();
+  signedDoc.addPage();
+  const byteRange = PDFArray.withContext(signedDoc.context);
+  byteRange.push(PDFNumber.of(0));
+  byteRange.push(PDFNumber.of(100));
+  byteRange.push(PDFNumber.of(200));
+  byteRange.push(PDFNumber.of(50));
+  const sigDict = signedDoc.context.obj({
+    Type: PDFName.of('Sig'),
+    Filter: PDFName.of('Adobe.PPKLite'),
+    SubFilter: PDFName.of('adbe.pkcs7.detached'),
+    ByteRange: byteRange,
+    Contents: PDFHexString.of('00'.repeat(16)),
+  });
+  const sigRef = signedDoc.context.register(sigDict);
+
+  const sigField = signedDoc.context.obj({
+    FT: PDFName.of('Sig'),
+    T: PDFHexString.fromText('Signature1'),
+    V: sigRef,
+  });
+  const sigFieldRef = signedDoc.context.register(sigField);
+  const acroForm = signedDoc.catalog.getOrCreateAcroForm();
+  acroForm.dict.set(PDFName.of('SigFlags'), PDFNumber.of(3));
+  acroForm.addField(sigFieldRef);
+
+  const signedBytes = await signedDoc.save({ useObjectStreams: false });
+  const reloadedSigned = await PDFDocument.load(signedBytes);
+  assert.equal(await hasPdfDigitalSignature(reloadedSigned), true);
+
+  const signedFile = new File([new Uint8Array(signedBytes)], 'signed.pdf', {
+    type: 'application/pdf',
+  });
+  await assert.rejects(
+    compressPdfLossless(signedFile),
+    (err) => err instanceof Error && err.message === DIGITAL_SIGNATURE_ERROR_MESSAGE,
+  );
+});
+
+test('compressPdfLossless allows text form fields and blank unsigned signature boxes', async () => {
+  const { PDFDocument, PDFName } = await import('pdf-lib');
+
+  const formDoc = await PDFDocument.create();
+  formDoc.addPage();
+  const form = formDoc.getForm();
+  const textField = form.createTextField('studentName');
+  textField.setText('Alice');
+  const radio = form.createRadioGroup('consent');
+  radio.addOptionToPage('Yes', formDoc.getPage(0), { x: 20, y: 20, width: 12, height: 12 });
+  radio.select('Yes');
+
+  const blankSigField = formDoc.context.obj({
+    FT: PDFName.of('Sig'),
+    T: 'AdvisorSignature',
+  });
+  const blankSigRef = formDoc.context.register(blankSigField);
+  formDoc.catalog.getOrCreateAcroForm().addField(blankSigRef);
+
+  const formBytes = await formDoc.save({ useObjectStreams: false });
+  const reloadedForm = await PDFDocument.load(formBytes);
+  assert.equal(await hasPdfDigitalSignature(reloadedForm), false);
+
+  const formFile = new File([new Uint8Array(formBytes)], 'university-form.pdf', {
+    type: 'application/pdf',
+  });
+  const compressed = await compressPdfLossless(formFile);
+  assert.equal(compressed.file.name, 'university-form.pdf');
+  assert.ok(compressed.compressedBytes > 0);
+});

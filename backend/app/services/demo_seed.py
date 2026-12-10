@@ -6,15 +6,18 @@ from uuid import UUID
 
 import pymupdf
 
-from app.core.config import Settings
+from app.core.config import RESERVED_DEMO_OWNER_ID, Settings
 from app.db.models import DocType, ExtractionMethod
 from app.documents.chunker import chunk_extracted_pages
 from app.documents.pdf_extractor import ExtractedPage, run_in_pymupdf_thread
 from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
 from app.repositories.protocols import DemoSeedSourceSpec, Phase1Store
+from app.retrieval.service import HybridRetrievalService
+from app.services.curriculum_audit import ALGORITHM_VERSION, CurriculumAuditService
 from app.storage.protocol import ObjectStorage
 
 DEMO_SYLLABUS_SOURCE_ID = UUID("00000000-0000-4000-8000-000000000101")
+DEMO_AUDIT_ID = UUID("00000000-0000-4000-8000-000000000201")
 DEMO_NOTES_SOURCE_ID = UUID("00000000-0000-4000-8000-000000000102")
 
 
@@ -87,7 +90,7 @@ async def seed_offline_demo_corpus(
             (
                 "Module 1: Process Management and CPU Scheduling\n"
                 "Process states, PCB, context switching, FCFS, SJF, Round Robin, and "
-                "Multilevel Feedback Queue scheduling algorithms with turnaround and waiting time analysis."
+                "Multilevel Feedback Queue scheduling; turnaround and waiting time analysis."
             ),
             (
                 "Module 2: Deadlocks, Memory Management, and Virtual Memory\n"
@@ -136,4 +139,22 @@ async def seed_offline_demo_corpus(
         workspace_id=UUID(settings.demo_workspace_id),
         workspace_name=settings.demo_workspace_name,
         sources=[syllabus_spec, notes_spec],
+    )
+
+    workspace_id = UUID(settings.demo_workspace_id)
+    comparisons = [DEMO_NOTES_SOURCE_ID]
+    audit = CurriculumAuditService(
+        store=store, rrf_k=settings.rrf_k,
+        retrieval_service=HybridRetrievalService(
+            store=store, embedding_provider=provider, settings=settings,
+        ),
+    )
+    result = await audit.analyze(
+        workspace_id, RESERVED_DEMO_OWNER_ID, DEMO_SYLLABUS_SOURCE_ID,
+        comparisons, allow_demo=True,
+    )
+    await store.seed_demo_audit(
+        audit_id=DEMO_AUDIT_ID, workspace_id=workspace_id,
+        syllabus_source_id=DEMO_SYLLABUS_SOURCE_ID, comparison_source_ids=comparisons,
+        algorithm_version=ALGORITHM_VERSION, result_json=result,
     )

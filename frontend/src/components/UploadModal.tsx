@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertCircle, FileUp, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, FileUp, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { DocType } from '../types/contracts';
 import type { UploadSourceOptions } from '../api/client';
@@ -9,6 +9,7 @@ import {
   validatePdfUpload,
 } from '../utils/validation';
 
+import { compressPdfLossless } from '../utils/pdfCompress';
 import { detectSubjectArtwork } from '../utils/subjectArtwork';
 import { Squircle } from './Squircle';
 
@@ -45,6 +46,10 @@ export function UploadModal({
   const [docType, setDocType] = useState<DocType>('notes');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [oversizedFile, setOversizedFile] = useState<File | null>(null);
+  const [compressing, setCompressing] = useState(false);
+  const [compressionNote, setCompressionNote] = useState<string | null>(null);
+  const compressionAttempt = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [showSimOptions, setShowSimOptions] = useState(false);
@@ -57,6 +62,10 @@ export function UploadModal({
     if (!isOpen) {
       setError(null);
       setSelectedFile(null);
+      setOversizedFile(null);
+      setCompressing(false);
+      setCompressionNote(null);
+      compressionAttempt.current += 1;
       setIsDragging(false);
       return;
     }
@@ -69,22 +78,60 @@ export function UploadModal({
 
   if (!isOpen) return null;
 
+  const validateFile = (file: File) => validatePdfUpload({
+    filename: file.name,
+    mimeType: file.type,
+    sizeBytes: file.size,
+    currentUserSourceCount: quotaUsage.sourceCount,
+    currentUserStorageBytes: quotaUsage.storageBytes,
+  });
+
   const pickFile = (file: File | null) => {
-    setError(null);
     if (!file) return;
-    const clientErr = validatePdfUpload({
-      filename: file.name,
-      mimeType: file.type,
-      sizeBytes: file.size,
-      currentUserSourceCount: quotaUsage.sourceCount,
-      currentUserStorageBytes: quotaUsage.storageBytes,
-    });
-    if (clientErr) {
+    compressionAttempt.current += 1;
+    setCompressing(false);
+    setError(null);
+    setSelectedFile(null);
+    setOversizedFile(null);
+    setCompressionNote(null);
+    const clientErr = validateFile(file);
+    if (clientErr?.code === 'FILE_TOO_LARGE' && file.size <= UPLOAD_LIMITS.MAX_USER_STORAGE_BYTES) {
+      setOversizedFile(file);
+    } else if (clientErr) {
       setError(clientErr.message);
-      setSelectedFile(null);
-      return;
+    } else {
+      setSelectedFile(file);
     }
-    setSelectedFile(file);
+  };
+
+  const tryCompression = async () => {
+    if (!oversizedFile || compressing) return;
+    const attempt = ++compressionAttempt.current;
+    setCompressing(true);
+    setError(null);
+    try {
+      const result = await compressPdfLossless(oversizedFile);
+      if (attempt !== compressionAttempt.current) return;
+      setOversizedFile(null);
+      if (result.compressedBytes > UPLOAD_LIMITS.MAX_UPLOAD_BYTES) {
+        setError(`Optimized PDF is ${formatBytes(result.compressedBytes)}, above the 40 MB limit. Split the PDF into chapters and try again.`);
+        return;
+      }
+      const clientErr = validateFile(result.file);
+      if (clientErr) {
+        setError(clientErr.message);
+        return;
+      }
+      setSelectedFile(result.file);
+      setCompressionNote(`${formatBytes(result.originalBytes)} → ${formatBytes(result.compressedBytes)} — ready to upload`);
+    } catch (err) {
+      if (attempt === compressionAttempt.current) {
+        setOversizedFile(null);
+        setError(err instanceof Error ? err.message : 'Could not optimize this PDF. Split it into chapters and try again.');
+      }
+    } finally {
+      if (attempt === compressionAttempt.current) setCompressing(false);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -94,13 +141,7 @@ export function UploadModal({
       return;
     }
 
-    const clientErr = validatePdfUpload({
-      filename: selectedFile.name,
-      mimeType: selectedFile.type,
-      sizeBytes: selectedFile.size,
-      currentUserSourceCount: quotaUsage.sourceCount,
-      currentUserStorageBytes: quotaUsage.storageBytes,
-    });
+    const clientErr = validateFile(selectedFile);
     if (clientErr) {
       setError(clientErr.message);
       return;
@@ -351,6 +392,37 @@ export function UploadModal({
             />
             </Squircle>
           </div>
+
+          {oversizedFile && (
+            <div className="relative">
+              <Squircle radius={13} surface="card" className="space-y-2 bg-[#F8F7F4] px-3.5 py-2.5 text-xs dark:bg-black">
+                <p className="break-words text-[#52525B] dark:text-[#A1A1AA]">
+                  {oversizedFile.name} is {formatBytes(oversizedFile.size)}. The upload limit is 40 MB.
+                </p>
+                {compressing ? (
+                  <p role="status" className="font-medium text-[#52525B] dark:text-[#D4D4D8]">
+                    Optimizing PDF while preserving searchable text…
+                  </p>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={uploading}
+                    onClick={() => void tryCompression()}
+                    className="font-medium text-[#8F5B12] hover:underline dark:text-[#F6C87E] disabled:opacity-40"
+                  >
+                    Try Lossless Compression
+                  </button>
+                )}
+              </Squircle>
+            </div>
+          )}
+
+          {compressionNote && (
+            <p role="status" className="flex items-center gap-2 text-xs font-medium text-green-700 dark:text-green-300">
+              <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
+              {compressionNote}
+            </p>
+          )}
 
           {error && (
             <div className="relative">

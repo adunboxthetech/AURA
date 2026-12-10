@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { BookOpenCheck, FileText, FolderOpen, MessageSquare } from 'lucide-react';
+import { AlertCircle, BookOpenCheck, FileText, FolderOpen, MessageSquare, X } from 'lucide-react';
 import {
   ApiClientError,
   type AuraApiClient,
@@ -21,6 +21,7 @@ import type {
   Conversation,
   CurriculumAudit,
   DocType,
+  PreferredProvider,
   SourceDocument,
   Workspace,
 } from '../types/contracts';
@@ -82,6 +83,16 @@ function readInitialTheme(): ThemeMode {
   return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
 }
 
+function isTerminalAuditPollError(error: unknown): boolean {
+  return (
+    error instanceof ApiClientError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.status !== 429
+  );
+}
+
 export function WorkspacePage() {
   const apiClient: AuraApiClient = useMemo(() => getAuraApiClient(), []);
 
@@ -140,6 +151,8 @@ export function WorkspacePage() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamStatus, setStreamStatus] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [preferredProvider, setPreferredProvider] = useState<PreferredProvider>('default');
+  const [allowWebSearch, setAllowWebSearch] = useState(false);
   const abortControllerRef = useRef<AbortController | null>(null);
 
   /* Curriculum Audit */
@@ -147,6 +160,9 @@ export function WorkspacePage() {
   const [loadingAudit, setLoadingAudit] = useState(false);
   const [runningAudit, setRunningAudit] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditPollDelayMs, setAuditPollDelayMs] = useState<number | null>(null);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const auditRequestRef = useRef(0);
 
   const activeWorkspace = useMemo(() => {
     if (!activeWorkspaceId) return demoWorkspace;
@@ -157,6 +173,13 @@ export function WorkspacePage() {
   }, [activeWorkspaceId, demoWorkspace, ownedWorkspaces]);
 
   const isDemoWorkspace = Boolean(activeWorkspace?.is_demo ?? true);
+
+  useEffect(() => {
+    if (isDemoWorkspace) {
+      setPreferredProvider('default');
+      setAllowWebSearch(false);
+    }
+  }, [isDemoWorkspace]);
 
   const refreshQuota = useCallback(async () => {
     try {
@@ -226,12 +249,13 @@ export function WorkspacePage() {
     };
   }, [apiClient, refreshQuota]);
 
-  /* Load workspace sources, conversations, and latest audit when active workspace changes */
+  /* Load workspace sources and conversations when active workspace changes */
   useEffect(() => {
     if (!activeWorkspaceId) return;
     let active = true;
 
     abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setIsStreaming(false);
     setStreamStatus(null);
     setStreamError(null);
@@ -240,16 +264,10 @@ export function WorkspacePage() {
     setViewerPage(1);
     setMessages([]);
     setActiveConversationId(null);
-    setRunningAudit(false);
-    setLoadingAudit(false);
-    setAuditError(null);
 
     void (async () => {
       try {
-        const [{ items: srcList }, { items: auditList }] = await Promise.all([
-          apiClient.listSources(activeWorkspaceId),
-          apiClient.listCurriculumAudits(activeWorkspaceId),
-        ]);
+        const { items: srcList } = await apiClient.listSources(activeWorkspaceId);
         if (!active) return;
 
         setSources(srcList);
@@ -277,20 +295,6 @@ export function WorkspacePage() {
           }, 260);
         }
 
-        if (auditList.length > 0) {
-          setLoadingAudit(true);
-          const fullAudit = await apiClient.getCurriculumAudit(
-            activeWorkspaceId,
-            auditList[0].id,
-          );
-          if (active) {
-            setActiveAudit(fullAudit);
-            setLoadingAudit(false);
-          }
-        } else {
-          setActiveAudit(null);
-        }
-
         if (activeWorkspaceId !== DEMO_WORKSPACE_ID) {
           const { items: convs } = await apiClient.listConversations(activeWorkspaceId);
           if (!active) return;
@@ -306,8 +310,10 @@ export function WorkspacePage() {
         } else {
           setConversations([]);
         }
-      } catch {
-        if (active) setLoadingAudit(false);
+      } catch (error) {
+        if (active) {
+          setStreamError(error instanceof Error ? error.message : 'Unable to load the workspace.');
+        }
       }
     })();
 
@@ -345,32 +351,83 @@ export function WorkspacePage() {
     return () => clearInterval(timer);
   }, [apiClient, activeWorkspaceId, hasTransientSource, refreshQuota]);
 
-  /* Poll active audit while processing */
   useEffect(() => {
-    if (!activeWorkspaceId || activeAudit?.status !== 'processing') return;
-    const auditId = activeAudit.id;
-    const timer = setInterval(() => {
-      void (async () => {
-        try {
-          const updated = await apiClient.getCurriculumAudit(
-            activeWorkspaceId,
-            auditId,
-          );
-          setActiveAudit(updated);
-          if (updated.status !== 'processing') {
-            setRunningAudit(false);
-          }
-        } catch {
+    const request = ++auditRequestRef.current;
+    setActiveAudit(null);
+    setAuditError(null);
+    setAuditPollDelayMs(null);
+    setRunningAudit(false);
+    setLoadingAudit(Boolean(activeWorkspaceId));
+    if (!activeWorkspaceId) return;
+    void (async () => {
+      try {
+        const { items } = await apiClient.listCurriculumAudits(activeWorkspaceId);
+        if (!items.length || request !== auditRequestRef.current) return;
+        const audit = await apiClient.getCurriculumAudit(activeWorkspaceId, items[0].id);
+        if (request === auditRequestRef.current) {
+          setActiveAudit(audit);
+          setRunningAudit(audit.status === 'processing');
+        }
+      } catch (err) {
+        if (request === auditRequestRef.current) {
+          setAuditError(err instanceof Error ? err.message : 'Unable to load curriculum audits.');
+        }
+      } finally {
+        if (request === auditRequestRef.current) setLoadingAudit(false);
+      }
+    })();
+    return () => { auditRequestRef.current += 1; };
+  }, [apiClient, activeWorkspaceId]);
+
+  const processingAuditId = activeAudit?.status === 'processing'
+    && activeAudit.workspace_id === activeWorkspaceId ? activeAudit.id : null;
+
+  useEffect(() => {
+    if (!activeWorkspaceId || !processingAuditId) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    let consecutiveErrors = 0;
+    const interval = apiClient.isOfflineDemo ? 500 : 5_000;
+    const poll = async () => {
+      try {
+        const updated = await apiClient.getCurriculumAudit(activeWorkspaceId, processingAuditId);
+        if (!active) return;
+        consecutiveErrors = 0;
+        setActiveAudit(updated);
+        if (updated.status === 'processing') timer = setTimeout(poll, interval);
+        else {
+          setAuditPollDelayMs(null);
           setRunningAudit(false);
         }
-      })();
-    }, 500);
-    return () => clearInterval(timer);
-  }, [apiClient, activeWorkspaceId, activeAudit]);
+      } catch (error) {
+        if (!active) return;
+        if (isTerminalAuditPollError(error)) {
+          setAuditPollDelayMs(null);
+          setActiveAudit(null);
+          setRunningAudit(false);
+          setAuditError(error instanceof Error ? error.message : 'Unable to get audit results.');
+          return;
+        }
+        consecutiveErrors += 1;
+        const backoff = Math.min(30_000, interval * 2 ** Math.min(consecutiveErrors - 1, 3));
+        const retryAfterMs =
+          error instanceof ApiClientError && error.retryAfterSeconds
+            ? error.retryAfterSeconds * 1_000
+            : 0;
+        timer = setTimeout(poll, Math.max(backoff, retryAfterMs));
+      }
+    };
+    timer = setTimeout(poll, auditPollDelayMs ?? interval);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [apiClient, activeWorkspaceId, auditPollDelayMs, processingAuditId]);
 
   /* Navigation & Space Entry Handlers */
   const handleGoHome = useCallback(() => {
     abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setIsStreaming(false);
     setStreamStatus(null);
     setUploadModalOpen(false);
@@ -450,6 +507,7 @@ export function WorkspacePage() {
         mode === 'signin'
           ? await apiClient.signInWithEmail(email, password)
           : await apiClient.signUpWithEmail(email, password);
+      setSignOutError(null);
       setUser(session.user);
       const { items } = await apiClient.listWorkspaces();
       setOwnedWorkspaces(items);
@@ -477,17 +535,26 @@ export function WorkspacePage() {
   );
 
   const handleSignOut = useCallback(async () => {
-    await apiClient.signOut();
-    setUser(null);
-    setOwnedWorkspaces([]);
-    setQuotaUsage({ sourceCount: 0, storageBytes: 0 });
-    setPendingSpaceName(null);
-    setUploadModalOpen(false);
-    setUploadOnboarding(false);
-    if (demoWorkspace) {
-      setActiveWorkspaceId(demoWorkspace.id);
+    setSignOutError(null);
+    try {
+      await apiClient.signOut();
+      setUser(null);
+      setOwnedWorkspaces([]);
+      setQuotaUsage({ sourceCount: 0, storageBytes: 0 });
+      setPendingSpaceName(null);
+      setUploadModalOpen(false);
+      setUploadOnboarding(false);
+      if (demoWorkspace) {
+        setActiveWorkspaceId(demoWorkspace.id);
+      }
+      setView('home');
+    } catch (err) {
+      setSignOutError(
+        err instanceof Error
+          ? err.message
+          : 'Could not complete sign-out with Neon Auth. Please try again.',
+      );
     }
-    setView('home');
   }, [apiClient, demoWorkspace]);
 
   const handleDeleteWorkspace = useCallback(
@@ -653,6 +720,7 @@ export function WorkspacePage() {
 
   const handleNewConversation = useCallback(() => {
     abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setIsStreaming(false);
     setStreamStatus(null);
     setStreamError(null);
@@ -699,8 +767,8 @@ export function WorkspacePage() {
   );
 
   const handleSendQuestion = useCallback(
-    async (question: string) => {
-      if (!activeWorkspaceId || isStreaming) return;
+    async (question: string, useWebSearch = allowWebSearch) => {
+      if (!activeWorkspaceId || isStreaming || abortControllerRef.current) return;
       if (selectedSourceIds !== null && selectedSourceIds.length === 0) {
         setStreamError('Select at least one ready source checkbox before asking a question.');
         return;
@@ -730,6 +798,7 @@ export function WorkspacePage() {
       conversation_id: isDemoWorkspace ? null : activeConversationId,
       role: 'assistant',
       content: '',
+      original_question: question,
       citations_json: [],
       retrieval_trace_json: [],
       abstained: false,
@@ -749,11 +818,25 @@ export function WorkspacePage() {
           conversation_id: isDemoWorkspace ? null : activeConversationId,
           selected_source_ids:
             selectedSourceIds !== null ? selectedSourceIds : undefined,
+          ...(!isDemoWorkspace && {
+            allow_web_search: useWebSearch,
+            preferred_provider: preferredProvider,
+          }),
         },
         (evt) => {
+          if (controller.signal.aborted) return;
           switch (evt.event) {
             case 'status':
               setStreamStatus(evt.data.message);
+              if (evt.data.stage === 'generating' && /\bweb\b/i.test(evt.data.message)) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === tempAssistantId
+                      ? { ...m, grounding_mode: 'web_fallback' }
+                      : m,
+                  ),
+                );
+              }
               break;
             case 'token':
               setMessages((prev) =>
@@ -769,6 +852,15 @@ export function WorkspacePage() {
                 prev.map((m) =>
                   m.id === tempAssistantId
                     ? { ...m, citations_json: evt.data.items }
+                    : m,
+                ),
+              );
+              break;
+            case 'web_citations':
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === tempAssistantId
+                    ? { ...m, grounding_mode: evt.data.grounding_mode, web_citations_json: evt.data.items }
                     : m,
                 ),
               );
@@ -789,6 +881,7 @@ export function WorkspacePage() {
                     ? {
                         ...m,
                         abstained: true,
+                        grounding_mode: 'abstained',
                         abstention_reason: evt.data.reason,
                         content: evt.data.message,
                       }
@@ -821,6 +914,7 @@ export function WorkspacePage() {
                       id: evt.data.assistant_message_id ?? m.id,
                       conversation_id: evt.data.conversation_id,
                       abstained: evt.data.abstained,
+                      grounding_mode: evt.data.grounding_mode ?? m.grounding_mode,
                     };
                   }
                   return m;
@@ -832,9 +926,7 @@ export function WorkspacePage() {
         controller.signal,
       );
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        setStreamStatus(null);
-      } else {
+      if (abortControllerRef.current === controller && !controller.signal.aborted) {
         const msg =
           err instanceof ApiClientError || err instanceof Error
             ? err.message
@@ -846,9 +938,11 @@ export function WorkspacePage() {
         );
       }
     } finally {
-      setIsStreaming(false);
-      setStreamStatus(null);
-      abortControllerRef.current = null;
+      if (abortControllerRef.current === controller) {
+        setIsStreaming(false);
+        setStreamStatus(null);
+        abortControllerRef.current = null;
+      }
     }
   },
     [
@@ -858,26 +952,74 @@ export function WorkspacePage() {
       isDemoWorkspace,
       isStreaming,
       selectedSourceIds,
+      allowWebSearch,
+      preferredProvider,
     ],
+  );
+
+  const handleRetryWithWebSearch = useCallback(
+    (question: string) => handleSendQuestion(question, true),
+    [handleSendQuestion],
   );
 
   /* Curriculum Audit Runner */
   const handleRunAudit = useCallback(
     async (syllabusSourceId: string, comparisonSourceIds: string[]) => {
       if (!activeWorkspaceId || isDemoWorkspace) return;
+      const request = ++auditRequestRef.current;
+      const interval = apiClient.isOfflineDemo ? 500 : 5_000;
+      setLoadingAudit(false);
       setAuditError(null);
+      setAuditPollDelayMs(null);
       setRunningAudit(true);
       try {
         const accepted = await apiClient.createCurriculumAudit(activeWorkspaceId, {
           syllabus_source_id: syllabusSourceId,
           comparison_source_ids: comparisonSourceIds,
         });
-        const initial = await apiClient.getCurriculumAudit(
-          activeWorkspaceId,
-          accepted.audit_id,
-        );
-        setActiveAudit(initial);
+        if (request !== auditRequestRef.current) return;
+        const now = new Date().toISOString();
+        setActiveAudit({
+          id: accepted.audit_id,
+          workspace_id: activeWorkspaceId,
+          syllabus_source_id: syllabusSourceId,
+          comparison_source_ids: comparisonSourceIds,
+          status: 'processing',
+          topics: [],
+          error_code: null,
+          error_message: null,
+          created_at: now,
+          updated_at: now,
+        });
+        try {
+          const initial = await apiClient.getCurriculumAudit(
+            activeWorkspaceId,
+            accepted.audit_id,
+          );
+          if (request !== auditRequestRef.current) return;
+          setActiveAudit(initial);
+          setRunningAudit(initial.status === 'processing');
+        } catch (pollErr) {
+          if (request !== auditRequestRef.current) return;
+          if (!isTerminalAuditPollError(pollErr)) {
+            const retryAfterMs =
+              pollErr instanceof ApiClientError && pollErr.retryAfterSeconds
+                ? pollErr.retryAfterSeconds * 1_000
+                : 0;
+            setAuditPollDelayMs(Math.max(interval, retryAfterMs));
+            setRunningAudit(true);
+          } else {
+            setActiveAudit(null);
+            setRunningAudit(false);
+            setAuditError(
+              pollErr instanceof Error
+                ? pollErr.message
+                : 'Unable to get audit results.',
+            );
+          }
+        }
       } catch (err) {
+        if (request !== auditRequestRef.current) return;
         setRunningAudit(false);
         setAuditError(
           err instanceof Error ? err.message : 'Unable to start curriculum audit.',
@@ -933,6 +1075,40 @@ export function WorkspacePage() {
 
       {!privacyDismissed && (
         <PrivacyBanner onDismiss={handleDismissPrivacy} />
+      )}
+
+      {signOutError && (
+        <div className="mx-3 sm:mx-5 mb-2 shrink-0 relative z-30">
+          <Squircle
+            as="div"
+            radius={14}
+            surface="danger"
+            role="alert"
+            className="bg-red-500/10 px-3.5 py-2 flex items-center justify-between gap-3 text-xs text-red-700 dark:text-red-300"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="leading-snug">{signOutError}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="px-2.5 py-1 rounded-lg bg-red-600 text-white hover:bg-red-700 font-medium transition-colors whitespace-nowrap"
+              >
+                Retry Sign Out
+              </button>
+              <button
+                type="button"
+                onClick={() => setSignOutError(null)}
+                aria-label="Dismiss sign-out error"
+                className="p-1 text-red-700/80 dark:text-red-300/80 hover:text-red-900 dark:hover:text-white rounded-lg transition-colors"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </Squircle>
+        </div>
       )}
 
       {view === 'home' ? (
@@ -1105,6 +1281,11 @@ export function WorkspacePage() {
                 onDeleteConversation={handleDeleteConversation}
                 onDeleteUserMessage={handleDeleteUserMessage}
                 onSendQuestion={handleSendQuestion}
+                preferredProvider={isDemoWorkspace ? 'default' : preferredProvider}
+                allowWebSearch={!isDemoWorkspace && allowWebSearch}
+                onChangePreferredProvider={setPreferredProvider}
+                onToggleWebSearch={setAllowWebSearch}
+                onRetryWithWebSearch={handleRetryWithWebSearch}
                 onStopStreaming={handleStopStreaming}
                 onCitationClick={handleCitationClick}
               />
