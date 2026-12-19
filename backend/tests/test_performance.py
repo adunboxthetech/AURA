@@ -236,3 +236,92 @@ async def test_embedding_client_reused_without_leaking_api_key():
             assert await provider.embed_texts(["test"]) == [[1.0, 0.0]]
             assert not client.is_closed
             assert "x-goog-api-key" not in client.headers
+
+
+async def test_queued_embedding_heartbeats_and_rechecks_deletion(offline_settings):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from app.db.models import SourceStatus
+    from app.main import create_app
+    from tests.test_phase2_embeddings import _stage_ingestion
+
+    provider = AsyncMock()
+    app = create_app(
+        settings=offline_settings.model_copy(update={"embedding_concurrency": 1}),
+        embedding_provider=provider,
+    )
+    store = app.state.phase1_store
+    service = app.state.ingestion_service
+    source = await _stage_ingestion(app)
+    indexer = service._chunk_indexer
+    indexer._heartbeat_interval = 0.01
+    async with asyncio.timeout(3):
+        async with indexer._slots:
+            worker = asyncio.create_task(service.process_source_ingestion(
+                source.id, expected_attempt=source.ingestion_attempt
+            ))
+            while (before := await store.get_source_by_id(source.id)).status != SourceStatus.INDEXING:
+                await asyncio.sleep(0)
+            while (await store.get_source_by_id(source.id)).heartbeat_at == before.heartbeat_at:
+                await asyncio.sleep(0.001)
+            await store.mark_source_deleting(source.workspace_id, source.id, "owner")
+        await worker
+    provider.embed_texts.assert_not_called()
+    assert not indexer._slots.locked()
+    assert (await store.get_source_by_id(source.id)).status == SourceStatus.DELETING
+
+
+async def test_capacity_checked_after_pdf_validation(offline_settings, monkeypatch):
+    import pytest
+
+    from app.core.errors import AppError
+    from app.main import create_app
+    from app.services import ingestion
+    from tests.test_phase2_embeddings import _stage_ingestion
+
+    app = create_app(settings=offline_settings)
+    store = app.state.phase1_store
+    run = ingestion.run_in_pymupdf_thread
+
+    async def validate(*args, **kwargs):
+        result = await run(*args, **kwargs)
+        store.simulated_db_usage_bytes = offline_settings.max_global_db_usage_mb * 1024**2
+        return result
+
+    monkeypatch.setattr(ingestion, "run_in_pymupdf_thread", validate)
+    with pytest.raises(AppError) as error:
+        await _stage_ingestion(app)
+    assert error.value.code == "GLOBAL_DB_LIMIT_REACHED"
+    assert (await store.get_user_quota_usage("owner")).active_sources == 0
+
+
+async def test_memory_admission_rechecks_quota_for_new_and_shared_objects():
+    import asyncio
+
+    import pytest
+
+    from app.core.errors import AppError
+    from app.db.models import DocType
+    from app.repositories.memory import InMemoryPhase1Store
+
+    store = InMemoryPhase1Store(max_user_sources=1)
+    owner = "owner"
+    workspace = await store.create_workspace(owner, "test")
+    args = {"workspace_id": workspace.id, "owner_id": owner, "filename": "f.pdf", "doc_type": DocType.NOTES}
+    objects = [
+        (await store.acquire_or_create_stored_object(
+            sha256=k * 64, size_bytes=100, object_key=k
+        )).stored_object for k in ("a", "b")
+    ]
+    results = await asyncio.gather(*(
+        store.mark_stored_object_ready_and_create_source(stored_object_id=obj.id, **args)
+        for obj in objects
+    ), return_exceptions=True)
+    errors = [r for r in results if isinstance(r, AppError)]
+    assert [e.code for e in errors] == ["USER_SOURCE_QUOTA_EXCEEDED"]
+    winner = next(r for r in results if not isinstance(r, BaseException))
+    with pytest.raises(AppError) as error:
+        await store.create_source_for_existing_object(stored_object_id=winner.stored_object_id, **args)
+    assert error.value.code == "USER_SOURCE_QUOTA_EXCEEDED"
+    assert (await store.get_user_quota_usage(owner)).active_sources == 1

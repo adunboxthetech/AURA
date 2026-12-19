@@ -1,6 +1,6 @@
 # P0–P3 performance report
 
-The 10× target was met for upload through readiness in the latency-injected searchable PDF tests. Production upload speed remains unverified. No deployment or region change was made.
+The 10× target is workload-dependent. The local 300-page test with artificial SQL latency cleared it. The 100-page test with the same delay and both tests without added latency fell short. The staging comparison and provider failures are tracked in [PR 14](https://github.com/adunboxthetech/AURA/pull/14). These local runs cannot establish production performance.
 
 ## Matched upload measurements
 
@@ -8,10 +8,10 @@ All times are medians in milliseconds from three runs per cell. Each run created
 
 | Pages | Added delay per SQL execution | Acceptance before → after | Parsing before → after | Ready before → after | Ready speedup |
 |---:|---:|---:|---:|---:|---:|
-| 100 | 0 ms | 9.1 → 6.9 | 178.2 → 52.1 | 244.6 → 107.0 | 2.29× |
-| 300 | 0 ms | 11.2 → 8.2 | 528.2 → 156.7 | 805.6 → 336.6 | 2.39× |
-| 100 | 10 ms | 217.4 → 133.5 | 2,798.9 → 92.5 | 4,000.7 → 384.3 | 10.41× |
-| 300 | 10 ms | 211.4 → 132.1 | 8,424.6 → 242.8 | 12,298.6 → 717.3 | 17.15× |
+| 100 | 0 ms | 9.1 → 6.9 | 178.2 → 53.2 | 244.6 → 94.1 | 2.60× |
+| 300 | 0 ms | 11.2 → 8.8 | 528.2 → 150.5 | 805.6 → 332.2 | 2.43× |
+| 100 | 10 ms | 217.4 → 143.7 | 2,798.9 → 105.6 | 4,000.7 → 411.2 | 9.73× |
+| 300 | 10 ms | 211.4 → 150.9 | 8,424.6 → 252.6 | 12,298.6 → 801.9 | 15.34× |
 
 Acceptance ends at HTTP response start. Parsing covers extraction and progress persistence. Ready includes acceptance, storage, extraction, chunking, embeddings, writes and the background task returning. The list verification runs separately. Independent stage medians should not be added.
 
@@ -24,11 +24,11 @@ The added delay is an artificial sleep per SQLAlchemy cursor execution. It does 
 | Operation | SQL executions before | After |
 |---|---:|---:|
 | Source list | 5 | 1 |
-| Upload acceptance | 17 | 11 |
-| 100-page background job | 268 | 12 |
-| 300-page background job | 880 | 22 |
+| Upload acceptance | 17 | 12 |
+| 100-page background job | 268 | 13 |
+| 300-page background job | 880 | 26 |
 
-The initial upload can hand off existing PDF bytes to one background job. Overflow and retries retain the storage read and transfer reservation. Searchable pages coalesce progress writes. OCR pages still flush individually. Bulk chunk inserts avoid ORM retrieval of generated search data. Indexing reuses inserted records, writes vectors in batch order and updates the heartbeat transactionally. Set EMBEDDING_CONCURRENCY to 1 for sequential requests if provider quotas require it.
+The initial upload can hand off existing PDF bytes to one background job. Overflow and retries retain the storage read and transfer reservation. Searchable pages coalesce progress writes. OCR pages still flush individually. Bulk chunk inserts avoid ORM retrieval of generated search data. Queued embedding batches refresh their heartbeat and verify the current attempt again at dispatch. Indexing reuses inserted records, writes vectors in batch order and updates the heartbeat transactionally. Set EMBEDDING_CONCURRENCY to 1 for sequential requests if provider quotas require it.
 
 ## Read-only remote checks
 

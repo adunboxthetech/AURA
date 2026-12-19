@@ -137,7 +137,10 @@ def create_app(
             max_user_bytes=resolved_settings.max_user_storage_mb * 1024**2,
         )
     else:
-        resolved_store = InMemoryPhase1Store()
+        resolved_store = InMemoryPhase1Store(
+            max_user_sources=resolved_settings.max_user_sources,
+            max_user_bytes=resolved_settings.max_user_storage_mb * 1024**2,
+        )
 
     resolved_ocr_engine: OcrEngine = ocr_engine or TesseractOcrEngine()
     resolved_ocr_semaphore = ocr_semaphore or get_ocr_semaphore()

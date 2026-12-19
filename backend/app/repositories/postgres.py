@@ -21,7 +21,6 @@ from sqlalchemy import (
     or_,
     select,
     text,
-    true,
     tuple_,
     update,
     values,
@@ -811,29 +810,21 @@ class PostgresPhase1Store:
             require_user_message(role)
             await session.execute(delete(Message).where(*scope, Message.role == MessageRole.USER))
 
-    async def upload_preflight(
-        self, workspace_id: UUID, owner_id: str,
-    ) -> tuple[bool, UserQuotaSnapshot, int] | None:
+    async def upload_preflight(self, owner_id: str) -> tuple[UserQuotaSnapshot, int]:
         # Snapshot only. Admission is checked again under an owner lock at commit.
-        usage = (
-            select(func.count(SourceDocument.id).label("active"),
-                   func.coalesce(func.sum(StoredObject.size_bytes), 0).label("used"))
+        stmt = (
+            select(
+                func.count(SourceDocument.id),
+                func.coalesce(func.sum(StoredObject.size_bytes), 0),
+                func.pg_database_size(func.current_database()),
+            )
             .select_from(SourceDocument).join(StoredObject)
             .where(SourceDocument.owner_id == owner_id,
                    SourceDocument.status != SourceStatus.DELETING)
-            .subquery()
-        )
-        stmt = (
-            select(Workspace.is_demo, usage.c.active, usage.c.used,
-                   func.pg_database_size(func.current_database()))
-            .select_from(Workspace).join(usage, true())
-            .where(self._workspace_access(workspace_id, owner_id, True))
         )
         async with self._session_factory() as session:
-            row = (await session.execute(stmt)).one_or_none()
-            if row is None:
-                return None
-            return row[0], UserQuotaSnapshot(row[1], row[2]), row[3]
+            active, used, db_usage = (await session.execute(stmt)).one()
+            return UserQuotaSnapshot(active, used), db_usage
 
     async def get_user_quota_usage(self, owner_id: str) -> UserQuotaSnapshot:
         async with self._session_factory() as session:

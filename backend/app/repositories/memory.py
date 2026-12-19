@@ -68,7 +68,12 @@ def _utcnow() -> datetime:
 class InMemoryPhase1Store:
     """Asyncio-safe in-memory Phase1Store for OFFLINE_DEMO_MODE and fast offline tests."""
 
-    def __init__(self, *, simulated_db_usage_bytes: int = 0) -> None:
+    def __init__(
+        self, *, simulated_db_usage_bytes: int = 0, max_user_sources: int = 10,
+        max_user_bytes: int = 100 * 1024**2,
+    ) -> None:
+        self._max_user_sources = max_user_sources
+        self._max_user_bytes = max_user_bytes
         self._pdf_usage: dict[int, int] = {}
         self._lock = asyncio.Lock()
         self._object_cond = asyncio.Condition(self._lock)
@@ -569,27 +574,34 @@ class InMemoryPhase1Store:
             if message is not None:
                 rows.remove(message)
 
-    async def upload_preflight(
-        self, workspace_id: UUID, owner_id: str,
-    ) -> tuple[bool, UserQuotaSnapshot, int] | None:
-        ws = await self.get_workspace(workspace_id, owner_id, allow_demo=True)
-        if ws is None:
-            return None
-        return ws.is_demo, await self.get_user_quota_usage(owner_id), await self.get_global_db_usage_bytes()
+    async def upload_preflight(self, owner_id: str) -> tuple[UserQuotaSnapshot, int]:
+        return await self.get_user_quota_usage(owner_id), await self.get_global_db_usage_bytes()
 
     async def get_user_quota_usage(self, owner_id: str) -> UserQuotaSnapshot:
         async with self._lock:
-            active_sources = 0
-            logical_bytes = 0
-            for src in self._sources.values():
-                if src["owner_id"] == owner_id and src["status"] != SourceStatus.DELETING:
-                    active_sources += 1
-                    obj = self._stored_objects[src["stored_object_id"]]
-                    logical_bytes += obj["size_bytes"]
-            return UserQuotaSnapshot(
-                active_sources=active_sources,
-                logical_storage_bytes=logical_bytes,
-            )
+            return self._quota_locked(owner_id)
+
+    def _quota_locked(self, owner_id: str) -> UserQuotaSnapshot:
+        active_sources = 0
+        logical_bytes = 0
+        for src in self._sources.values():
+            if src["owner_id"] == owner_id and src["status"] != SourceStatus.DELETING:
+                active_sources += 1
+                obj = self._stored_objects[src["stored_object_id"]]
+                logical_bytes += obj["size_bytes"]
+        return UserQuotaSnapshot(
+            active_sources=active_sources,
+            logical_storage_bytes=logical_bytes,
+        )
+
+    def _check_source_capacity_locked(self, owner_id: str, size: int) -> None:
+        usage = self._quota_locked(owner_id)
+        if usage.active_sources >= self._max_user_sources:
+            raise AppError(status_code=422, code="USER_SOURCE_QUOTA_EXCEEDED",
+                           message="Account source limit reached.")
+        if usage.logical_storage_bytes + size > self._max_user_bytes:
+            raise AppError(status_code=422, code="USER_STORAGE_QUOTA_EXCEEDED",
+                           message="Account storage limit reached.")
 
     async def get_global_object_storage_bytes(self) -> int:
         async with self._lock:
@@ -689,6 +701,7 @@ class InMemoryPhase1Store:
                     code="WORKSPACE_NOT_FOUND",
                     message="Workspace was not found.",
                 )
+            self._check_source_capacity_locked(owner_id, obj["size_bytes"])
             now = _utcnow()
             obj["state"] = "ready"
             obj["ref_count"] += 1
@@ -737,6 +750,7 @@ class InMemoryPhase1Store:
                     code="WORKSPACE_NOT_FOUND",
                     message="Workspace was not found.",
                 )
+            self._check_source_capacity_locked(owner_id, obj["size_bytes"])
             now = _utcnow()
             src_id = uuid.uuid4()
             src_row = {

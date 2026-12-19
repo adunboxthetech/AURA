@@ -89,15 +89,14 @@ class IngestionService:
         doc_type: DocType,
         background_tasks: BackgroundTasks,
     ) -> SourceRecord:
-        preflight = await self._store.upload_preflight(workspace_id, owner_id)
-        if preflight is None:
+        workspace = await self._store.get_workspace(workspace_id, owner_id, allow_demo=True)
+        if workspace is None:
             raise AppError(
                 status_code=404,
                 code="WORKSPACE_NOT_FOUND",
                 message="Workspace was not found.",
             )
-        is_demo, quota, db_usage = preflight
-        if is_demo:
+        if workspace.is_demo:
             raise AppError(
                 status_code=403,
                 code="DEMO_READ_ONLY",
@@ -176,6 +175,7 @@ class IngestionService:
             ) from exc
 
         # Enforce per-user logical source & storage quotas across ALL owned workspaces
+        quota, db_usage = await self._store.upload_preflight(owner_id)
         if quota.active_sources >= self._settings.max_user_sources:
             raise AppError(
                 status_code=422,

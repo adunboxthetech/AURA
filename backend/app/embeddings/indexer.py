@@ -15,6 +15,7 @@ class EmbeddingChunkIndexer:
     ) -> None:
         self._limit = settings.embedding_concurrency
         self._slots = asyncio.Semaphore(self._limit)
+        self._heartbeat_interval = settings.ingestion_stale_timeout_seconds / 3
         self._store = store
         self._provider = embedding_provider
         self._dimensions = settings.embedding_dimensions
@@ -33,11 +34,35 @@ class EmbeddingChunkIndexer:
         chunks = await self._store.list_chunks_for_indexing(*scope)
         await self.index_chunks(source, chunks)
 
-    async def _embed(self, batch: list[ChunkRecord]) -> list[list[float]]:
-        async with self._slots:
+    async def _heartbeat(self, source: SourceRecord) -> None:
+        await self._store.update_source_progress(
+            source.id, expected_attempt=source.ingestion_attempt,
+            expected_status=SourceStatus.INDEXING,
+        )
+
+    async def _embed(
+        self, source: SourceRecord, batch: list[ChunkRecord],
+    ) -> list[list[float]]:
+        # Keep a single place in the FIFO queue. Stop refreshing on dispatch so
+        # the watchdog can still reap genuinely stuck provider requests.
+        acquire = asyncio.create_task(self._slots.acquire())
+        try:
+            while not acquire.done():
+                done, _ = await asyncio.wait({acquire}, timeout=self._heartbeat_interval)
+                if not done:
+                    await self._heartbeat(source)
+            await acquire
+            # Recheck the attempt after waiting and before sending any text.
+            await self._heartbeat(source)
             return await self._provider.embed_texts(
                 [chunk.text for chunk in batch], task_type="document"
             )
+        finally:
+            if not acquire.done():
+                acquire.cancel()
+                await asyncio.gather(acquire, return_exceptions=True)
+            if not acquire.cancelled() and acquire.result():
+                self._slots.release()
 
     async def index_chunks(self, source: SourceRecord, chunks: list[ChunkRecord]) -> None:
         # At most one batch ahead. Persist in order and cancel pending work on
@@ -49,7 +74,7 @@ class EmbeddingChunkIndexer:
             batches = [
                 chunks[i : i + self._batch_size] for i in range(start, stop, self._batch_size)
             ]
-            tasks = [asyncio.create_task(self._embed(batch)) for batch in batches]
+            tasks = [asyncio.create_task(self._embed(source, batch)) for batch in batches]
             try:
                 for batch, task in zip(batches, tasks, strict=True):
                     vectors = await task
