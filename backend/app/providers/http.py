@@ -14,6 +14,27 @@ import httpx
 from app.providers.protocol import LLMProviderError
 
 
+class ProviderPool(httpx.AsyncBaseTransport):
+    """Share sockets across short-lived clients without sharing headers or cookies."""
+
+    def __init__(self) -> None:
+        self._transport = httpx.AsyncHTTPTransport(
+            limits=httpx.Limits(max_connections=12, max_keepalive_connections=6,
+                                keepalive_expiry=30),
+            trust_env=False,
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._transport.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        # Each short-lived client closes its handle. The lifespan owns the pool.
+        pass
+
+    async def shutdown(self) -> None:
+        await self._transport.aclose()
+
+
 def unavailable() -> LLMProviderError:
     return LLMProviderError("PROVIDER_UNAVAILABLE", retryable=True)
 

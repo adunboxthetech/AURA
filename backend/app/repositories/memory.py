@@ -569,6 +569,14 @@ class InMemoryPhase1Store:
             if message is not None:
                 rows.remove(message)
 
+    async def upload_preflight(
+        self, workspace_id: UUID, owner_id: str,
+    ) -> tuple[bool, UserQuotaSnapshot, int] | None:
+        ws = await self.get_workspace(workspace_id, owner_id, allow_demo=True)
+        if ws is None:
+            return None
+        return ws.is_demo, await self.get_user_quota_usage(owner_id), await self.get_global_db_usage_bytes()
+
     async def get_user_quota_usage(self, owner_id: str) -> UserQuotaSnapshot:
         async with self._lock:
             active_sources = 0
@@ -802,25 +810,25 @@ class InMemoryPhase1Store:
             obj = self._stored_objects.get(stored_object_id)
             return self._to_object_record(obj) if obj else None
 
-    async def list_sources(
+    async def list_accessible_sources(
         self,
         workspace_id: UUID,
         owner_id: str | None,
         *,
         allow_demo: bool = True,
-    ) -> list[SourceRecord]:
+    ) -> list[SourceRecord] | None:
         async with self._lock:
             ws = self._workspaces.get(workspace_id)
             if ws is None:
-                return []
+                return None
             if ws["is_demo"] and ws["owner_id"] == RESERVED_DEMO_OWNER_ID:
                 if not allow_demo:
-                    return []
+                    return None
                 effective_owner = RESERVED_DEMO_OWNER_ID
             elif owner_id is not None and ws["owner_id"] == owner_id and not ws["is_demo"]:
                 effective_owner = owner_id
             else:
-                return []
+                return None
 
             rows = [
                 src
@@ -829,6 +837,11 @@ class InMemoryPhase1Store:
             ]
             rows.sort(key=lambda r: r["created_at"], reverse=True)
             return [self._to_source_record(r) for r in rows]
+
+    async def list_sources(
+        self, workspace_id: UUID, owner_id: str | None, *, allow_demo: bool = True,
+    ) -> list[SourceRecord]:
+        return await self.list_accessible_sources(workspace_id, owner_id, allow_demo=allow_demo) or []
 
     async def get_source(
         self,
@@ -1061,7 +1074,7 @@ class InMemoryPhase1Store:
         expected_attempt: int,
     ) -> int:
         async with self._lock:
-            self._source_for_attempt(
+            source = self._source_for_attempt(
                 source_id, expected_attempt, expected_status=SourceStatus.INDEXING,
                 workspace_id=workspace_id, owner_id=owner_id,
             )
@@ -1074,6 +1087,7 @@ class InMemoryPhase1Store:
             self._chunks[source_id] = [
                 updates.get(chunk.id, chunk) for chunk in self._chunks.get(source_id, [])
             ]
+            source["updated_at"] = source["heartbeat_at"] = _utcnow()
             return len(updates)
 
     async def count_unembedded_chunks(

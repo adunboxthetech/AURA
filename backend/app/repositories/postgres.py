@@ -21,6 +21,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    true,
     tuple_,
     update,
     values,
@@ -28,6 +29,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from app.core.config import RESERVED_DEMO_OWNER_ID, SCHEMA_EMBEDDING_DIMENSIONS
 from app.core.errors import AppError
@@ -216,37 +218,34 @@ class PostgresPhase1Store:
                 for ws, src_count, used_bytes in rows
             ]
 
-    async def get_workspace(
-        self,
-        workspace_id: UUID,
-        owner_id: str | None,
-        *,
-        allow_demo: bool = True,
-    ) -> WorkspaceRecord | None:
-        async with self._session_factory() as session:
-            conditions = [Workspace.id == workspace_id]
-            demo_cond = and_(
-                Workspace.is_demo.is_(True),
-                Workspace.owner_id == RESERVED_DEMO_OWNER_ID,
-            )
-            if owner_id is not None:
-                owned_cond = and_(
-                    Workspace.is_demo.is_(False),
-                    Workspace.owner_id == owner_id,
-                )
-                if allow_demo:
-                    conditions.append(or_(demo_cond, owned_cond))
-                else:
-                    conditions.append(owned_cond)
-            else:
-                if not allow_demo:
-                    return None
-                conditions.append(demo_cond)
+    @staticmethod
+    def _workspace_access(workspace_id: UUID, owner_id: str | None, allow_demo: bool):
+        owned = and_(Workspace.is_demo.is_(False), Workspace.owner_id == owner_id)
+        if allow_demo:
+            owned = or_(owned, and_(Workspace.is_demo.is_(True),
+                                    Workspace.owner_id == RESERVED_DEMO_OWNER_ID))
+        return and_(Workspace.id == workspace_id, owned)
 
-            ws = (await session.execute(select(Workspace).where(*conditions))).scalar_one_or_none()
-            if ws is None:
+    async def get_workspace(
+        self, workspace_id: UUID, owner_id: str | None, *, allow_demo: bool = True,
+    ) -> WorkspaceRecord | None:
+        stmt = (
+            select(Workspace, func.count(SourceDocument.id),
+                   func.coalesce(func.sum(StoredObject.size_bytes), 0))
+            .outerjoin(SourceDocument, and_(
+                SourceDocument.workspace_id == Workspace.id,
+                SourceDocument.owner_id == Workspace.owner_id,
+                SourceDocument.status != SourceStatus.DELETING,
+            ))
+            .outerjoin(StoredObject, StoredObject.id == SourceDocument.stored_object_id)
+            .where(self._workspace_access(workspace_id, owner_id, allow_demo))
+            .group_by(Workspace.id)
+        )
+        async with self._session_factory() as session:
+            row = (await session.execute(stmt)).one_or_none()
+            if row is None:
                 return None
-            src_count, used_bytes = await self._workspace_stats(session, ws.id)
+            ws, src_count, used_bytes = row
             return WorkspaceRecord(
                 id=ws.id,
                 owner_id=ws.owner_id,
@@ -276,7 +275,6 @@ class PostgresPhase1Store:
             )
             session.add(ws)
             await session.commit()
-            await session.refresh(ws)
             return WorkspaceRecord(
                 id=ws.id,
                 owner_id=ws.owner_id,
@@ -434,14 +432,14 @@ class PostgresPhase1Store:
     async def list_curriculum_audits(
         self, workspace_id: UUID, owner_id: str | None, *, allow_demo: bool = True,
     ) -> list[AuditSummaryRecord]:
-        workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
-        if workspace is None:
-            return []
+        owner = select(Workspace.owner_id).where(
+            self._workspace_access(workspace_id, owner_id, allow_demo)
+        ).scalar_subquery()
         async with self._session_factory() as session:
             rows = await session.scalars(
                 select(CurriculumAudit).where(
                     CurriculumAudit.workspace_id == workspace_id,
-                    CurriculumAudit.owner_id == workspace.owner_id,
+                    CurriculumAudit.owner_id == owner,
                 ).order_by(CurriculumAudit.created_at.desc(), CurriculumAudit.id.desc())
             )
             return [self._to_audit_record(row).summary() for row in rows]
@@ -450,15 +448,15 @@ class PostgresPhase1Store:
         self, workspace_id: UUID, audit_id: UUID, owner_id: str | None, *,
         allow_demo: bool = True,
     ) -> CurriculumAuditRecord | None:
-        workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
-        if workspace is None:
-            return None
+        owner = select(Workspace.owner_id).where(
+            self._workspace_access(workspace_id, owner_id, allow_demo)
+        ).scalar_subquery()
         async with self._session_factory() as session:
             row = await session.scalar(
                 select(CurriculumAudit).where(
                     CurriculumAudit.id == audit_id,
                     CurriculumAudit.workspace_id == workspace_id,
-                    CurriculumAudit.owner_id == workspace.owner_id,
+                    CurriculumAudit.owner_id == owner,
                 )
             )
             return self._to_audit_record(row) if row is not None else None
@@ -813,6 +811,30 @@ class PostgresPhase1Store:
             require_user_message(role)
             await session.execute(delete(Message).where(*scope, Message.role == MessageRole.USER))
 
+    async def upload_preflight(
+        self, workspace_id: UUID, owner_id: str,
+    ) -> tuple[bool, UserQuotaSnapshot, int] | None:
+        # Snapshot only. Admission is checked again under an owner lock at commit.
+        usage = (
+            select(func.count(SourceDocument.id).label("active"),
+                   func.coalesce(func.sum(StoredObject.size_bytes), 0).label("used"))
+            .select_from(SourceDocument).join(StoredObject)
+            .where(SourceDocument.owner_id == owner_id,
+                   SourceDocument.status != SourceStatus.DELETING)
+            .subquery()
+        )
+        stmt = (
+            select(Workspace.is_demo, usage.c.active, usage.c.used,
+                   func.pg_database_size(func.current_database()))
+            .select_from(Workspace).join(usage, true())
+            .where(self._workspace_access(workspace_id, owner_id, True))
+        )
+        async with self._session_factory() as session:
+            row = (await session.execute(stmt)).one_or_none()
+            if row is None:
+                return None
+            return row[0], UserQuotaSnapshot(row[1], row[2]), row[3]
+
     async def get_user_quota_usage(self, owner_id: str) -> UserQuotaSnapshot:
         async with self._session_factory() as session:
             stmt = (
@@ -898,7 +920,6 @@ class PostgresPhase1Store:
                     )
                     session.add(obj)
                     await session.commit()
-                    await session.refresh(obj)
                     return AcquiredObjectResult(
                         stored_object=self._to_object_record(obj),
                         already_existed=False,
@@ -908,7 +929,6 @@ class PostgresPhase1Store:
                     existing.ref_count += 1
                     existing.updated_at = now
                     await session.commit()
-                    await session.refresh(existing)
                     return AcquiredObjectResult(
                         stored_object=self._to_object_record(existing),
                         already_existed=True,
@@ -921,7 +941,6 @@ class PostgresPhase1Store:
                     existing.ref_count = 0
                     existing.updated_at = now
                     await session.commit()
-                    await session.refresh(existing)
                     return AcquiredObjectResult(
                         stored_object=self._to_object_record(existing),
                         already_existed=False,
@@ -966,57 +985,8 @@ class PostgresPhase1Store:
         filename: str,
         doc_type: DocType,
     ) -> SourceRecord:
-        async with self._session_factory() as session:
-            obj = (
-                await session.execute(
-                    select(StoredObject)
-                    .where(StoredObject.id == stored_object_id)
-                    .with_for_update()
-                )
-            ).scalar_one_or_none()
-            ws = (
-                await session.execute(
-                    select(Workspace).where(
-                        Workspace.id == workspace_id,
-                        Workspace.owner_id == owner_id,
-                        Workspace.is_demo.is_(False),
-                    )
-                )
-            ).scalar_one_or_none()
-            if obj is None or ws is None:
-                await session.rollback()
-                raise AppError(
-                    status_code=404,
-                    code="WORKSPACE_NOT_FOUND",
-                    message="Workspace was not found.",
-                )
-            await self._check_source_capacity(session, owner_id, obj.size_bytes)
-            now = _utcnow()
-            obj.state = "ready"
-            obj.ref_count += 1
-            obj.updated_at = now
-            ws.updated_at = now
-
-            src = SourceDocument(
-                id=uuid.uuid4(),
-                workspace_id=workspace_id,
-                owner_id=owner_id,
-                stored_object_id=stored_object_id,
-                filename=filename,
-                doc_type=doc_type,
-                status=SourceStatus.PENDING,
-                total_pages=None,
-                processed_pages=0,
-                retryable=False,
-                extraction_summary={},
-                created_at=now,
-                updated_at=now,
-                heartbeat_at=now,
-            )
-            session.add(src)
-            await session.commit()
-            await session.refresh(src)
-            return self._to_source_record(src, obj)
+        return await self._create_source(stored_object_id, workspace_id, owner_id, filename,
+                                         doc_type, newly_uploaded=True)
 
     async def create_source_for_existing_object(
         self,
@@ -1027,30 +997,35 @@ class PostgresPhase1Store:
         filename: str,
         doc_type: DocType,
     ) -> SourceRecord:
+        return await self._create_source(stored_object_id, workspace_id, owner_id, filename,
+                                         doc_type, newly_uploaded=False)
+
+    async def _create_source(
+        self, stored_object_id: UUID, workspace_id: UUID, owner_id: str,
+        filename: str, doc_type: DocType, *, newly_uploaded: bool,
+    ) -> SourceRecord:
         async with self._session_factory() as session:
-            obj = (
-                await session.execute(
-                    select(StoredObject).where(StoredObject.id == stored_object_id)
-                )
-            ).scalar_one_or_none()
-            ws = (
-                await session.execute(
-                    select(Workspace).where(
-                        Workspace.id == workspace_id,
-                        Workspace.owner_id == owner_id,
-                        Workspace.is_demo.is_(False),
-                    )
-                )
-            ).scalar_one_or_none()
-            if obj is None or ws is None:
-                await session.rollback()
+            stmt = (
+                select(StoredObject, Workspace)
+                .select_from(StoredObject)
+                .join(Workspace, Workspace.id == workspace_id)
+                .where(StoredObject.id == stored_object_id, Workspace.owner_id == owner_id,
+                       Workspace.is_demo.is_(False))
+            )
+            if newly_uploaded:
+                stmt = stmt.with_for_update(of=StoredObject)
+            row = (await session.execute(stmt)).one_or_none()
+            if row is None:
                 raise AppError(
-                    status_code=404,
-                    code="WORKSPACE_NOT_FOUND",
-                    message="Workspace was not found.",
+                    status_code=404, code="WORKSPACE_NOT_FOUND", message="Workspace was not found."
                 )
+            obj, ws = row
             await self._check_source_capacity(session, owner_id, obj.size_bytes)
             now = _utcnow()
+            if newly_uploaded:
+                obj.state = "ready"
+                obj.ref_count += 1
+                obj.updated_at = now
             ws.updated_at = now
             src = SourceDocument(
                 id=uuid.uuid4(),
@@ -1070,7 +1045,6 @@ class PostgresPhase1Store:
             )
             session.add(src)
             await session.commit()
-            await session.refresh(src)
             return self._to_source_record(src, obj)
 
     async def rollback_failed_upload(self, stored_object_id: UUID) -> None:
@@ -1136,56 +1110,45 @@ class PostgresPhase1Store:
             ).scalar_one_or_none()
             return self._to_object_record(obj) if obj else None
 
-    async def list_sources(
-        self,
-        workspace_id: UUID,
-        owner_id: str | None,
-        *,
-        allow_demo: bool = True,
-    ) -> list[SourceRecord]:
-        ws = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
-        if ws is None:
-            return []
-        effective_owner = RESERVED_DEMO_OWNER_ID if ws.is_demo else ws.owner_id
+    def _source_query(self, workspace_id: UUID, owner_id: str | None, allow_demo: bool):
+        # Keep the parent row even for an empty space, so a 404 needs no second query.
+        return (
+            select(SourceDocument, StoredObject)
+            .select_from(Workspace)
+            .outerjoin(SourceDocument, and_(
+                SourceDocument.workspace_id == Workspace.id,
+                SourceDocument.owner_id == Workspace.owner_id,
+            ))
+            .outerjoin(StoredObject, StoredObject.id == SourceDocument.stored_object_id)
+            .where(self._workspace_access(workspace_id, owner_id, allow_demo))
+        )
+
+    async def list_accessible_sources(
+        self, workspace_id: UUID, owner_id: str | None, *, allow_demo: bool = True,
+    ) -> list[SourceRecord] | None:
+        stmt = self._source_query(workspace_id, owner_id, allow_demo).order_by(
+            SourceDocument.created_at.desc()
+        )
         async with self._session_factory() as session:
-            stmt = (
-                select(SourceDocument, StoredObject)
-                .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
-                .where(
-                    SourceDocument.workspace_id == workspace_id,
-                    SourceDocument.owner_id == effective_owner,
-                )
-                .order_by(SourceDocument.created_at.desc())
-            )
             rows = (await session.execute(stmt)).all()
-            return [self._to_source_record(src, obj) for src, obj in rows]
+            if not rows:
+                return None
+            return [self._to_source_record(src, obj) for src, obj in rows if src is not None]
+
+    async def list_sources(
+        self, workspace_id: UUID, owner_id: str | None, *, allow_demo: bool = True,
+    ) -> list[SourceRecord]:
+        return await self.list_accessible_sources(workspace_id, owner_id, allow_demo=allow_demo) or []
 
     async def get_source(
-        self,
-        workspace_id: UUID,
-        source_id: UUID,
-        owner_id: str | None,
-        *,
-        allow_demo: bool = True,
+        self, workspace_id: UUID, source_id: UUID, owner_id: str | None, *, allow_demo: bool = True,
     ) -> SourceRecord | None:
-        ws = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
-        if ws is None:
-            return None
-        effective_owner = RESERVED_DEMO_OWNER_ID if ws.is_demo else ws.owner_id
+        stmt = self._source_query(workspace_id, owner_id, allow_demo).where(
+            SourceDocument.id == source_id
+        )
         async with self._session_factory() as session:
-            stmt = (
-                select(SourceDocument, StoredObject)
-                .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
-                .where(
-                    SourceDocument.id == source_id,
-                    SourceDocument.workspace_id == workspace_id,
-                    SourceDocument.owner_id == effective_owner,
-                )
-            )
             row = (await session.execute(stmt)).one_or_none()
-            if row is None:
-                return None
-            return self._to_source_record(row[0], row[1])
+            return self._to_source_record(*row) if row else None
 
     async def get_source_by_id(self, source_id: UUID) -> SourceRecord | None:
         async with self._session_factory() as session:
@@ -1259,45 +1222,37 @@ class PostgresPhase1Store:
         touch_heartbeat: bool = True,
         start_new_attempt: bool = False,
     ) -> SourceRecord:
-        async with self._session_factory() as session:
-            row = (
-                await session.execute(
-                    select(SourceDocument, StoredObject)
-                    .join(StoredObject, SourceDocument.stored_object_id == StoredObject.id)
-                    .where(*self._attempt_conditions(source_id, expected_attempt, expected_status))
-                    .with_for_update(of=SourceDocument)
-                )
-            ).one_or_none()
+        now = _utcnow()
+        changes: dict[str, Any] = {"updated_at": now}
+        if start_new_attempt:
+            changes["ingestion_attempt"] = SourceDocument.ingestion_attempt + 1
+        if touch_heartbeat:
+            changes["heartbeat_at"] = now
+        for key, value in (
+            ("status", status), ("total_pages", total_pages),
+            ("processed_pages", processed_pages), ("extraction_summary", extraction_summary),
+            ("error_code", error_code), ("error_message", error_message), ("retryable", retryable),
+        ):
+            if value is not None:
+                changes[key] = value
+        if clear_error:
+            changes.update(error_code=None, error_message=None)
+
+        # The guarded UPDATE takes the row lock and checks the attempt atomically.
+        changed = (
+            update(SourceDocument)
+            .where(*self._attempt_conditions(source_id, expected_attempt, expected_status))
+            .values(**changes)
+            .returning(SourceDocument)
+            .cte("changed")
+        )
+        src = aliased(SourceDocument, changed)
+        stmt = select(src, StoredObject).join(StoredObject, src.stored_object_id == StoredObject.id)
+        async with self._session_factory.begin() as session:
+            row = (await session.execute(stmt)).one_or_none()
             if row is None:
                 raise SourceAbortedError()
-            src, obj = row
-            if start_new_attempt:
-                src.ingestion_attempt += 1
-            now = _utcnow()
-            if status is not None:
-                src.status = status
-            if total_pages is not None:
-                src.total_pages = total_pages
-            if processed_pages is not None:
-                src.processed_pages = processed_pages
-            if extraction_summary is not None:
-                src.extraction_summary = dict(extraction_summary)
-            if clear_error:
-                src.error_code = None
-                src.error_message = None
-            else:
-                if error_code is not None:
-                    src.error_code = error_code
-                if error_message is not None:
-                    src.error_message = error_message
-            if retryable is not None:
-                src.retryable = retryable
-            src.updated_at = now
-            if touch_heartbeat:
-                src.heartbeat_at = now
-            record = self._to_source_record(src, obj)
-            await session.commit()
-            return record
+            return self._to_source_record(*row)
 
     async def reset_source_for_retry(
         self,
@@ -1362,8 +1317,8 @@ class PostgresPhase1Store:
                 source_id, workspace_id, owner_id
             )))
             now = _utcnow()
-            orm_chunks = [
-                Chunk(
+            records = [
+                ChunkRecord(
                     id=uuid.uuid4(),
                     workspace_id=workspace_id,
                     source_id=source_id,
@@ -1382,9 +1337,15 @@ class PostgresPhase1Store:
                 )
                 for c in chunks
             ]
-            session.add_all(orm_chunks)
+            # Uniform parameter sets, including NULL headings, avoid per-row ORM
+            # INSERT/RETURNING of the generated tsvector. IDs are assigned above.
+            if records:
+                table = Chunk.__table__
+                await session.execute(
+                    table.insert().returning(table.c.id), [vars(record) for record in records]
+                )
             await session.commit()
-            return [self._to_chunk_record(c) for c in orm_chunks]
+            return records
 
     async def delete_source_chunks(
         self,
@@ -1450,9 +1411,20 @@ class PostgresPhase1Store:
     ) -> int:
         vectors = dict(embeddings)
         async with self._session_factory.begin() as session:
-            await self._lock_source_for_attempt(
-                session, source_id, workspace_id, owner_id, expected_attempt, SourceStatus.INDEXING
+            # Fence and heartbeat in the same transaction as the vectors.
+            now = _utcnow()
+            locked = await session.scalar(
+                update(SourceDocument)
+                .where(
+                    *self._attempt_conditions(source_id, expected_attempt, SourceStatus.INDEXING),
+                    SourceDocument.workspace_id == workspace_id,
+                    SourceDocument.owner_id == owner_id,
+                )
+                .values(heartbeat_at=now, updated_at=now)
+                .returning(SourceDocument.id)
             )
+            if locked is None:
+                raise SourceAbortedError()
             if not vectors:
                 return 0
             table = Chunk.__table__

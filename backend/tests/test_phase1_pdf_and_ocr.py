@@ -223,9 +223,9 @@ async def test_mixed_pdf_within_ocr_cap_records_provenance_progress_and_semaphor
         assert fake_ocr.calls == 4
         assert fake_ocr.max_active == 1
 
-    # Verify live processed_pages increments happened per page
+    # Keep initial progress and every OCR milestone despite batching digital pages.
     assert (1, 7) in observed_progress
-    assert (7, 7) in observed_progress
+    assert all((page, 7) in observed_progress for page in range(4, 8))
 
     chunks = await store.list_source_chunks(UUID(ws_id), UUID(src_id), "user-pdf-tester")
     assert any(c.extraction_method == ExtractionMethod.OCR for c in chunks)

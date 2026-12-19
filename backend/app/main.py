@@ -22,6 +22,7 @@ from app.embeddings.google_provider import GoogleEmbeddingProvider
 from app.embeddings.indexer import EmbeddingChunkIndexer
 from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
 from app.embeddings.protocol import EmbeddingProvider
+from app.providers.http import ProviderPool
 from app.providers.protocol import WebSearchLLMProvider
 from app.providers.router import FailoverLLMRouter
 from app.providers.web_search import build_web_search_provider
@@ -98,6 +99,9 @@ def create_app(
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
 
+    embedding_pool = None if resolved_settings.offline_demo_mode else ProviderPool()
+    generation_pool = None if resolved_settings.offline_demo_mode else ProviderPool()
+
     if embedding_provider is not None:
         resolved_provider = embedding_provider
     elif resolved_settings.offline_demo_mode:
@@ -105,7 +109,9 @@ def create_app(
             resolved_settings.embedding_dimensions
         )
     else:
-        resolved_provider = GoogleEmbeddingProvider.from_settings(resolved_settings)
+        resolved_provider = GoogleEmbeddingProvider.from_settings(
+            resolved_settings, transport=embedding_pool
+        )
 
     engine = None
     session_factory = None
@@ -138,13 +144,13 @@ def create_app(
         store=resolved_store, embedding_provider=resolved_provider, settings=resolved_settings
     )
     resolved_llm = (
-        FailoverLLMRouter.from_settings(resolved_settings)
+        FailoverLLMRouter.from_settings(resolved_settings, transport=generation_pool)
         if resolved_settings.offline_demo_mode or llm_router is None else llm_router
     )
     resolved_web_search = None
     if not resolved_settings.offline_demo_mode:
         resolved_web_search = web_search_provider or build_web_search_provider(
-            resolved_settings, resolved_llm
+            resolved_settings, resolved_llm, transport=generation_pool
         )
     resolved_qa = qa_service or QAService(
         store=resolved_store, retrieval_service=resolved_retrieval, settings=resolved_settings,
@@ -168,31 +174,34 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         watchdog_task: asyncio.Task[None] | None = None
-        if resolved_settings.offline_demo_mode and not getattr(app.state, "demo_seeded", False):
-            async with app.state.demo_seed_lock:
-                if not getattr(app.state, "demo_seeded", False):
-                    await seed_offline_demo_corpus(
-                        store=resolved_store,
-                        object_storage=resolved_storage,
-                        settings=resolved_settings,
-                    )
-                    app.state.demo_seeded = True
-
-        await run_startup_reconciliation(
-            resolved_store, resolved_storage, settings=resolved_settings
-        )
-
-        if should_run_watchdog:
-            watchdog_task = asyncio.create_task(
-                watchdog_loop(resolved_store, resolved_settings, resolved_storage)
-            )
         try:
+            if resolved_settings.offline_demo_mode and not getattr(app.state, "demo_seeded", False):
+                async with app.state.demo_seed_lock:
+                    if not getattr(app.state, "demo_seeded", False):
+                        await seed_offline_demo_corpus(
+                            store=resolved_store,
+                            object_storage=resolved_storage,
+                            settings=resolved_settings,
+                        )
+                        app.state.demo_seeded = True
+
+            await run_startup_reconciliation(
+                resolved_store, resolved_storage, settings=resolved_settings
+            )
+
+            if should_run_watchdog:
+                watchdog_task = asyncio.create_task(
+                    watchdog_loop(resolved_store, resolved_settings, resolved_storage)
+                )
             yield
         finally:
             if watchdog_task is not None:
                 watchdog_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await watchdog_task
+            for pool in (embedding_pool, generation_pool):
+                if pool is not None:
+                    await pool.shutdown()
             if engine is not None:
                 await engine.dispose()
 

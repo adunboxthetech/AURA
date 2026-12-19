@@ -92,6 +92,11 @@ def preflight_pdf_bytes(data: bytes, *, max_pages: int) -> int:
 
 
 def _has_scanned_body(page: pymupdf.Page, text_page: pymupdf.TextPage) -> bool:
+    # A text-only page cannot contain a scanned body. Avoid materializing
+    # every word and its coordinates on this common path.
+    images = page.get_image_info()
+    if not images:
+        return False
     # Text and image coordinates are unrotated, even on a rotated PDF page.
     bounds = page.rect * page.derotation_matrix
     margin = bounds.height * 0.15
@@ -109,8 +114,7 @@ def _has_scanned_body(page: pymupdf.Page, text_page: pymupdf.TextPage) -> bool:
         label_line = line
     # Tile scans can span many image objects. Estimate their union on a fixed
     # grid so overlapping objects count once without decoding the images.
-    images = page.get_image_info()
-    if not images or body.is_empty:
+    if body.is_empty:
         return False
     size = 256
     grid = body.torect(pymupdf.Rect(0, 0, size, size))

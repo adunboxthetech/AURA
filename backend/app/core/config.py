@@ -85,6 +85,7 @@ class Settings(BaseSettings):
     ocr_max_page_pixels: int = Field(default=12_000_000, ge=100_000)
     ocr_page_timeout_seconds: int = Field(default=30, ge=1)
     ingestion_stale_timeout_seconds: int = Field(default=300, ge=30)
+    embedding_concurrency: int = Field(default=2, ge=1, le=2)
     embedding_batch_size: int = Field(default=64, ge=1, le=512)
     embedding_max_retries: int = Field(default=5, ge=0, le=20)
     embedding_backoff_base_seconds: float = Field(default=1.0, gt=0)

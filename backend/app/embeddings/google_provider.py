@@ -59,13 +59,16 @@ class GoogleEmbeddingProvider:
         self._sleep = sleep_fn
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> GoogleEmbeddingProvider:
+    def from_settings(
+        cls, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None
+    ) -> GoogleEmbeddingProvider:
         if settings.embedding_provider != "google":
             raise ValueError("EMBEDDING_PROVIDER must be google in live mode.")
         key = settings.gemini_api_key
         return cls(
             api_key=key.get_secret_value() if key else "",
             model=settings.embedding_model,
+            transport=transport,
             dimensions=settings.embedding_dimensions,
             batch_size=settings.embedding_batch_size,
             max_retries=settings.embedding_max_retries,
