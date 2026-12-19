@@ -163,3 +163,28 @@ async def test_final_source_quota_rechecked_at_commit(postgres_connection):
     with pytest.raises(AppError) as error:
         await _add_source(store, second, "Second.pdf")
     assert error.value.code == "USER_SOURCE_QUOTA_EXCEEDED"
+
+
+async def test_source_reads_one_query_and_owner_scoped(postgres_connection):
+    from sqlalchemy import event
+
+    connection, sessions = postgres_connection
+    store = PostgresPhase1Store(sessions)
+    ws = await store.create_workspace("owner", "Sources")
+    assert await store.list_accessible_sources(ws.id, "owner") == []
+    source = await _add_source(store, ws, "test.pdf")
+    assert await store.list_accessible_sources(ws.id, None) is None
+    assert await store.list_accessible_sources(ws.id, "other") is None
+    assert await store.get_source(ws.id, source, "other") is None
+    assert await store.get_workspace(ws.id, "other") is None
+    queries = []
+
+    @event.listens_for(connection.sync_connection, "before_cursor_execute")
+    def record(conn, cursor, statement, *args):
+        if statement.startswith("SELECT"):
+            queries.append(statement)
+
+    assert (await store.get_workspace(ws.id, "owner")).storage_used_bytes == 100
+    assert (await store.get_source(ws.id, source, "owner")).filename == "test.pdf"
+    assert [s.id for s in await store.list_accessible_sources(ws.id, "owner")] == [source]
+    assert len(queries) == 3

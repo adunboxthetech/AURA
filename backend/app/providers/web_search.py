@@ -166,7 +166,7 @@ class TavilyWebSearchProvider:
 
 
 def build_web_search_provider(
-    settings: Settings, router: FailoverLLMRouter
+    settings: Settings, router: FailoverLLMRouter, *, transport: httpx.AsyncBaseTransport | None = None
 ) -> WebSearchLLMProvider | None:
     if settings.offline_demo_mode:
         return None
@@ -176,6 +176,7 @@ def build_web_search_provider(
             return TavilyWebSearchProvider(
                 api_key=key.get_secret_value().strip(),
                 llm_router=router,
+                transport=transport,
                 timeout_seconds=settings.llm_request_timeout_seconds,
                 max_context_tokens=min(settings.max_context_tokens, MAX_CONTEXT_TOKENS),
             )

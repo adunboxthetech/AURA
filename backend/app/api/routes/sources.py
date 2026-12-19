@@ -203,14 +203,13 @@ async def list_sources(
     store: Annotated[Phase1Store, Depends(get_phase1_store)],
 ) -> SourceListResponse:
     owner_id = user.owner_id if user is not None else None
-    ws = await store.get_workspace(workspace_id, owner_id, allow_demo=True)
-    if ws is None:
+    sources = await store.list_accessible_sources(workspace_id, owner_id, allow_demo=True)
+    if sources is None:
         raise AppError(
             status_code=404,
             code="WORKSPACE_NOT_FOUND",
             message="Workspace was not found.",
         )
-    sources = await store.list_sources(workspace_id, owner_id, allow_demo=True)
     return SourceListResponse(items=[SourceResponse.from_record(s) for s in sources])
 
 

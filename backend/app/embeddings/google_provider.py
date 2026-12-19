@@ -5,6 +5,7 @@ import math
 import random
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
@@ -30,6 +31,8 @@ class GoogleEmbeddingProvider:
         timeout_seconds: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        *,
+        client: httpx.AsyncClient | None = None,
     ) -> None:
         model = model.strip().removeprefix("models/")
         if is_missing_or_placeholder(api_key):
@@ -56,16 +59,20 @@ class GoogleEmbeddingProvider:
         self._backoff_base_seconds = backoff_base_seconds
         self._timeout_seconds = timeout_seconds
         self._transport = transport
+        self._client = client
         self._sleep = sleep_fn
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> GoogleEmbeddingProvider:
+    def from_settings(
+        cls, settings: Settings, *, client: httpx.AsyncClient | None = None
+    ) -> GoogleEmbeddingProvider:
         if settings.embedding_provider != "google":
             raise ValueError("EMBEDDING_PROVIDER must be google in live mode.")
         key = settings.gemini_api_key
         return cls(
             api_key=key.get_secret_value() if key else "",
             model=settings.embedding_model,
+            client=client,
             dimensions=settings.embedding_dimensions,
             batch_size=settings.embedding_batch_size,
             max_retries=settings.embedding_max_retries,
@@ -100,11 +107,12 @@ class GoogleEmbeddingProvider:
             return []
 
         vectors: list[list[float]] = []
-        async with httpx.AsyncClient(
-            headers={"x-goog-api-key": self._api_key},
-            timeout=self._timeout_seconds,
-            transport=self._transport,
-        ) as client:
+        # Let HTTPX discover environment proxies, exclusions and CA roots.
+        context = (
+            nullcontext(self._client) if self._client is not None
+            else httpx.AsyncClient(transport=self._transport)
+        )
+        async with context as client:
             for start in range(0, len(texts), self._batch_size):
                 batch = texts[start : start + self._batch_size]
                 requests = [self._request_item(text, task_type) for text in batch]
@@ -120,6 +128,8 @@ class GoogleEmbeddingProvider:
                 async with asyncio.timeout(self._timeout_seconds):
                     response = await client.post(
                         f"{_MODELS_URL}/{self._model}:batchEmbedContents",
+                        headers={"x-goog-api-key": self._api_key},
+                        timeout=self._timeout_seconds,
                         json={"requests": requests},
                     )
             except (TimeoutError, httpx.TransportError):

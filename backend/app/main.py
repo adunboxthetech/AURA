@@ -5,6 +5,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -22,6 +23,7 @@ from app.embeddings.google_provider import GoogleEmbeddingProvider
 from app.embeddings.indexer import EmbeddingChunkIndexer
 from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
 from app.embeddings.protocol import EmbeddingProvider
+from app.providers.http import ProviderPool
 from app.providers.protocol import WebSearchLLMProvider
 from app.providers.router import FailoverLLMRouter
 from app.providers.web_search import build_web_search_provider
@@ -98,6 +100,9 @@ def create_app(
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
 
+    embedding_client = None
+    generation_pool = None if resolved_settings.offline_demo_mode else ProviderPool()
+
     if embedding_provider is not None:
         resolved_provider = embedding_provider
     elif resolved_settings.offline_demo_mode:
@@ -105,7 +110,12 @@ def create_app(
             resolved_settings.embedding_dimensions
         )
     else:
-        resolved_provider = GoogleEmbeddingProvider.from_settings(resolved_settings)
+        embedding_client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=30)
+        )
+        resolved_provider = GoogleEmbeddingProvider.from_settings(
+            resolved_settings, client=embedding_client
+        )
 
     engine = None
     session_factory = None
@@ -127,7 +137,10 @@ def create_app(
             max_user_bytes=resolved_settings.max_user_storage_mb * 1024**2,
         )
     else:
-        resolved_store = InMemoryPhase1Store()
+        resolved_store = InMemoryPhase1Store(
+            max_user_sources=resolved_settings.max_user_sources,
+            max_user_bytes=resolved_settings.max_user_storage_mb * 1024**2,
+        )
 
     resolved_ocr_engine: OcrEngine = ocr_engine or TesseractOcrEngine()
     resolved_ocr_semaphore = ocr_semaphore or get_ocr_semaphore()
@@ -138,13 +151,13 @@ def create_app(
         store=resolved_store, embedding_provider=resolved_provider, settings=resolved_settings
     )
     resolved_llm = (
-        FailoverLLMRouter.from_settings(resolved_settings)
+        FailoverLLMRouter.from_settings(resolved_settings, transport=generation_pool)
         if resolved_settings.offline_demo_mode or llm_router is None else llm_router
     )
     resolved_web_search = None
     if not resolved_settings.offline_demo_mode:
         resolved_web_search = web_search_provider or build_web_search_provider(
-            resolved_settings, resolved_llm
+            resolved_settings, resolved_llm, transport=generation_pool
         )
     resolved_qa = qa_service or QAService(
         store=resolved_store, retrieval_service=resolved_retrieval, settings=resolved_settings,
@@ -168,31 +181,35 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         watchdog_task: asyncio.Task[None] | None = None
-        if resolved_settings.offline_demo_mode and not getattr(app.state, "demo_seeded", False):
-            async with app.state.demo_seed_lock:
-                if not getattr(app.state, "demo_seeded", False):
-                    await seed_offline_demo_corpus(
-                        store=resolved_store,
-                        object_storage=resolved_storage,
-                        settings=resolved_settings,
-                    )
-                    app.state.demo_seeded = True
-
-        await run_startup_reconciliation(
-            resolved_store, resolved_storage, settings=resolved_settings
-        )
-
-        if should_run_watchdog:
-            watchdog_task = asyncio.create_task(
-                watchdog_loop(resolved_store, resolved_settings, resolved_storage)
-            )
         try:
+            if resolved_settings.offline_demo_mode and not getattr(app.state, "demo_seeded", False):
+                async with app.state.demo_seed_lock:
+                    if not getattr(app.state, "demo_seeded", False):
+                        await seed_offline_demo_corpus(
+                            store=resolved_store,
+                            object_storage=resolved_storage,
+                            settings=resolved_settings,
+                        )
+                        app.state.demo_seeded = True
+
+            await run_startup_reconciliation(
+                resolved_store, resolved_storage, settings=resolved_settings
+            )
+
+            if should_run_watchdog:
+                watchdog_task = asyncio.create_task(
+                    watchdog_loop(resolved_store, resolved_settings, resolved_storage)
+                )
             yield
         finally:
             if watchdog_task is not None:
                 watchdog_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await watchdog_task
+            if embedding_client is not None:
+                await embedding_client.aclose()
+            if generation_pool is not None:
+                await generation_pool.shutdown()
             if engine is not None:
                 await engine.dispose()
 
