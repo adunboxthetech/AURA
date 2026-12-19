@@ -18,21 +18,26 @@ class ProviderPool(httpx.AsyncBaseTransport):
     """Share sockets across short-lived clients without sharing headers or cookies."""
 
     def __init__(self) -> None:
-        self._transport = httpx.AsyncHTTPTransport(
-            limits=httpx.Limits(max_connections=12, max_keepalive_connections=6,
-                                keepalive_expiry=30),
-            trust_env=False,
-        )
+        self._transports: dict[tuple[str, str, int | None], httpx.AsyncHTTPTransport] = {}
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        return await self._transport.handle_async_request(request)
+        # A saturated primary must leave capacity for fallback and web search.
+        origin = (request.url.scheme, request.url.host, request.url.port)
+        if origin not in self._transports:
+            self._transports[origin] = httpx.AsyncHTTPTransport(
+                limits=httpx.Limits(
+                    max_connections=12, max_keepalive_connections=6, keepalive_expiry=30
+                ),
+                trust_env=False,
+            )
+        return await self._transports[origin].handle_async_request(request)
 
     async def aclose(self) -> None:
         # Each short-lived client closes its handle. The lifespan owns the pool.
         pass
 
     async def shutdown(self) -> None:
-        await self._transport.aclose()
+        await asyncio.gather(*(pool.aclose() for pool in self._transports.values()))
 
 
 def unavailable() -> LLMProviderError:

@@ -5,6 +5,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -99,7 +100,7 @@ def create_app(
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
 
-    embedding_pool = None if resolved_settings.offline_demo_mode else ProviderPool()
+    embedding_client = None
     generation_pool = None if resolved_settings.offline_demo_mode else ProviderPool()
 
     if embedding_provider is not None:
@@ -109,8 +110,11 @@ def create_app(
             resolved_settings.embedding_dimensions
         )
     else:
+        embedding_client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=30)
+        )
         resolved_provider = GoogleEmbeddingProvider.from_settings(
-            resolved_settings, transport=embedding_pool
+            resolved_settings, client=embedding_client
         )
 
     engine = None
@@ -199,9 +203,10 @@ def create_app(
                 watchdog_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await watchdog_task
-            for pool in (embedding_pool, generation_pool):
-                if pool is not None:
-                    await pool.shutdown()
+            if embedding_client is not None:
+                await embedding_client.aclose()
+            if generation_pool is not None:
+                await generation_pool.shutdown()
             if engine is not None:
                 await engine.dispose()
 

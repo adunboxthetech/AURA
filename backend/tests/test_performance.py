@@ -205,3 +205,34 @@ async def test_embedding_results_keep_chunk_order_when_second_batch_finishes_fir
     chunks = await store.list_chunks_for_indexing(source.id, source.workspace_id, source.owner_id)
     assert len(chunks) == len(completed)
     assert all(c.embedding[i] == 1 for i, c in enumerate(chunks))
+
+
+async def test_provider_capacity_is_separate_per_origin():
+    import httpx
+
+    from app.providers.http import ProviderPool
+
+    pool = ProviderPool()
+    with patch("app.providers.http.httpx.AsyncHTTPTransport", autospec=True) as transport:
+        for host in ("primary", "fallback", "primary", "search"):
+            await pool.handle_async_request(httpx.Request("GET", f"https://{host}.example/"))
+        assert transport.call_count == 3
+        await pool.shutdown()
+
+
+async def test_embedding_client_reused_without_leaking_api_key():
+    import httpx
+
+    from app.embeddings.google_provider import GoogleEmbeddingProvider
+
+    def respond(request):
+        assert request.headers["x-goog-api-key"] == "mock-key"
+        return httpx.Response(200, json={"embeddings": [{"values": [1.0, 0.0]}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        provider = GoogleEmbeddingProvider("mock-key", "gemini-embedding-001",
+                                           dimensions=2, client=client)
+        for _ in range(2):
+            assert await provider.embed_texts(["test"]) == [[1.0, 0.0]]
+            assert not client.is_closed
+            assert "x-goog-api-key" not in client.headers
