@@ -11,8 +11,11 @@ from typing import cast as cast_status
 from uuid import UUID
 
 from sqlalchemy import (
+    ARRAY,
+    REAL,
     Select,
     and_,
+    bindparam,
     cast,
     column,
     delete,
@@ -93,10 +96,11 @@ class PostgresPhase1Store:
 
     def __init__(
         self, session_factory: async_sessionmaker[AsyncSession], *,
-        max_user_sources: int = 10, max_user_bytes: int = 100 * 1024**2,
+        max_user_sources: int = 10, max_user_bytes: int = 100 * 1024**2, enrichment: bool = False,
     ) -> None:
         self._max_user_sources = max_user_sources
         self._max_user_bytes = max_user_bytes
+        self._enrichment = enrichment
         self._session_factory = session_factory
 
     @staticmethod
@@ -889,6 +893,14 @@ class PostgresPhase1Store:
                     text("SELECT pg_advisory_xact_lock(:key)"),
                     {"key": lock_key},
                 )
+                if object_key.startswith("objects/direct/"):
+                    valid = await session.scalar(text("""
+                        SELECT 1 FROM upload_tickets WHERE direct_key=:key AND claimed
+                        AND digest=:digest AND size_bytes=:size AND expires>now()
+                        FOR UPDATE
+                    """), {"key":object_key, "digest":sha256, "size":size_bytes})
+                    if not valid:
+                        raise AppError(status_code=409,code="INVALID_UPLOAD",message="Please restart the upload.")
                 existing = (
                     await session.execute(
                         select(StoredObject)
@@ -1243,6 +1255,13 @@ class PostgresPhase1Store:
             row = (await session.execute(stmt)).one_or_none()
             if row is None:
                 raise SourceAbortedError()
+            if self._enrichment and status == SourceStatus.READY and row[0].owner_id != RESERVED_DEMO_OWNER_ID:
+                await session.execute(text("""
+                    INSERT INTO enrichment_jobs(source_id,attempt) VALUES (:s,:a)
+                    ON CONFLICT (source_id) DO UPDATE SET attempt=excluded.attempt,
+                    due=now(), lease=NULL, failures=0, complete=false
+                    WHERE enrichment_jobs.attempt<>excluded.attempt
+                """), {"s": source_id, "a": row[0].ingestion_attempt})
             return self._to_source_record(*row)
 
     async def reset_source_for_retry(
@@ -1332,9 +1351,21 @@ class PostgresPhase1Store:
             # INSERT/RETURNING of the generated tsvector. IDs are assigned above.
             if records:
                 table = Chunk.__table__
-                await session.execute(
-                    table.insert().returning(table.c.id), [vars(record) for record in records]
-                )
+                if all(record.embedding is not None for record in records):
+                    # asyncpg encodes float4 arrays in binary. Cast once per row
+                    # in Postgres instead of rendering each vector as decimal text.
+                    vector = cast(bindparam("vec", type_=ARRAY(REAL)), table.c.embedding.type)
+                    stmt = table.insert().values(embedding=vector).returning(table.c.id)
+                    params = []
+                    for record in records:
+                        row = vars(record).copy()
+                        row["vec"] = row.pop("embedding")
+                        params.append(row)
+                    await session.execute(stmt, params)
+                else:
+                    await session.execute(
+                        table.insert().returning(table.c.id), [vars(record) for record in records]
+                    )
             await session.commit()
             return records
 
@@ -1537,17 +1568,19 @@ class PostgresPhase1Store:
         source_ids: Sequence[UUID],
         limit: int,
         allow_demo: bool = True,
+        enriched: bool = False,
     ) -> list[ChunkCandidate]:
         if not source_ids or limit <= 0:
             return []
         workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
         if workspace is None:
             return []
-        distance = Chunk.embedding.cosine_distance(query_embedding)
+        vector = Chunk.gemini_embedding if enriched else Chunk.embedding
+        distance = vector.cosine_distance(query_embedding)
         stmt = (
             self._ready_candidate_statement(workspace_id, workspace.owner_id, source_ids)
             .add_columns((1.0 - distance).label("raw_score"))
-            .where(Chunk.embedding.is_not(None))
+            .where(vector.is_not(None))
             .limit(limit)
         )
         async with self._session_factory.begin() as session:

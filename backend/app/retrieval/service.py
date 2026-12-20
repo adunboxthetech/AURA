@@ -17,6 +17,7 @@ class RetrievalResult:
     chunks: list[FusedChunk]
     retrieval_trace: list[RetrievalTraceItem]
     selected_source_ids: list[UUID]
+    enriched: bool = False
 
 
 def filter_trace_for_owner(
@@ -42,11 +43,12 @@ def filter_trace_for_owner(
 
 class HybridRetrievalService:
     def __init__(
-        self, *, store: Phase1Store, embedding_provider: EmbeddingProvider, settings: Settings
+        self, *, store: Phase1Store, embedding_provider: EmbeddingProvider, settings: Settings, enrichment=None
     ) -> None:
         self._store = store
         self._provider = embedding_provider
         self._settings = settings
+        self._enrichment = enrichment
 
     async def retrieve(
         self,
@@ -68,12 +70,17 @@ class HybridRetrievalService:
         if not source_ids:
             return RetrievalResult(chunks=[], retrieval_trace=[], selected_source_ids=[])
 
-        vectors = await self._provider.embed_texts([query], task_type="query")
-        if len(vectors) != 1:
-            raise EmbeddingProviderError("Expected one query embedding.", retryable=False)
-        query_embedding = l2_normalize(
-            vectors[0], expected_dimensions=self._settings.embedding_dimensions
-        )
+        query_embedding = None
+        if self._enrichment and include_trace:
+            query_embedding = await self._enrichment.query(workspace_id, owner_id, source_ids, query)
+        enriched = query_embedding is not None
+        if not enriched:
+            vectors = await self._provider.embed_texts([query], task_type="query")
+            if len(vectors) != 1:
+                raise EmbeddingProviderError("Expected one query embedding.", retryable=False)
+            query_embedding = l2_normalize(
+                vectors[0], expected_dimensions=self._settings.embedding_dimensions
+            )
         dense, lexical = await asyncio.gather(
             self._store.search_dense_chunks(
                 workspace_id,
@@ -81,6 +88,7 @@ class HybridRetrievalService:
                 query_embedding,
                 source_ids=source_ids,
                 limit=self._settings.dense_candidate_limit,
+                **({"enriched": True} if enriched else {}),
                 allow_demo=allow_demo,
             ),
             self._store.search_lexical_chunks(
@@ -92,8 +100,11 @@ class HybridRetrievalService:
                 allow_demo=allow_demo,
             ),
         )
+        limit = self._settings.retrieval_top_k
+        if include_trace and self._settings.evidence_mode in {"decision", "selective"}:
+            limit = max(limit, 16)
         chunks = fuse_reciprocal_rank(
-            dense, lexical, rrf_k=self._settings.rrf_k, top_k=self._settings.retrieval_top_k
+            dense, lexical, rrf_k=self._settings.rrf_k, top_k=limit
         )
         trace = []
         if include_trace and chunks:
@@ -101,4 +112,4 @@ class HybridRetrievalService:
                 workspace_id, owner_id, allow_demo=allow_demo
             )
             trace = filter_trace_for_owner(chunks, workspace, owner_id, allow_demo=allow_demo)
-        return RetrievalResult(chunks=chunks, retrieval_trace=trace, selected_source_ids=source_ids)
+        return RetrievalResult(chunks=chunks, retrieval_trace=trace, selected_source_ids=source_ids, enriched=enriched)

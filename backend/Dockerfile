@@ -26,6 +26,11 @@ COPY app ./app
 COPY alembic ./alembic
 RUN pip install . && python -c "import pymupdf; assert pymupdf.VersionBind == '2.2'" \
     && groupadd --system appuser && useradd --system --gid appuser --create-home appuser
+ARG INCLUDE_STATIC_EMBEDDINGS=false
+COPY install_embedding_model.py ./
+RUN if [ "$INCLUDE_STATIC_EMBEDDINGS" = "true" ]; then \
+    pip install --no-deps tokenizers==0.21.4 safetensors==0.6.2 && python install_embedding_model.py; \
+    fi
 USER appuser
 EXPOSE 8000
 CMD ["sh", "-c", "exec uvicorn app.main:app --no-proxy-headers --no-access-log --host ${API_HOST:-0.0.0.0} --port ${PORT:-8000}"]

@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     pdf_cache_max_age_seconds: int = Field(default=86400, ge=0)
 
     # Upload, OCR, quotas, and ingestion
+    direct_upload_enabled: bool = False
+    enrichment_enabled: bool = False
+    enrichment_model: Literal["gemini-embedding-2"] = "gemini-embedding-2"
     max_upload_mb: int = Field(default=40, ge=1)
     max_pdf_pages: int = Field(default=500, ge=1)
     max_ocr_pages: int = Field(default=40, ge=0)
@@ -100,6 +103,8 @@ class Settings(BaseSettings):
     dense_candidate_limit: int = Field(default=30, ge=1)
     lexical_candidate_limit: int = Field(default=30, ge=1)
     retrieval_top_k: int = Field(default=8, ge=1)
+    evidence_mode: Literal["legacy", "calibrated", "decision", "selective"] = "legacy"
+    decision_model: str = "gemini-decision-2"
     abstention_threshold: float | None = None
 
     # LLM providers (server-side secrets)
@@ -160,6 +165,8 @@ class Settings(BaseSettings):
             raise ValueError("FRONTEND_ORIGINS must contain at least one origin")
 
         if not self.offline_demo_mode:
+            if self.evidence_mode in {"decision", "selective"} and is_missing_or_placeholder(self.gemini_api_key):
+                raise ValueError("GEMINI_API_KEY required for Decision review")
             missing: list[str] = []
             required_live = {
                 "DATABASE_URL": self.database_url,

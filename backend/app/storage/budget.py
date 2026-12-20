@@ -12,6 +12,6 @@ async def reserve_pdf_read(store: Phase1Store, settings: Settings, size: int) ->
         raise AppError(
             status_code=503,
             code="PDF_TRANSFER_LIMIT_REACHED",
-            message="Monthly PDF transfer budget reached. Please retry next month.",
+            message="This server has reached its shared PDF transfer allowance. Your personal storage is unaffected.",
             retryable=True,
         )

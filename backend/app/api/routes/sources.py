@@ -17,7 +17,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.api.dependencies import (
     enforce_upload_rate_limit,
@@ -35,6 +35,7 @@ from app.core.errors import AppError
 from app.db.models import DocType, SourceStatus
 from app.repositories.protocols import Phase1Store, SourceRecord
 from app.services.ingestion import IngestionService
+from app.services.transfers import prepare, receive
 from app.storage.budget import reserve_pdf_read
 from app.storage.protocol import ObjectStorage
 
@@ -168,6 +169,38 @@ def _parse_single_byte_range(range_header: str, total_size: int) -> tuple[int, i
     return start, end
 
 
+class UploadPlan(BaseModel):
+    wire_size: int | None = Field(default=None, gt=0)
+    parts: int = Field(default=1, ge=1, le=4)
+    size: int = Field(gt=0)
+    digest: str = Field(pattern="^[a-f0-9]{64}$")
+
+
+class UploadFinish(BaseModel):
+    ticket: UUID
+    filename: str = Field(min_length=1, max_length=512)
+    doc_type: DocType
+
+
+@router.post("/prepare")
+async def prepare_upload(
+    request: Request, response: Response, workspace_id: UUID, body: UploadPlan,
+    user: Annotated[AuthenticatedUser, Depends(enforce_upload_rate_limit)],
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await prepare(request.app.state, workspace_id, user.owner_id, body.size, body.digest, body.wire_size, body.parts)
+
+
+@router.post("/finish", status_code=202)
+async def finish_upload(
+    request: Request, workspace_id: UUID, body: UploadFinish, background_tasks: BackgroundTasks,
+    user: Annotated[AuthenticatedUser, Depends(enforce_user_rate_limit)],
+    ingestion_service: Annotated[IngestionService, Depends(get_ingestion_service)],
+) -> SourceResponse:
+    file = await receive(request.app.state, workspace_id, user.owner_id, body.ticket, body.filename)
+    return await upload_source(workspace_id, background_tasks, user, ingestion_service, file, body.doc_type)
+
+
 @router.post(
     "",
     response_model=SourceResponse,
@@ -201,8 +234,12 @@ async def list_sources(
     workspace_id: UUID,
     user: Annotated[AuthenticatedUser | None, Depends(enforce_workspace_read_rate_limit)],
     store: Annotated[Phase1Store, Depends(get_phase1_store)],
+    service: Annotated[IngestionService, Depends(get_ingestion_service)],
+    wait: bool = False,
 ) -> SourceListResponse:
     owner_id = user.owner_id if user is not None else None
+    if wait and owner_id:
+        await service.wait_for_change(owner_id, workspace_id)
     sources = await store.list_accessible_sources(workspace_id, owner_id, allow_demo=True)
     if sources is None:
         raise AppError(

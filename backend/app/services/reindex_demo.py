@@ -8,7 +8,7 @@ from uuid import UUID
 from app.core.config import RESERVED_DEMO_OWNER_ID, Settings, get_settings
 from app.db.models import SourceStatus
 from app.db.session import create_engine_and_sessionmaker
-from app.embeddings.google_provider import GoogleEmbeddingProvider
+from app.embeddings.factory import check_embedding_model, live_provider
 from app.embeddings.indexer import EmbeddingChunkIndexer
 from app.embeddings.protocol import EmbeddingProvider, EmbeddingProviderError
 from app.repositories.postgres import PostgresPhase1Store
@@ -90,9 +90,10 @@ async def _main() -> None:
     settings = get_settings()
     if settings.offline_demo_mode:
         raise SystemExit("Demo reindexing requires OFFLINE_DEMO_MODE=false.")
-    provider = GoogleEmbeddingProvider.from_settings(settings)
+    provider = live_provider(settings)
     engine, session_factory = create_engine_and_sessionmaker(settings)
     try:
+        await check_embedding_model(engine, settings)
         count = await reindex_demo_sources(
             store=PostgresPhase1Store(session_factory),
             embedding_provider=provider,

@@ -274,6 +274,7 @@ class Chunk(Base):
         extraction_method_enum, nullable=False
     )
     embedding: Mapped[list[float] | None] = mapped_column(Vector(768), nullable=True)
+    gemini_embedding: Mapped[list[float] | None] = mapped_column(Vector(768), deferred=True)
     search_tsv: Mapped[Any] = mapped_column(
         TSVECTOR,
         Computed("to_tsvector('english', coalesce(text,''))", persisted=True),

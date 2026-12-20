@@ -1,3 +1,6 @@
+import { isAdopted } from '../utils/pdfDocumentCache';
+import { DeviceFind } from './DeviceFind';
+import { deviceIndexes } from '../utils/deviceSearch';
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import { AnimatePresence, motion } from 'motion/react';
@@ -35,7 +38,8 @@ import { PdfPageCurlLayer, type CurlBitmap } from './PdfPageCurl';
 interface PdfViewerPaneProps {
   apiClient: AuraApiClient;
   workspaceId: string | null;
-  sources: SourceDocument[];
+  sources: (Pick<SourceDocument, 'id' | 'filename'> & {status?: string; progress?: string})[];
+  localFile?: File;
   activeSourceId: string | null;
   activePage: number;
   activeCitation: ActiveCitationTarget | null;
@@ -180,6 +184,7 @@ export const PdfViewerPane = memo(function PdfViewerPane({
   apiClient,
   workspaceId,
   sources,
+  localFile,
   activeSourceId,
   activePage,
   activeCitation,
@@ -196,7 +201,10 @@ export const PdfViewerPane = memo(function PdfViewerPane({
     return cached && activeSourceId ? { sourceId: activeSourceId, doc: cached } : null;
   });
   const pdfDoc =
-    loadedDoc && loadedDoc.sourceId === activeSourceId ? loadedDoc.doc : null;
+    loadedDoc && (loadedDoc.sourceId === activeSourceId ||
+      isAdopted(workspaceId, activeSourceId, loadedDoc.doc)) ? loadedDoc.doc : null;
+  const deviceSearch = pdfDoc && deviceIndexes.get(pdfDoc);
+  const syncSource = sources.find(s => s.id === activeSourceId);
   const numPages = pdfDoc ? pdfDoc.numPages : 0;
   const [zoom, setZoom] = useState<number>(FIT_ZOOM);
   const [liveZoom, setLiveZoom] = useState<number>(FIT_ZOOM);
@@ -207,6 +215,7 @@ export const PdfViewerPane = memo(function PdfViewerPane({
   const [renderingPage, setRenderingPage] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const handledReload = useRef(0);
   const [highlightCount, setHighlightCount] = useState(0);
 
   // Tactile Gem Paperclip & Single / Multi-Page Riffle Peel state
@@ -314,7 +323,8 @@ export const PdfViewerPane = memo(function PdfViewerPane({
       return;
     }
 
-    const forceReload = reloadNonce > 0;
+    const forceReload = reloadNonce !== handledReload.current;
+    handledReload.current = reloadNonce;
     if (!forceReload) {
       const warmDoc = getCachedPdfDocumentSync(workspaceId, activeSourceId);
       if (warmDoc) {
@@ -336,7 +346,7 @@ export const PdfViewerPane = memo(function PdfViewerPane({
           apiClient,
           workspaceId,
           activeSourceId,
-          { forceReload, warmSnapshot: false },
+          { forceReload, warmSnapshot: false, uploadedFile: localFile },
         );
         if (cancelled) return;
         setLoadedDoc({ sourceId: activeSourceId, doc });
@@ -359,7 +369,7 @@ export const PdfViewerPane = memo(function PdfViewerPane({
     return () => {
       cancelled = true;
     };
-  }, [apiClient, workspaceId, activeSourceId, reloadNonce]);
+  }, [apiClient, workspaceId, activeSourceId, reloadNonce, localFile]);
 
   // Clamp activePage when document page count is loaded
   const safePage =
@@ -1417,6 +1427,11 @@ export const PdfViewerPane = memo(function PdfViewerPane({
           </button>
         </div>
       </div>
+
+      {deviceSearch && <DeviceFind search={deviceSearch} total={numPages}
+        sync={syncSource?.progress ?? (syncSource?.status === 'ready' ? 'Cloud ready'
+          : syncSource?.status === 'failed' ? 'Cloud processing failed' : 'Syncing · keep open')}
+        jump={page => { onClearCitation(); onPageChange(page); }} />}
 
       {/* OCR Citation Callout Banner (when extraction_method === 'ocr') */}
       <AnimatePresence initial={false}>

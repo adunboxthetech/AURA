@@ -333,7 +333,7 @@ test('quota totals use the existing workspace list and exclude the public demo',
 
 test('upload reports transfer completion before the server accepts or rejects the PDF', async (t) => {
   class UploadRequest {
-    upload = { onload: () => {} };
+    upload = { onload: () => {}, onprogress: (_event: Partial<ProgressEvent>) => {} };
     status = 202;
     statusText = '';
     responseText = '{"id":"source-1"}';
@@ -363,14 +363,22 @@ test('upload reports transfer completion before the server accepts or rejects th
   const client = new HttpAuraApiClient(API, NEON);
   client.setAccessToken(OLD_JWT);
   const phases: string[] = [];
+  const progress: number[] = [];
   const upload = () => client.uploadSource('ws-1', new File(['pdf'], 'notes.pdf'), 'notes', {
-    onUploadPhase: (phase) => phases.push(phase),
+    onUploadPhase: (phase, percent) => {
+      if (percent === undefined) phases.push(phase);
+      else progress.push(percent);
+    },
   });
   const pending = upload().then((source) => {
     phases.push('accepted');
     return source;
   });
   assert.deepEqual(phases, ['uploading']);
+  request.upload.onprogress({ lengthComputable: false, loaded: 0, total: 0 });
+  request.upload.onprogress({ lengthComputable: true, loaded: 10, total: 20 });
+  request.upload.onprogress({ lengthComputable: true, loaded: 20, total: 20 });
+  assert.deepEqual(progress, [50, 99]);
   request.upload.onload();
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(phases, ['uploading', 'processing']);

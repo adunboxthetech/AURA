@@ -48,3 +48,44 @@ Restore the previous compatible image digest and Vercel deployment if a release 
 Before credit expiry, verify a no-card host can run the image and handle OCR within memory limits. [Render Free](https://render.com/docs/free) sleeps after 15 idle minutes. Recreate backend secrets, adjust proxy trust for the new ingress, update the frontend API URL and repeat the smoke tests. Neon can remain in place. Retire Azure resources only after verifying the replacement and reviewing the group for unrelated resources.
 
 For a local viva run `npm ci` ahead of time in frontend, then `VITE_OFFLINE_DEMO_MODE=true npm run build` and `npm run preview -- --host 127.0.0.1`. Check the offline label and a fixture citation with the network disconnected. Rebuild with live values before publishing online again.
+
+## Optional server-hosted retrieval model
+
+Google remains the default. For quota-independent staging, the API image can also host [Static Retrieval MRL English v1](https://huggingface.co/sentence-transformers/static-retrieval-mrl-en-v1) under Apache 2.0. The Docker build downloads the pinned weights and tokenizer, verifies their SHA-256 digests and bundles them with the service. Inference uses CPU, with no downloaded code or runtime network calls for embeddings. The provider averages wordpiece embeddings and normalizes the first 768 dimensions. It is optimized for English. Evaluate representative multilingual, code and mathematical queries before selecting it for a new deployment. LLM requests still use the configured hosted providers.
+
+1. Build from `backend/` with `docker build --build-arg INCLUDE_STATIC_EMBEDDINGS=true -t aura-static .`.
+2. Create a fresh database and private bucket. Run migrations to head. As the database owner, run the following **only in the empty target database** before seeding. Grant the app role usage on the marker schema as well as normal app permissions.
+
+```sql
+CREATE SCHEMA aura_embedding;
+COMMENT ON SCHEMA aura_embedding IS 'sentence-transformers/static-retrieval-mrl-en-v1';
+```
+
+3. Set `EMBEDDING_PROVIDER=hosted_static`, `EMBEDDING_MODEL=sentence-transformers/static-retrieval-mrl-en-v1` and `EMBEDDING_DIMENSIONS=768`. Use the same settings for the seed command and API. The API, seeder and demo reindex command reject mismatched database markers. Keep the default Google configuration on existing Google databases.
+4. Seed the new database and test retrieval with known questions. To roll back, restore the original image, model settings, database and bucket together. Never relabel an existing vector database or silently mix vector spaces. Existing user content would require a separate migration with full re-embedding.
+
+### Staging evidence review
+
+Keep `EVIDENCE_MODE=legacy` for existing environments. A staging instance may use
+`calibrated` for provisional model-specific dense cutoffs or `decision` / `selective` with
+`GEMINI_API_KEY` and `DECISION_MODEL=gemini-decision-2`. Publish the updated privacy
+notice before enabling review. Switching evidence mode does not require reindexing.
+Switching embedding models still requires a separate pinned index.
+Both review modes buffer generated PDF answers until verification. Service
+failures return a cited source excerpt if calibrated or selected evidence
+exists, otherwise a retryable error. A rejected answer is withheld.
+The background enrichment experiment uses a temporary independent vector
+table on synthetic evaluation inputs. Neither deployment mode requires a second
+index or enables background enrichment for user uploads.
+Revert the mode to legacy to disable review. Monitor both quota and time to
+first visible answer before rollout.
+
+### Opt-in Singapore preview
+
+Run migration 20261220_0008 and grant the runtime role DML on upload_tickets and enrichment_jobs. Confirm the bucket supports signed Content-Length, conditional create and browser PUT CORS. Enable DIRECT_UPLOAD_ENABLED before building the preview with VITE_DIRECT_UPLOAD. Keep the bucket private. Monitor the incoming prefix, monthly transfer and SQL storage. Cleanup normally runs once per minute on active replicas after a two-minute grace period beyond ticket expiry. No cleanup runs at scale zero.
+
+ENRICHMENT_ENABLED requires hosted_static, Postgres, and a Gemini key. Each vector adds approximately 3 KiB before database overhead. Monitor incomplete jobs and provider quota. To roll back, disable the frontend flag, drain signed uploads, disable both backend flags and retain migration 0006. Leave a worker active for cleanup. An older schema cannot serve the new ORM.
+
+The direct upload path requires enforced signed length and If-None-Match on PUT. Keep objects/direct/ private and exempt from age-based deletion. It contains permanent PDFs. A ticket is the cleanup record for abandoned uploads. Drain reservations before rolling back the worker and keep migration 0007 until all direct tickets have drained.
+
+Migration 0008 adds optional wire size and part count. Keep the incoming prefix private. Set VITE_PARALLEL_UPLOAD_MIB=0 for the measured single-PUT default. Set a positive MiB threshold to test splitting. Drain pending alternate uploads before rolling back the API. The standard multipart fallback can consume a second upload attempt. Opening stored PDFs still needs shared read allowance. Preserve headroom for manual tests and cap automated usage separately.

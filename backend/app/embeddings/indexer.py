@@ -5,6 +5,7 @@ from uuid import UUID
 
 from app.core.config import Settings
 from app.db.models import SourceStatus
+from app.embeddings.hosted_static import HostedStaticProvider
 from app.embeddings.protocol import EmbeddingProvider, EmbeddingProviderError, l2_normalize
 from app.repositories.protocols import ChunkRecord, Phase1Store, SourceAbortedError, SourceRecord
 
@@ -20,6 +21,21 @@ class EmbeddingChunkIndexer:
         self._provider = embedding_provider
         self._dimensions = settings.embedding_dimensions
         self._batch_size = settings.embedding_batch_size
+
+    def can_inline(self, count: int) -> bool:
+        # One fenced insert avoids rewriting all rows and maintaining HNSW twice.
+        # Large or remote jobs retain bounded batches and heartbeats.
+        return isinstance(self._provider, HostedStaticProvider) and 0 < count <= 512
+
+    async def local_vectors(self, texts: list[str]) -> list[list[float]]:
+        if not self.can_inline(len(texts)):
+            raise ValueError("Inline indexing requires a bounded local batch.")
+        unique = list(dict.fromkeys(texts))
+        vectors = await self._provider.embed_texts(unique, task_type="document")
+        if len(vectors) != len(unique):
+            raise EmbeddingProviderError("Incomplete local embeddings.", retryable=False)
+        lookup = dict(zip(unique, vectors, strict=True))
+        return [lookup[t] for t in texts]
 
     async def index_source(self, source_id: UUID, *, expected_attempt: int) -> None:
         source = await self._store.get_source_by_id(source_id)

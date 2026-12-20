@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from functools import partial
+from html import unescape
 from uuid import UUID, uuid4
 
 from app.core.config import Settings
@@ -29,6 +31,7 @@ from app.services.context_budget import (
     MAX_HISTORY_TURNS,
     build_grounded_messages,
 )
+from app.services.decision import DecisionReview, confident, normalize_references
 from app.services.query_rewriter import rewrite_followup_question
 
 DEFAULT_ABSTENTION_THRESHOLD = 0.015
@@ -66,8 +69,10 @@ class QAService:
         retrieval_service: HybridRetrievalService,
         settings: Settings,
         llm_router: FailoverLLMRouter,
+        review: DecisionReview | None = None,
         web_search_provider: WebSearchLLMProvider | None = None,
     ) -> None:
+        self._review = None if settings.offline_demo_mode else review
         self._store = store
         self._retrieval = retrieval_service
         self._settings = settings
@@ -140,7 +145,7 @@ class QAService:
             preferred_provider,
         )
 
-    def _evidence(self, question: str, chunks: Sequence[FusedChunk]) -> list[FusedChunk]:
+    def _evidence(self, question: str, chunks: Sequence[FusedChunk], enriched=False) -> list[FusedChunk]:
         threshold = self._settings.abstention_threshold
         if threshold is None:
             threshold = DEFAULT_ABSTENTION_THRESHOLD
@@ -154,10 +159,18 @@ class QAService:
                 for chunk in ranked
                 if terms and len(terms & offline_question_terms(chunk.text)) >= min(2, len(terms))
             ]
+        minimum = 0.55
+        if self._settings.evidence_mode in {"calibrated", "selective", "decision"}:
+            if enriched:
+                minimum = 0.70
+            elif self._settings.embedding_provider == "hosted_static":
+                minimum = 0.45
+            elif self._settings.embedding_model.removeprefix("models/") == "gemini-embedding-2":
+                minimum = 0.70
         return [
             chunk
             for chunk in ranked
-            if chunk.lexical_rank is not None or (chunk.dense_similarity or 0.0) >= 0.55
+            if chunk.lexical_rank is not None or (chunk.dense_similarity or 0.0) >= minimum
         ]
 
     async def stream_answer(
@@ -209,11 +222,24 @@ class QAService:
                 allow_demo=prepared.is_demo,
             )
             trace = [item.model_dump(mode="json") for item in result.retrieval_trace]
-            evidence = self._evidence(rewritten_question, result.chunks)
+            fallback = False
+            fast = (result.enriched or self._settings.evidence_mode == "selective") and confident(
+                result.chunks, "google" if result.enriched else self._settings.embedding_provider
+            )
+            evidence = self._evidence(rewritten_question, result.chunks[:self._settings.retrieval_top_k], result.enriched)
+            if self._review and result.chunks and not (fast and evidence):
+                yield event("status", stage="retrieving", message="Checking source relevance.")
+                try:
+                    evidence = await self._review.select(rewritten_question, result.chunks)
+                except LLMProviderError:
+                    if not evidence:
+                        raise
+                    fallback = True
+            excerpts: list[str] = []
             prompts, included = build_grounded_messages(
                 question=rewritten_question,
                 history=history,
-                chunks=evidence,
+                chunks=evidence, excerpts=excerpts,
                 max_history_turns=history_limit,
                 max_context_tokens=min(self._settings.max_context_tokens, MAX_CONTEXT_TOKENS),
             )
@@ -268,18 +294,81 @@ class QAService:
                 )
             else:
                 grounding_mode = "sources"
-                yield event("status", stage="generating", message="Generating a grounded answer.")
-                if await is_disconnected():
-                    return
-                output = []
-                stream = self._llm.stream(prompts, preferred_provider=prepared.preferred_provider)
-                async with close_stream(stream):
-                    async for delta in normalize_pdf_citations(stream):
+                if self._review:
+                    page = included[0].page_start
+                    snippet = " ".join(unescape(excerpts[0]).split())[:150]
+                    yield event("status", stage="retrieving",
+                                message=f"Source preview · p. {page} · {snippet}")
+                rejected = False
+                if not fallback:
+                    if not self._review:
+                        yield event("status", stage="generating", message="Generating a grounded answer.")
+                    for attempt in range(2):
                         if await is_disconnected():
                             return
-                        output.append(delta)
-                        yield event("token", text=delta)
-                answer = "".join(output)
+                        if attempt:
+                            # Never feed a rejected draft back into the prompt. Rebudget
+                            # the smaller request and verify against exactly what it saw.
+                            yield event("status", stage="generating", message="Checking a shorter answer.")
+                            retry_excerpts: list[str] = []
+                            prompts, retry_chunks = build_grounded_messages(
+                                question=rewritten_question, chunks=included[:3],
+                                max_context_tokens=min(self._settings.max_context_tokens, MAX_CONTEXT_TOKENS),
+                                excerpts=retry_excerpts, concise_retry=True,
+                            )
+                            if not retry_chunks:
+                                fallback = True
+                                break
+                            included, excerpts = retry_chunks, retry_excerpts
+                        output = []
+                        try:
+                            async with asyncio.timeout(8 if attempt else None):
+                                stream = self._llm.stream(prompts, preferred_provider=prepared.preferred_provider)
+                                async with close_stream(stream):
+                                    async for delta in normalize_pdf_citations(stream):
+                                        if await is_disconnected():
+                                            return
+                                        output.append(delta)
+                                        if not self._review:
+                                            yield event("token", text=delta)
+                                answer = "".join(output)
+                                if not self._review:
+                                    break
+                                answer = normalize_references(answer)
+                                if not attempt:
+                                    yield event("status", stage="generating", message="Verifying citations.")
+                                if await is_disconnected():
+                                    return
+                                supported = await self._review.supports(rewritten_question, answer, excerpts)
+                        except (LLMProviderError, TimeoutError):
+                            if not self._review:
+                                raise
+                            fallback = True
+                            break
+                        if supported:
+                            if await is_disconnected():
+                                return
+                            yield event("token", text=answer)
+                            break
+                        rejected = True
+                    else:
+                        fallback = True
+                if fallback:
+                    # No unchecked generated text. Fence untrusted source text and retain
+                    # only the displayed source for citation resolution.
+                    snippet = unescape(excerpts[0])[:650].replace("`", "ˋ")
+                    reason = (
+                        "I couldn't verify a generated answer." if rejected
+                        else "Answer generation or review is temporarily unavailable."
+                    )
+                    answer = (
+                        f"{reason} Here is a source excerpt [1]."
+                        f"\n\n```text\n{snippet}\n```"
+                    )
+                    included = included[:1]
+                    if await is_disconnected():
+                        return
+                    yield event("token", text=answer)
                 citations = extract_and_validate_citations(answer, included)
                 if not citations:
                     raise LLMProviderError(
