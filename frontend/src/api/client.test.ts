@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ApiClientError, HttpAuraApiClient, extractJwtSub, workspaceUsage } from './client';
+import {
+  ApiClientError,
+  HttpAuraApiClient,
+  extractJwtSub,
+  isPartUploadCommitted,
+  workspaceUsage,
+} from './client';
 
 const API = 'https://api.example.test/api';
 const NEON = 'https://auth.example.test/auth';
@@ -391,4 +397,14 @@ test('upload reports transfer completion before the server accepts or rejects th
   request.responseText = '{"error":{"code":"RATE_LIMITED","message":"Try later"}}';
   request.onload();
   await assert.rejects(rejected, { status: 429, message: 'Try later', retryAfterSeconds: 15 });
+});
+
+test('isPartUploadCommitted accepts 412 only on retry or resumed ticket', () => {
+  assert.equal(isPartUploadCommitted(200, 0, false), true);
+  assert.equal(isPartUploadCommitted(204, 0, true), true);
+  assert.equal(isPartUploadCommitted(412, 0, false), false);
+  assert.equal(isPartUploadCommitted(412, 1, false), true);
+  assert.equal(isPartUploadCommitted(412, 0, true), true);
+  assert.equal(isPartUploadCommitted(403, 1, true), false);
+  assert.equal(isPartUploadCommitted(500, 2, true), false);
 });

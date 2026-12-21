@@ -59,13 +59,18 @@ class HybridRetrievalService:
         selected_source_ids: Sequence[UUID] | None = None,
         allow_demo: bool = True,
         include_trace: bool = True,
+        include_partial: bool = False,
     ) -> RetrievalResult:
         query = query.strip()
         if not query:
             raise AppError(status_code=422, code="EMPTY_QUERY", message="Query must not be empty.")
 
         source_ids = await self._store.resolve_ready_source_ids(
-            workspace_id, owner_id, selected_source_ids, allow_demo=allow_demo
+            workspace_id,
+            owner_id,
+            selected_source_ids,
+            allow_demo=allow_demo,
+            include_partial=include_partial,
         )
         if not source_ids:
             return RetrievalResult(chunks=[], retrieval_trace=[], selected_source_ids=[])
@@ -90,6 +95,7 @@ class HybridRetrievalService:
                 limit=self._settings.dense_candidate_limit,
                 **({"enriched": True} if enriched else {}),
                 allow_demo=allow_demo,
+                include_partial=include_partial,
             ),
             self._store.search_lexical_chunks(
                 workspace_id,
@@ -98,6 +104,7 @@ class HybridRetrievalService:
                 source_ids=source_ids,
                 limit=self._settings.lexical_candidate_limit,
                 allow_demo=allow_demo,
+                include_partial=include_partial,
             ),
         )
         limit = self._settings.retrieval_top_k

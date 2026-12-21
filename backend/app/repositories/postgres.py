@@ -572,6 +572,66 @@ class PostgresPhase1Store:
             await session.commit()
             return records
 
+    async def append_source_chunks(
+        self,
+        source_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        chunks: list[ChunkCreate],
+        *,
+        expected_attempt: int,
+        expected_status: SourceStatus | None = None,
+    ) -> list[ChunkRecord]:
+        if not chunks:
+            return []
+        async with self._session_factory() as session:
+            await self._lock_source_for_attempt(
+                session, source_id, workspace_id, owner_id, expected_attempt, expected_status
+            )
+            max_ord = await session.scalar(
+                select(func.coalesce(func.max(Chunk.ordinal), -1)).where(
+                    *self._chunk_scope(source_id, workspace_id, owner_id)
+                )
+            )
+            next_ordinal = int(max_ord) + 1
+            now = _utcnow()
+            records = [
+                ChunkRecord(
+                    id=uuid.uuid4(),
+                    workspace_id=workspace_id,
+                    source_id=source_id,
+                    owner_id=owner_id,
+                    ordinal=next_ordinal + idx,
+                    text=c.text,
+                    section_heading=c.section_heading,
+                    content_type=c.content_type,
+                    page_start=c.page_start,
+                    page_end=c.page_end,
+                    page_segments_json=list(c.page_segments_json),
+                    extraction_method=c.extraction_method,
+                    embedding=c.embedding,
+                    content_sha256=c.content_sha256,
+                    created_at=now,
+                )
+                for idx, c in enumerate(chunks)
+            ]
+            table = Chunk.__table__
+            if all(record.embedding is not None for record in records):
+                vector = cast(bindparam("vec", type_=ARRAY(REAL)), table.c.embedding.type)
+                stmt = table.insert().values(embedding=vector).returning(table.c.id)
+                params = []
+                for record in records:
+                    row = vars(record).copy()
+                    row["vec"] = row.pop("embedding")
+                    params.append(row)
+                await session.execute(stmt, params)
+            else:
+                await session.execute(
+                    table.insert().returning(table.c.id), [vars(record) for record in records]
+                )
+            await session.commit()
+            return records
+
     async def update_curriculum_audit(
         self, audit_id: UUID, workspace_id: UUID, owner_id: str, *, status: AuditStatus,
         result_json: dict[str, Any] | None = None, error_code: str | None = None,
@@ -1369,6 +1429,66 @@ class PostgresPhase1Store:
             await session.commit()
             return records
 
+    async def append_source_chunks(
+        self,
+        source_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        chunks: list[ChunkCreate],
+        *,
+        expected_attempt: int,
+        expected_status: SourceStatus | None = None,
+    ) -> list[ChunkRecord]:
+        if not chunks:
+            return []
+        async with self._session_factory() as session:
+            await self._lock_source_for_attempt(
+                session, source_id, workspace_id, owner_id, expected_attempt, expected_status
+            )
+            max_ord = await session.scalar(
+                select(func.coalesce(func.max(Chunk.ordinal), -1)).where(
+                    *self._chunk_scope(source_id, workspace_id, owner_id)
+                )
+            )
+            next_ordinal = int(max_ord) + 1
+            now = _utcnow()
+            records = [
+                ChunkRecord(
+                    id=uuid.uuid4(),
+                    workspace_id=workspace_id,
+                    source_id=source_id,
+                    owner_id=owner_id,
+                    ordinal=next_ordinal + idx,
+                    text=c.text,
+                    section_heading=c.section_heading,
+                    content_type=c.content_type,
+                    page_start=c.page_start,
+                    page_end=c.page_end,
+                    page_segments_json=list(c.page_segments_json),
+                    extraction_method=c.extraction_method,
+                    embedding=c.embedding,
+                    content_sha256=c.content_sha256,
+                    created_at=now,
+                )
+                for idx, c in enumerate(chunks)
+            ]
+            table = Chunk.__table__
+            if all(record.embedding is not None for record in records):
+                vector = cast(bindparam("vec", type_=ARRAY(REAL)), table.c.embedding.type)
+                stmt = table.insert().values(embedding=vector).returning(table.c.id)
+                params = []
+                for record in records:
+                    row = vars(record).copy()
+                    row["vec"] = row.pop("embedding")
+                    params.append(row)
+                await session.execute(stmt, params)
+            else:
+                await session.execute(
+                    table.insert().returning(table.c.id), [vars(record) for record in records]
+                )
+            await session.commit()
+            return records
+
     async def delete_source_chunks(
         self,
         source_id: UUID,
@@ -1430,6 +1550,7 @@ class PostgresPhase1Store:
         embeddings: list[tuple[UUID, list[float]]],
         *,
         expected_attempt: int,
+        expected_status: SourceStatus = SourceStatus.INDEXING,
     ) -> int:
         vectors = dict(embeddings)
         async with self._session_factory.begin() as session:
@@ -1438,7 +1559,7 @@ class PostgresPhase1Store:
             locked = await session.scalar(
                 update(SourceDocument)
                 .where(
-                    *self._attempt_conditions(source_id, expected_attempt, SourceStatus.INDEXING),
+                    *self._attempt_conditions(source_id, expected_attempt, expected_status),
                     SourceDocument.workspace_id == workspace_id,
                     SourceDocument.owner_id == owner_id,
                 )
@@ -1485,6 +1606,7 @@ class PostgresPhase1Store:
         selected_source_ids: Sequence[UUID] | None,
         *,
         allow_demo: bool = True,
+        include_partial: bool = False,
     ) -> list[UUID]:
         workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
         if workspace is None:
@@ -1492,7 +1614,7 @@ class PostgresPhase1Store:
                 status_code=404, code="WORKSPACE_NOT_FOUND", message="Workspace was not found."
             )
         stmt = (
-            select(SourceDocument.id, SourceDocument.status)
+            select(SourceDocument.id, SourceDocument.status, SourceDocument.extraction_summary)
             .where(
                 SourceDocument.workspace_id == workspace_id,
                 SourceDocument.owner_id == workspace.owner_id,
@@ -1502,15 +1624,39 @@ class PostgresPhase1Store:
         if selected_source_ids:
             stmt = stmt.where(SourceDocument.id.in_(selected_source_ids))
         async with self._session_factory() as session:
-            return filter_ready_source_selection(
-                (await session.execute(stmt)).tuples().all(), selected_source_ids
-            )
+            rows = (await session.execute(stmt)).tuples().all()
+        partial = (
+            {
+                sid
+                for sid, status, summary in rows
+                if status in (SourceStatus.PARSING, SourceStatus.INDEXING)
+                and int((summary or {}).get("indexed_pages", 0)) > 0
+            }
+            if include_partial
+            else None
+        )
+        return filter_ready_source_selection(
+            [(sid, status) for sid, status, _ in rows],
+            selected_source_ids,
+            partial_ready_ids=partial,
+        )
 
     @staticmethod
     def _ready_candidate_statement(
-        workspace_id: UUID, owner_id: str, source_ids: Sequence[UUID]
+        workspace_id: UUID,
+        owner_id: str,
+        source_ids: Sequence[UUID],
+        *,
+        include_partial: bool = False,
     ) -> Select:
-        return (
+        status_cond = (
+            SourceDocument.status.in_(
+                (SourceStatus.READY, SourceStatus.PARSING, SourceStatus.INDEXING)
+            )
+            if include_partial
+            else SourceDocument.status == SourceStatus.READY
+        )
+        stmt = (
             select(
                 Chunk.id.label("chunk_id"),
                 Chunk.source_id,
@@ -1537,10 +1683,13 @@ class PostgresPhase1Store:
             .where(
                 Chunk.workspace_id == workspace_id,
                 Chunk.owner_id == owner_id,
-                SourceDocument.status == SourceStatus.READY,
+                status_cond,
                 Chunk.source_id.in_(source_ids),
             )
         )
+        if include_partial:
+            stmt = stmt.where(Chunk.embedding.is_not(None))
+        return stmt
 
     @staticmethod
     async def _fetch_candidates(session: AsyncSession, stmt: Select) -> list[ChunkCandidate]:
@@ -1569,6 +1718,7 @@ class PostgresPhase1Store:
         limit: int,
         allow_demo: bool = True,
         enriched: bool = False,
+        include_partial: bool = False,
     ) -> list[ChunkCandidate]:
         if not source_ids or limit <= 0:
             return []
@@ -1578,7 +1728,9 @@ class PostgresPhase1Store:
         vector = Chunk.gemini_embedding if enriched else Chunk.embedding
         distance = vector.cosine_distance(query_embedding)
         stmt = (
-            self._ready_candidate_statement(workspace_id, workspace.owner_id, source_ids)
+            self._ready_candidate_statement(
+                workspace_id, workspace.owner_id, source_ids, include_partial=include_partial
+            )
             .add_columns((1.0 - distance).label("raw_score"))
             .where(vector.is_not(None))
             .limit(limit)
@@ -1606,6 +1758,7 @@ class PostgresPhase1Store:
         source_ids: Sequence[UUID],
         limit: int,
         allow_demo: bool = True,
+        include_partial: bool = False,
     ) -> list[ChunkCandidate]:
         if not source_ids or not query_text.strip() or limit <= 0:
             return []
@@ -1616,7 +1769,9 @@ class PostgresPhase1Store:
         ts_query = func.websearch_to_tsquery(literal_column("'english'::regconfig"), query_text)
         score = func.ts_rank_cd(Chunk.search_tsv, ts_query)
         stmt = (
-            self._ready_candidate_statement(workspace_id, workspace.owner_id, source_ids)
+            self._ready_candidate_statement(
+                workspace_id, workspace.owner_id, source_ids, include_partial=include_partial
+            )
             .add_columns(score.label("raw_score"))
             .where(Chunk.search_tsv.bool_op("@@")(ts_query))
             .order_by(score.desc(), Chunk.id.asc())

@@ -1,6 +1,11 @@
 import type { DocType } from '../types/contracts';
 
-export type Plan = { ticket: string; url: string | null; urls?: string[] };
+export type Plan = {
+  ticket: string;
+  url: string | null;
+  urls?: string[];
+  expires_in_seconds?: number;
+};
 export type Job = {
   key: string; owner: string; workspace: string; file: File; docType: DocType;
   created: number; finishing?: boolean;
@@ -40,7 +45,7 @@ export function reusable(job: Job, digest: string, size: number, host: string) {
   const s = job.stage;
   if (!host || !s || s.until <= Date.now() || s.digest !== digest || s.size !== size) return;
   const urls = s.plan.urls ?? (s.plan.url ? [s.plan.url] : []);
-  if (!s.plan.ticket || urls.length > 4) return;
+  if (!s.plan.ticket || urls.length > 40) return;
   if (urls.every(raw => {
     let url: URL;
     try { url = new URL(raw); } catch { return false; }
@@ -79,8 +84,14 @@ export async function runJob<T>(job: Job, restoring: boolean, active: () => bool
       if (!active()) return;
       return await upload(job);
     } catch (e) {
-      if (active() && !job.finishing && (e instanceof TypeError || !navigator.onLine)) {
-        warn('Sync paused. Reconnect or reopen this space to resume.');
+      const rateLimited =
+        typeof e === 'object' && e !== null && 'status' in e && (e as { status?: number }).status === 429;
+      if (active() && !job.finishing && (e instanceof TypeError || !navigator.onLine || rateLimited)) {
+        warn(
+          rateLimited
+            ? 'Sync paused (rate limited). Wait a moment and reopen this space to finish.'
+            : 'Sync paused. Reconnect or reopen this space to resume.',
+        );
         return;
       }
       await forget(job.key);

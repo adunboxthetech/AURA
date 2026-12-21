@@ -2,7 +2,24 @@
 
 Use **Find or ask this PDF** in the PDF pane after uploading a text PDF, then tap **Ask**. The result is one verbatim passage with whitespace normalized. Tap to navigate to the source page. Use cloud Chat for explanation, synthesis or multiple documents. Local results stay out of cloud conversations and audit evidence. Extractive relevance is heuristic and can be wrong.
 
-## Test protocol
+## P0 reliability checks
+
+Cloud fallback is opt-in. If enabled, a submitted question with no confident local excerpt waits for the PDF to be ready and chat to be idle. It then goes to the current conversation with only that PDF selected and web search disabled. Editing the question, changing documents or switching conversations cancels the pending request. A local-to-server ID change keeps the same PDF.js document and search when the preview is adopted. A stalled four-page indexing batch stops local processing after 12 seconds and leaves the index marked incomplete.
+
+Run these offline regressions from the frontend directory with the original arXiv PDFs named by identifier. The six prompts are tuning cases. Each has an expected page and excerpt check plus an unrelated RAID question. The handoff script exercises the Node PDF.js build before, during and after opening ViT. It checks document identity, file reads, remote downloads and indexed page count. Browser rendering, IndexedDB restoration and mobile CPU throttling require separate tests.
+
+```sh
+node --import tsx scripts/paper-regression.mjs /path/to/papers /path/to/other/papers
+node scripts/pdf-handoff.mjs /path/to/papers/2010.11929.pdf
+```
+
+For CaMeL, run the following from the backend directory. The optional environment variable `AURA_TEST_CAMEL_POSTGRES_URL` accepts an asyncpg connection URI for a disposable test database. It adds a temporary-table round trip of all chunks, headings, full-text search vectors and page segments. Keep the URI out of logs and source control.
+
+```sh
+AURA_CAMEL_PDF=/path/to/2503.18813v2.pdf pytest tests/test_phase1_pdf_and_ocr.py -k 'nul or camel'
+```
+
+## Original preview test protocol
 
 Chrome via Playwright ran a local Vite frontend against the Singapore staging API, object storage and hosted chat. The authenticated preview served the same hashed main asset as the staging build. Each batch used a fresh user and workspace. Mobile was 390 × 844 touch emulation at DPR 2 with 4× CPU throttling. No physical device or cellular shaping. Times start at upload form submission, after selection and any precomputation. The harness filled the question immediately on viewer availability, then submitted the same question to the cloud after readiness. Local measures DOM insertion of a complete quote. Cloud measures receipt of the first token, excluding time to finish the answer. These are different outputs. This is a paired comparison on the same upload, not a before/after test of cloud generation. No production calls.
 

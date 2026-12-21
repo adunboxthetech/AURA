@@ -39,6 +39,7 @@ import type {
   SourceDocument,
 } from '../types/contracts';
 import { DEMO_SUGGESTED_QUESTIONS } from '../api/mockAdapter';
+import { isSourceSearchable } from '../utils/validation';
 import {
   detectSubjectArtwork,
   preloadArtworkPair,
@@ -412,12 +413,14 @@ export const ChatPanel = memo(function ChatPanel({
       lastMsg.content.length > 0,
   );
 
-  const readySources = sources.filter((s) => s.status === 'ready');
+  const readySources = sources.filter((s) => isSourceSearchable(s));
   const activeSourceCount =
     selectedSourceIds === null
       ? readySources.length
       : selectedSourceIds.filter((id) => readySources.some((r) => r.id === id))
           .length;
+  const canUseWebOnly = !isDemoWorkspace && allowWebSearch;
+  const canChat = activeSourceCount > 0 || canUseWebOnly;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -887,7 +890,7 @@ export const ChatPanel = memo(function ChatPanel({
               id="chat-question-input"
               rows={1}
               value={input}
-              disabled={activeSourceCount === 0}
+              disabled={!canChat}
               onFocus={() => setComposerFocused(true)}
               onBlur={() => setComposerFocused(false)}
               onChange={(e) => setInput(e.target.value)}
@@ -898,19 +901,34 @@ export const ChatPanel = memo(function ChatPanel({
                 }
               }}
               placeholder={
-                activeSourceCount === 0
-                  ? 'Select a ready source…'
-                  : 'Ask your sources…'
+                activeSourceCount > 0
+                  ? 'Ask your sources…'
+                  : canUseWebOnly
+                    ? 'Ask the web while PDFs upload or scan…'
+                    : isDemoWorkspace
+                      ? 'Select a ready source…'
+                      : 'Select a source or turn on Web…'
               }
               className="block flex-1 min-w-0 min-h-[32px] max-h-32 resize-none overflow-hidden bg-transparent py-[6px] px-0 text-[13.5px] leading-[20px] text-[#141518] dark:text-[#F4F4F5] placeholder:text-[#8E92A4] focus:outline-none"
             />
 
-            <div className="h-8 flex items-center gap-2.5 shrink-0">
-              {!isDemoWorkspace && allowWebSearch && (
-                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-[#E2A44D]/12 px-2 py-1 text-[10px] text-[#8F5B12] dark:text-[#F6C87E]">
+            <div className="h-8 flex items-center gap-2 shrink-0">
+              {!isDemoWorkspace && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={allowWebSearch}
+                  aria-label="Search web sources when PDFs are processing or lack evidence"
+                  onClick={() => onToggleWebSearch(!allowWebSearch)}
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
+                    allowWebSearch
+                      ? 'bg-[#E2A44D]/18 text-[#8F5B12] dark:text-[#F6C87E]'
+                      : 'bg-black/[0.04] text-[#71717A] hover:text-[#141518] dark:bg-white/[0.06] dark:text-[#9CA3AF] dark:hover:text-white'
+                  }`}
+                >
                   <Globe className="size-3" aria-hidden="true" />
-                  Web fallback
-                </span>
+                  Web
+                </button>
               )}
               <span className="hidden xl:inline font-mono text-[11px] leading-none text-[#71717A] dark:text-[#8E92A4] tabular-nums whitespace-nowrap">
                 {activeSourceCount} {activeSourceCount === 1 ? 'source' : 'sources'}
@@ -932,7 +950,7 @@ export const ChatPanel = memo(function ChatPanel({
                   as="button"
                   radius={8}
                   type="submit"
-                  disabled={!input.trim() || activeSourceCount === 0}
+                  disabled={!input.trim() || !canChat}
                   aria-label="Send question"
                   className="h-8 w-8 text-white dark:text-[#111215] flex items-center justify-center aura-send-btn transition-all disabled:opacity-30"
                 >

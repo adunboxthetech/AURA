@@ -38,8 +38,15 @@ import { PdfPageCurlLayer, type CurlBitmap } from './PdfPageCurl';
 interface PdfViewerPaneProps {
   apiClient: AuraApiClient;
   workspaceId: string | null;
-  sources: (Pick<SourceDocument, 'id' | 'filename'> & {status?: string; progress?: string})[];
+  sources: (Pick<SourceDocument, 'id' | 'filename'> & {
+    status?: string;
+    progress?: string;
+    total_pages?: number | null;
+    extraction_summary?: SourceDocument['extraction_summary'];
+  })[];
   localFile?: File;
+  onCloudQuestion?: (question: string, sourceId: string) => void;
+  conversationId?: string | null;
   activeSourceId: string | null;
   activePage: number;
   activeCitation: ActiveCitationTarget | null;
@@ -185,6 +192,8 @@ export const PdfViewerPane = memo(function PdfViewerPane({
   workspaceId,
   sources,
   localFile,
+  onCloudQuestion,
+  conversationId,
   activeSourceId,
   activePage,
   activeCitation,
@@ -1432,9 +1441,15 @@ export const PdfViewerPane = memo(function PdfViewerPane({
         </div>
       </div>
 
-      {deviceSearch && <DeviceFind search={deviceSearch} total={numPages}
+      {deviceSearch && <DeviceFind key={deviceSearch.id + ':' + conversationId} search={deviceSearch}
+        failed={syncSource?.status === 'failed'}
+        cloud={syncSource && (syncSource.status === 'ready' || ((syncSource.status === 'parsing' || syncSource.status === 'indexing') && (syncSource.extraction_summary?.indexed_pages ?? 0) > 0)) && onCloudQuestion
+          ? question => onCloudQuestion(question, syncSource.id) : undefined} total={numPages}
         sync={syncSource?.progress ?? (syncSource?.status === 'ready' ? 'Cloud ready'
-          : syncSource?.status === 'failed' ? 'Cloud processing failed' : 'Syncing · keep open')}
+          : syncSource?.status === 'failed' ? 'Cloud processing failed'
+          : (syncSource?.extraction_summary?.indexed_pages ?? 0) > 0
+            ? `${syncSource?.extraction_summary?.indexed_pages}/${syncSource?.total_pages ?? numPages} indexed · OCR running`
+            : 'Syncing · keep open')}
         jump={page => { onClearCitation(); onPageChange(page); }} />}
 
       {/* OCR Citation Callout Banner (when extraction_method === 'ocr') */}

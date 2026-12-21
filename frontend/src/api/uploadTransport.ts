@@ -18,8 +18,18 @@ export async function transportBody(file: File): Promise<Blob> {
   }
 }
 
+export const MAX_UPLOAD_PARTS = 40;
+export const TARGET_PART_BYTES = 1024 ** 2;
+
 export function partCount(size: number, thresholdMiB: number, saveData = false) {
-  if (saveData || !Number.isFinite(thresholdMiB) || thresholdMiB <= 0 ||
+  if (!Number.isFinite(thresholdMiB) || thresholdMiB <= 0 ||
       size < Math.max(2, thresholdMiB) * 1024 ** 2) return 1;
-  return size >= 12 * 1024 ** 2 ? 4 : 2;
+  // On saveData, still use small retryable parts (run sequentially via partConcurrency)
+  // so a flaky mobile drop never discards an entire multi-megabyte transfer.
+  const target = saveData ? 1024 ** 2 : TARGET_PART_BYTES;
+  return Math.max(2, Math.min(MAX_UPLOAD_PARTS, Math.ceil(size / target)));
+}
+
+export function partConcurrency(saveData = false) {
+  return saveData ? 1 : 2;
 }

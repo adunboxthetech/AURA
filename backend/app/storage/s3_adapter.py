@@ -214,5 +214,5 @@ class S3CompatibleStorageAdapter:
         return self._client.generate_presigned_url(
             "put_object",
             Params={"Bucket": self._bucket, "Key": key, "ContentLength": size, "IfNoneMatch": "*"},
-            ExpiresIn=180,
+            ExpiresIn=900,
         )

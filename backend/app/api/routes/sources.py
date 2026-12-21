@@ -35,7 +35,7 @@ from app.core.errors import AppError
 from app.db.models import DocType, SourceStatus
 from app.repositories.protocols import Phase1Store, SourceRecord
 from app.services.ingestion import IngestionService
-from app.services.transfers import prepare, receive
+from app.services.transfers import MAX_UPLOAD_PARTS, prepare, receive, renew
 from app.storage.budget import reserve_pdf_read
 from app.storage.protocol import ObjectStorage
 
@@ -47,6 +47,8 @@ _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 class ExtractionSummaryResponse(BaseModel):
     embedded_pages: int = 0
     ocr_pages: int = 0
+    indexed_pages: int = 0
+    progressive: bool = False
 
 
 class SourceResponse(BaseModel):
@@ -80,6 +82,8 @@ class SourceResponse(BaseModel):
             extraction_summary=ExtractionSummaryResponse(
                 embedded_pages=int(summary.get("embedded_pages", 0)),
                 ocr_pages=int(summary.get("ocr_pages", 0)),
+                indexed_pages=int(summary.get("indexed_pages", 0)),
+                progressive=bool(summary.get("progressive", False)),
             ),
             error_code=rec.error_code,
             error_message=rec.error_message,
@@ -171,7 +175,7 @@ def _parse_single_byte_range(range_header: str, total_size: int) -> tuple[int, i
 
 class UploadPlan(BaseModel):
     wire_size: int | None = Field(default=None, gt=0)
-    parts: int = Field(default=1, ge=1, le=4)
+    parts: int = Field(default=1, ge=1, le=MAX_UPLOAD_PARTS)
     size: int = Field(gt=0)
     digest: str = Field(pattern="^[a-f0-9]{64}$")
 
@@ -189,6 +193,15 @@ async def prepare_upload(
 ):
     response.headers["Cache-Control"] = "no-store"
     return await prepare(request.app.state, workspace_id, user.owner_id, body.size, body.digest, body.wire_size, body.parts)
+
+
+@router.post("/prepare/{ticket}/renew")
+async def renew_upload(
+    request: Request, response: Response, workspace_id: UUID, ticket: UUID,
+    user: Annotated[AuthenticatedUser, Depends(enforce_user_rate_limit)],
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await renew(request.app.state, workspace_id, user.owner_id, ticket)
 
 
 @router.post("/finish", status_code=202)

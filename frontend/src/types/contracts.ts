@@ -73,6 +73,8 @@ export interface Workspace {
 export interface ExtractionSummary {
   embedded_pages?: number;
   ocr_pages?: number;
+  indexed_pages?: number;
+  progressive?: boolean;
 }
 
 export interface SourceDocument {

@@ -30,7 +30,9 @@ class TesseractOcrEngine:
     @staticmethod
     def _run_tesseract(image_bytes: bytes, timeout_seconds: int) -> str:
         with Image.open(io.BytesIO(image_bytes)) as img:
-            return pytesseract.image_to_string(img, lang="eng", timeout=timeout_seconds)
+            return pytesseract.image_to_string(
+                img, lang="eng", config="--oem 1 --psm 3", timeout=timeout_seconds
+            )
 
     async def recognize(self, image_bytes: bytes, *, timeout_seconds: int) -> str:
         # pytesseract terminates the subprocess on timeout. Cancelling the

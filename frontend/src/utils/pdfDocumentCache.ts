@@ -1,3 +1,4 @@
+import { PendingLoads } from './pendingLoads';
 import { DeviceSearch, deviceIndexes } from './deviceSearch';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -28,14 +29,12 @@ const MAX_CACHED_DOCS = 8;
 const MAX_CACHED_PAGE_BITMAPS = 24;
 
 const docCache = new Map<string, CachedDocEntry>();
-const docInFlight = new Map<string, Promise<pdfjsLib.PDFDocumentProxy>>();
+const docInFlight = new PendingLoads<pdfjsLib.PDFDocumentProxy>();
 const snapshotInFlight = new Set<string>();
 const pageBitmapCache = new Map<string, CachedPageBitmap>();
 
-let generation = 0;
 
 export function clearPdfCache(): void {
-  generation++;
   for (const entry of docCache.values()) dispose(entry);
   docCache.clear();
   docInFlight.clear();
@@ -122,7 +121,8 @@ export function adoptLocalPreview(workspaceId: string, localId: string, sourceId
   const key = makeDocCacheKey(workspaceId, localId);
   const accepted = makeDocCacheKey(workspaceId, sourceId);
   const entry = docCache.get(key);
-  if (!entry || docCache.has(accepted) || docInFlight.has(accepted)) return false;
+  if (docCache.has(accepted) || docInFlight.has(accepted)) return false;
+  if (!entry) return docInFlight.move(key, accepted);
   docCache.delete(key);
   touchDocLru(accepted, entry);
   for (const [bitmapKey, bitmap] of Array.from(pageBitmapCache)) {
@@ -230,13 +230,7 @@ export async function loadCachedPdfDocument(
     return cached.doc;
   }
 
-  const existingPromise = docInFlight.get(key);
-  if (existingPromise) {
-    return existingPromise;
-  }
-
-  const started = generation;
-  const promise = Promise.resolve().then(async () => {
+  return docInFlight.run(key, async (currentKey, signal) => {
     // A local preview has no server identity, including on a PDF.js retry.
     const readRemote = () => apiClient.getSourceFileData(workspaceId, sourceId);
     const localOnly = sourceId.startsWith('local-');
@@ -248,10 +242,14 @@ export async function loadCachedPdfDocument(
           return readRemote();
         })
       : await readRemote();
+    signal.throwIfAborted();
     const loadingTask = pdfjsLib.getDocument({ data: bytes });
+    const cancel = () => { void loadingTask.destroy().catch(() => {}); };
+    signal.addEventListener('abort', cancel, { once: true });
     try {
       const doc = await loadingTask.promise;
-      if (started !== generation || docInFlight.get(key) !== promise) throw new Error('PDF closed.');
+      signal.throwIfAborted();
+      const key = currentKey();
       touchDocLru(key, {
         doc,
         loadingTask,
@@ -267,19 +265,12 @@ export async function loadCachedPdfDocument(
       }
       return doc;
     } catch (err) {
-      void loadingTask.destroy().catch(() => {});
+      if (!signal.aborted) cancel();
       throw err;
+    } finally {
+      signal.removeEventListener('abort', cancel);
     }
   });
-
-  docInFlight.set(key, promise);
-  try {
-    return await promise;
-  } finally {
-    if (docInFlight.get(key) === promise) {
-      docInFlight.delete(key);
-    }
-  }
 }
 
 /**

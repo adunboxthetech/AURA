@@ -92,10 +92,11 @@ def test_alembic_revision_graph_loads_cleanly() -> None:
     script = ScriptDirectory.from_config(alembic_cfg)
 
     heads = script.get_heads()
-    assert heads == ["20261220_0008"]
+    assert heads == ["20261221_0009"]
 
     revisions = list(script.walk_revisions())
     assert [rev.revision for rev in revisions] == [
+        "20261221_0009",
         "20261220_0008",
         "20261220_0007",
         "20261220_0006",
