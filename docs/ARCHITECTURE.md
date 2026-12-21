@@ -47,9 +47,10 @@ All persistent application data stays in Neon from day one. Moving the stateless
 2. Reuse or create `stored_objects` row for the digest, upload once to private Neon object storage, and increment reference count transactionally. Source record starts `pending`, `processed_pages=0`, `total_pages` initially null; return 202.
 3. FastAPI `BackgroundTasks` moves source to `parsing`. Since this execution is in-process, use idempotent phase markers and reconcile stale jobs. A retry increments the source ingestion attempt so older workers lose write access. A watchdog marks `parsing` or `indexing` with no heartbeat/progress for the configured 300 seconds as `failed` with retry action; startup scan catches jobs interrupted by restart.
 4. PyMuPDF validates the file and determines page count. For each page, extract embedded text. Pages below `OCR_MIN_TEXT_CHARS` require OCR. A page also requires OCR when images together cover at least a quarter of the middle 70% of the page and that region contains at most one line of native text with up to 16 non-space characters. A 256 × 256 grid estimates tiled image coverage and counts overlaps once. Preflight or count OCR-required pages; if more than 40, fail cleanly before starting expensive OCR, remove partial derived data, and advise chapter-by-chapter upload or a searchable PDF.
-5. For eligible files, increment `processed_pages` as each page completes. OCR is one page at a time at configured 150 DPI, protected by `asyncio.Semaphore(1)`, with image pixel and timeout limits. Record extraction method (`embedded` or `ocr`), page, and text. Chunk with page provenance and `section_heading`/`content_type` where available.
-6. Status `indexing`: batch hosted embedding calls at 64 chunks; bounded exponential backoff and retry honors provider retry-after; persist each batch of `vector(768)` embeddings transactionally and refresh its heartbeat after persistence. PostgreSQL generates `search_tsv` from the chunk text. Source becomes `ready` only when all expected chunks and indexes are available.
-7. UI polls source status and displays `processed_pages/total_pages`, current status, and a safe error/retry action.
+5. For eligible files, track every page locally and persist progress on the first, last and OCR pages and at 50-page or one-second boundaries. One initial upload per service can reuse its in-memory bytes after durable storage. Concurrent overflow and retries use budgeted storage reads. OCR is one page at a time at configured 150 DPI, protected by `asyncio.Semaphore(1)`, with image pixel and timeout limits. Record extraction method (`embedded` or `ocr`), page, and text. Chunk with page provenance and `section_heading`/`content_type` where available.
+6. Status `indexing`: reuse newly inserted chunk records and batch hosted embedding calls at 64 chunks with at most two in flight per indexer; bounded exponential backoff and retry honors provider retry-after; persist each batch of `vector(768)` embeddings transactionally and refresh its heartbeat after persistence. PostgreSQL generates `search_tsv` from the chunk text. Source becomes `ready` only when all expected chunks and indexes are available.
+   Google quota responses use the longer of the HTTP Retry-After and Google RPC RetryInfo delays. A daily limit stops retries immediately. The provider remembers long cooldowns in process. The optional server-hosted model uses a separate database and serves both document and query vectors. No request can switch embedding models when a quota is exhausted.
+7. The UI uses a single source-list polling loop per active space. Live delays start at 90 ms, then 180 ms, 450 ms, 1.2 s, 3 s and 6 s thereafter. Hidden tabs pause. A server Retry-After takes priority. Terminal states render before quota refresh. The UI displays `processed_pages/total_pages`, current status, and a safe error/retry action.
 
 ## File deduplication and deletion
 
@@ -82,3 +83,42 @@ Protected routes require a valid Neon Auth bearer token; backend validates issue
 Set per-user limits to 100 MB logical stored PDFs and 10 sources, plus project-wide object/database circuit breakers; many individually compliant users can still exhaust a shared free project. The upload cap is 40 MB; digital PDFs may be up to 500 pages; only up to 40 pages may require OCR. One process-wide OCR semaphore prevents parallel page rasterization. Batch embeddings (64) with bounded retries. Stale-job watchdog uses configured timeout (300 seconds), marks stalled work failed with retry affordance; run periodic checks and startup reconciliation. BackgroundTasks are not durable; this design is appropriate for bounded capstone usage, not high-reliability production jobs.
 
 `OFFLINE_DEMO_MODE` serves fixtures and deterministic responses without calling Neon, OCR, embedding, or LLM providers. Clearly identify demo data/results. If a provider quota is exhausted, show safe retry/limit errors; do not enable billing.
+
+### Optional Q&A evidence review
+
+The inspector retains the original RRF trace. Decision mode scores up to eight
+owner-scoped passages in one request and requires a sufficiency probability of
+0.65 and individual relevance of 0.45. It retains the existing context budget.
+After generation the second request checks the draft against only the cited
+prompt excerpts, requiring 0.70 support. These experimental cutoffs are not
+accuracy guarantees. Each review has a five-second deadline. A 429 pauses
+review in that process for the reported retry interval, falling back to one
+minute or one hour for a daily limit. Uploads, Curriculum Audit, offline
+demo and web answers do not run through these checks.
+
+
+Selective mode reuses the calibrated evidence set if the first fused passage
+also has dense rank one and similarity at least 0.60 for hosted static or 0.75
+for Google. It skips only the selection call. The verification request still
+checks citations against the actual prompt excerpts. If the service cannot
+run a review, a labeled source excerpt can be displayed and saved with its
+citation. After an explicit rejection the server asks for a shorter answer
+once, with up to three previously selected passages and an eight-second
+retry budget. Review checks the new draft against its own prompt. If it
+fails, only the labeled excerpt is shown and saved. The user sees
+a short source preview in a status event during generation.
+
+After the upload API accepts a PDF, the viewer can use the selected file
+in memory for the initial read. The normal workspace and source cache key,
+invalidation and sign-out handling still apply. A failed local byte read falls
+back to the API. Upload percentages measure browser request progress only.
+
+### Optional direct transfer and secondary search
+
+Migration 20261220_0006 adds upload_tickets and enrichment_jobs. The client hashes the selected bytes and requests a signed PUT into an opaque incoming key. Account-scoped reuse skips the PUT. Both paths read back the private object for validation and the usual ingestion pipeline. Migration 20261220_0007 records an opaque direct key. A new PDF needs one metered storage read for verification and parsing. After verification the database adopts the conditional-create object without a second PUT. A ticket row lock serializes adoption with cleanup. Duplicate uploads use the existing object and cleanup discards the redundant one. Legacy tickets still use the copy path. Small files use multipart. A failed PUT may fall back to multipart, consuming another upload attempt. Expired reservations survive workspace deletion so cleanup can remove abandoned objects.
+
+The same transaction that marks a private source ready schedules enrichment. Each active worker leases up to 16 chunks per batch, deduplicates identical texts within the batch and saves vectors independently of the primary index. An expired 90-second lease allows another worker to resume. Scale-to-zero pauses progress until a replica starts. Deletes cascade. After eight consecutive failures the job stays incomplete with a null due date for operator review. Existing sources are not automatically backfilled.
+
+Q&A only uses the secondary column when all selected ready sources have completed their current attempt. A failed query embedding or 1.5-second timeout falls back to primary retrieval. The enriched path uses the Gemini evidence threshold and can skip passage selection on confident hits. Answer verification stays enabled in review modes. Curriculum Audit continues using the primary index to avoid an external request per topic.
+
+Hosted static jobs of 1–512 chunks compute the local vectors before a single fenced insert. PostgreSQL receives float4 arrays via asyncpg and casts to vector(768). Larger jobs and remote embedding retain incremental persistence. The final missing-vector check still gates ready. Per-source extraction metadata records durations without document text. A signed-in poll can wait up to 1.25 seconds on local completion events scoped to its owner and workspace. It never holds a database connection while waiting.

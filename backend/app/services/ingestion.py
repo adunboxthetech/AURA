@@ -4,7 +4,11 @@ import asyncio
 import hashlib
 import io
 import logging
+import math
+import weakref
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
+from time import perf_counter
 from typing import Protocol
 from uuid import UUID
 
@@ -12,6 +16,7 @@ from fastapi import BackgroundTasks, UploadFile
 
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.core.performance import QueryStats, current_stats
 from app.db.models import DocType, SourceStatus
 from app.documents.chunker import chunk_extracted_pages
 from app.documents.ocr import OcrEngine
@@ -24,8 +29,10 @@ from app.documents.pdf_extractor import (
     preflight_pdf_bytes,
     run_in_pymupdf_thread,
 )
+from app.embeddings.indexer import EmbeddingChunkIndexer
 from app.embeddings.protocol import EmbeddingProviderError
-from app.repositories.protocols import Phase1Store, SourceAbortedError, SourceRecord
+from app.repositories.protocols import ChunkRecord, Phase1Store, SourceAbortedError, SourceRecord
+from app.services.transfers import VerifiedUpload
 from app.storage.budget import reserve_pdf_read
 from app.storage.protocol import ObjectStorage
 
@@ -35,10 +42,15 @@ _STREAM_CHUNK_BYTES = 64 * 1024
 _ALLOWED_PDF_MIME_TYPES = frozenset({"", "application/pdf", "application/x-pdf", "application/octet-stream"})
 
 
+@dataclass
+class _Upload:
+    data: bytes | None
+
+
 class ChunkIndexer(Protocol):
     """Indexes persisted chunks before ingestion marks a source ready."""
 
-    async def index_source(self, source_id: UUID, *, expected_attempt: int) -> None: ...
+    async def index_chunks(self, source: SourceRecord, chunks: list[ChunkRecord]) -> None: ...
 
 
 def _sanitize_upload_filename(raw_name: str | None) -> str:
@@ -67,7 +79,38 @@ class IngestionService:
         self._settings = settings
         self._ocr_engine = ocr_engine
         self._ocr_semaphore = ocr_semaphore
-        self._chunk_indexer: ChunkIndexer = chunk_indexer
+        self._chunk_indexer = chunk_indexer
+        # The queued task owns the bytes. If discarded, its slot becomes reusable.
+        self._handoff: weakref.ReferenceType[_Upload] | None = None
+
+        self._jobs: dict[tuple[str, UUID], set[asyncio.Event]] = {}
+
+    async def wait_for_change(self, owner: str, workspace: UUID):
+        # Wake all listeners on the first local completion. Remote workers and
+        # restarts fall through to a regular authoritative database read.
+        events = self._jobs.get((owner, workspace))
+        if not events:
+            return
+        tasks = [asyncio.create_task(event.wait()) for event in events]
+        try:
+            await asyncio.wait(tasks, timeout=1.25, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _tracked_job(self, source: SourceRecord, upload: _Upload | None = None):
+        key = (source.owner_id, source.workspace_id)
+        event = asyncio.Event()
+        active = self._jobs.setdefault(key, set())
+        active.add(event)
+        try:
+            await self.process_source_ingestion(source.id, expected_attempt=source.ingestion_attempt, upload=upload)
+        finally:
+            event.set()
+            active.discard(event)
+            if not active:
+                self._jobs.pop(key, None)
 
     async def upload_source(
         self,
@@ -78,9 +121,7 @@ class IngestionService:
         doc_type: DocType,
         background_tasks: BackgroundTasks,
     ) -> SourceRecord:
-        workspace = await self._store.get_workspace(
-            workspace_id, owner_id, allow_demo=True
-        )
+        workspace = await self._store.get_workspace(workspace_id, owner_id, allow_demo=True)
         if workspace is None:
             raise AppError(
                 status_code=404,
@@ -110,38 +151,48 @@ class IngestionService:
                 message="Uploaded file content type must be application/pdf.",
             )
 
-        # Stream into a bounded in-memory buffer while hashing incrementally (no local disk writes)
-        max_upload_bytes = self._settings.max_upload_mb * 1024 * 1024
-        hasher = hashlib.sha256()
-        buffer = io.BytesIO()
-        total_bytes = 0
-
-        try:
-            while True:
-                chunk = await upload_file.read(_STREAM_CHUNK_BYTES)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > max_upload_bytes:
-                    raise AppError(
-                        status_code=413,
-                        code="FILE_TOO_LARGE",
-                        message=f"Uploaded PDF exceeds the {self._settings.max_upload_mb} MB limit.",
-                    )
-                hasher.update(chunk)
-                buffer.write(chunk)
-        finally:
+        direct_key = None
+        if isinstance(upload_file, VerifiedUpload):
+            pdf_bytes = upload_file.data
+            total_bytes = len(pdf_bytes)
+            sha256 = upload_file.digest
+            direct_key = upload_file.direct_key
             await upload_file.close()
+            if total_bytes > self._settings.max_upload_mb * 1024**2:
+                raise AppError(status_code=413,code="FILE_TOO_LARGE",message="PDF is too large.")
+        else:
+            # Stream into a bounded in-memory buffer while hashing incrementally (no local disk writes)
+            max_upload_bytes = self._settings.max_upload_mb * 1024 * 1024
+            hasher = hashlib.sha256()
+            buffer = io.BytesIO()
+            total_bytes = 0
 
-        if total_bytes == 0:
-            raise AppError(
-                status_code=422,
-                code="INVALID_FILE_TYPE",
-                message="Uploaded PDF file is empty.",
-            )
+            try:
+                while True:
+                    chunk = await upload_file.read(_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_upload_bytes:
+                        raise AppError(
+                            status_code=413,
+                            code="FILE_TOO_LARGE",
+                            message=f"Uploaded PDF exceeds the {self._settings.max_upload_mb} MB limit.",
+                        )
+                    hasher.update(chunk)
+                    buffer.write(chunk)
+            finally:
+                await upload_file.close()
 
-        pdf_bytes = buffer.getvalue()
-        sha256 = hasher.hexdigest()
+            if total_bytes == 0:
+                raise AppError(
+                    status_code=422,
+                    code="INVALID_FILE_TYPE",
+                    message="Uploaded PDF file is empty.",
+                )
+
+            pdf_bytes = buffer.getvalue()
+            sha256 = hasher.hexdigest()
 
         try:
             await run_in_pymupdf_thread(
@@ -166,7 +217,7 @@ class IngestionService:
             ) from exc
 
         # Enforce per-user logical source & storage quotas across ALL owned workspaces
-        quota = await self._store.get_user_quota_usage(owner_id)
+        quota, db_usage = await self._store.upload_preflight(owner_id)
         if quota.active_sources >= self._settings.max_user_sources:
             raise AppError(
                 status_code=422,
@@ -188,7 +239,7 @@ class IngestionService:
 
         # Enforce global DB circuit breaker
         max_global_db_bytes = self._settings.max_global_db_usage_mb * 1024 * 1024
-        if await self._store.get_global_db_usage_bytes() >= max_global_db_bytes:
+        if db_usage >= max_global_db_bytes:
             raise AppError(
                 status_code=503,
                 code="GLOBAL_DB_LIMIT_REACHED",
@@ -196,7 +247,7 @@ class IngestionService:
                 retryable=True,
             )
 
-        object_key = f"objects/{sha256[:2]}/{sha256}.pdf"
+        object_key = direct_key or f"objects/{sha256[:2]}/{sha256}.pdf"
         acquired = await self._store.acquire_or_create_stored_object(
             sha256=sha256,
             size_bytes=total_bytes,
@@ -218,11 +269,12 @@ class IngestionService:
 
             put_succeeded = False
             try:
-                await self._object_storage.put_object(
-                    object_key,
-                    pdf_bytes,
-                    content_type="application/pdf",
-                )
+                if direct_key is None:
+                    await self._object_storage.put_object(
+                        object_key,
+                        pdf_bytes,
+                        content_type="application/pdf",
+                    )
                 put_succeeded = True
                 source = await self._store.mark_stored_object_ready_and_create_source(
                     stored_object_id=acquired.stored_object.id,
@@ -268,18 +320,37 @@ class IngestionService:
         # Note: FastAPI BackgroundTasks are in-process and not a durable job queue.
         # Reliability is provided by idempotent chunk writes, heartbeat updates,
         # the stale-job watchdog, and startup reconciliation.
+        upload = None
+        if self._handoff is None or self._handoff() is None:
+            upload = _Upload(pdf_bytes)
+            self._handoff = weakref.ref(upload)
         background_tasks.add_task(
-            self.process_source_ingestion, source.id, expected_attempt=source.ingestion_attempt
+            self._tracked_job, source, upload,
         )
         return source
 
-    async def process_source_ingestion(self, source_id: UUID, *, expected_attempt: int) -> None:
+    async def process_source_ingestion(
+        self, source_id: UUID, *, expected_attempt: int, upload: _Upload | None = None,
+    ) -> None:
+        stats = QueryStats()
+        token = current_stats.set(stats)
+        started = perf_counter()
         try:
-            await self._process_source_ingestion(source_id, expected_attempt)
+            await self._process_source_ingestion(source_id, expected_attempt, upload)
         except SourceAbortedError:
             return
+        finally:
+            if upload is not None:
+                upload.data = None
+                if self._handoff is not None and self._handoff() is upload:
+                    self._handoff = None
+            current_stats.reset(token)
+            logger.info("job_ms=%.1f sql_count=%d sql_ms=%.1f",
+                        (perf_counter() - started) * 1000, stats.count, stats.seconds * 1000)
 
-    async def _process_source_ingestion(self, source_id: UUID, expected_attempt: int) -> None:
+    async def _process_source_ingestion(
+        self, source_id: UUID, expected_attempt: int, upload: _Upload | None,
+    ) -> None:
         stage = SourceStatus.PARSING
         source = await self._store.update_source_progress(
             source_id,
@@ -292,16 +363,28 @@ class IngestionService:
         scope = (source_id, source.workspace_id, source.owner_id)
 
         try:
-            await reserve_pdf_read(self._store, self._settings, source.size_bytes)
-            stream = await self._object_storage.get_object_range(source.object_key)
-            buf = bytearray()
-            async for chunk in stream.body:
-                buf.extend(chunk)
-            pdf_bytes = bytes(buf)
+            if upload is not None and upload.data is not None:
+                pdf_bytes = upload.data
+                upload.data = None
+            else:
+                await reserve_pdf_read(self._store, self._settings, source.size_bytes)
+                stream = await self._object_storage.get_object_range(source.object_key)
+                buf = bytearray()
+                async for chunk in stream.body:
+                    buf.extend(chunk)
+                pdf_bytes = bytes(buf)
+                del buf
+
+            last_page = last_ocr = 0
+            last_flush = perf_counter()
 
             async def _on_page_done(
                 processed: int, total: int, embedded: int, ocr: int
             ) -> None:
+                nonlocal last_page, last_ocr, last_flush
+                if (processed not in (1, total) and ocr == last_ocr
+                        and processed - last_page < 50 and perf_counter() - last_flush < 1):
+                    return
                 await self._store.update_source_progress(
                     source_id,
                     expected_attempt=expected_attempt,
@@ -310,7 +393,9 @@ class IngestionService:
                     processed_pages=processed,
                     extraction_summary={"embedded_pages": embedded, "ocr_pages": ocr},
                 )
+                last_page, last_ocr, last_flush = processed, ocr, perf_counter()
 
+            parsing = perf_counter()
             extracted = await extract_pdf_pages(
                 pdf_bytes,
                 settings=self._settings,
@@ -318,13 +403,27 @@ class IngestionService:
                 ocr_semaphore=self._ocr_semaphore,
                 on_page_done=_on_page_done,
             )
-            await self._store.replace_source_chunks(
+            del pdf_bytes
+            if upload is not None:
+                self._handoff = None
+            parsed = perf_counter()
+            logger.info("parse_ms=%.1f pages=%d ocr=%d", (parsed - parsing) * 1000,
+                        extracted.total_pages, extracted.ocr_pages)
+            drafts = await asyncio.to_thread(chunk_extracted_pages, extracted.pages)
+            split = perf_counter()
+            fused = isinstance(self._chunk_indexer, EmbeddingChunkIndexer) and self._chunk_indexer.can_inline(len(drafts))
+            if fused:
+                vectors = await self._chunk_indexer.local_vectors([c.text for c in drafts])
+                drafts = [replace(c, embedding=v) for c,v in zip(drafts, vectors, strict=True)]
+            embedded = perf_counter()
+            chunks = await self._store.replace_source_chunks(
                 *scope,
-                chunks=chunk_extracted_pages(extracted.pages),
+                chunks=drafts,
                 expected_attempt=expected_attempt,
                 expected_status=stage,
             )
-            await self._store.update_source_progress(
+            written = perf_counter()
+            indexing_source = await self._store.update_source_progress(
                 source_id,
                 expected_attempt=expected_attempt,
                 expected_status=stage,
@@ -337,7 +436,10 @@ class IngestionService:
                 },
             )
             stage = SourceStatus.INDEXING
-            await self._chunk_indexer.index_source(source_id, expected_attempt=expected_attempt)
+            indexing = perf_counter()
+            if not fused:
+                await self._chunk_indexer.index_chunks(indexing_source, chunks)
+            logger.info("index_ms=%.1f", (perf_counter() - indexing) * 1000)
             if await self._store.count_unembedded_chunks(*scope):
                 raise EmbeddingProviderError("Some chunks are missing valid embeddings.")
             await self._store.update_source_progress(
@@ -345,6 +447,16 @@ class IngestionService:
                 expected_attempt=expected_attempt,
                 expected_status=stage,
                 status=SourceStatus.READY,
+                extraction_summary={
+                    "embedded_pages": extracted.embedded_pages, "ocr_pages": extracted.ocr_pages,
+                    "timings_ms": {
+                        "parse": round((parsed-parsing)*1000,1),
+                        "chunk": round((split-parsed)*1000,1),
+                        "embed": round((embedded-split)*1000,1),
+                        "write": round((written-embedded)*1000,1),
+                        "index": round((perf_counter()-indexing)*1000,1),
+                    },
+                },
                 clear_error=True,
                 retryable=False,
                 touch_heartbeat=False,
@@ -359,6 +471,16 @@ class IngestionService:
         except EmbeddingProviderError as exc:
             code = "EMBEDDING_PROVIDER_FAILED"
             message = "Document indexing failed while generating embeddings."
+            if exc.status_code == 429:
+                message = "Indexing is rate limited. Your PDF is saved. Retry later."
+                if exc.retry_after_seconds:
+                    minutes = max(1, math.ceil(exc.retry_after_seconds / 60))
+                    message = (
+                        f"Your PDF is saved. Indexing is rate limited. "
+                        f"Retry in about {minutes} minute{'s' if minutes != 1 else ''}."
+                    )
+            logger.warning("embedding_failure status=%s retryable=%s",
+                           exc.status_code, exc.retryable)
             retryable = exc.retryable
         except (InvalidPdfError, PdfPageLimitExceededError, OcrPageLimitExceededError) as exc:
             await self._store.delete_source_chunks(
@@ -433,7 +555,7 @@ class IngestionService:
                 message="Source was not found.",
             )
         background_tasks.add_task(
-            self.process_source_ingestion, source.id, expected_attempt=source.ingestion_attempt
+            self._tracked_job, source
         )
         return source
 

@@ -95,11 +95,20 @@ def build_grounded_messages(
     chunks: Sequence[FusedChunk],
     max_history_turns: int = MAX_HISTORY_TURNS,
     max_context_tokens: int = MAX_CONTEXT_TOKENS,
+    excerpts: list[str] | None = None,
+    concise_retry: bool = False,
 ) -> tuple[list[LLMMessage], list[FusedChunk]]:
     # Prior assistant messages are excluded so deselected PDFs or web results never leak into prompts.
     _ = (history, max_history_turns)
-    system_msg = LLMMessage("system", _SYSTEM)
-    overhead = REQUEST_FRAMING_TOKENS + 2 * MESSAGE_FRAMING_TOKENS + estimate_tokens(_SYSTEM)
+    instructions = _SYSTEM
+    if concise_retry:
+        instructions += (
+            " Provide only one or two short sentences directly answering the question."
+            " Use the exact terminology of the strongest passage. End each sentence with"
+            " its supporting [index]. Omit examples, extra context and unsupported details."
+        )
+    system_msg = LLMMessage("system", instructions)
+    overhead = REQUEST_FRAMING_TOKENS + 2 * MESSAGE_FRAMING_TOKENS + estimate_tokens(instructions)
     remaining_total = max_context_tokens - overhead - estimate_tokens("<question></question>")
     if remaining_total <= 0:
         return [], []
@@ -136,5 +145,7 @@ def build_grounded_messages(
             break
         prompt = candidate_prompt
         included.append(chunk)
+        if excerpts is not None:
+            excerpts.append(text)
 
     return [system_msg, LLMMessage("user", prompt)], included

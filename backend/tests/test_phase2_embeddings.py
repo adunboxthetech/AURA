@@ -244,7 +244,7 @@ async def _stage_ingestion(app):
 async def test_ingestion_persists_batches_and_reports_provider_failure(
     offline_settings: Settings, fail: bool
 ) -> None:
-    settings = offline_settings.model_copy(update={"embedding_batch_size": 2})
+    settings = offline_settings.model_copy(update={"embedding_batch_size": 2, "embedding_concurrency": 1})
     observed = []
     sleep = AsyncMock()
 

@@ -163,3 +163,232 @@ async def test_final_source_quota_rechecked_at_commit(postgres_connection):
     with pytest.raises(AppError) as error:
         await _add_source(store, second, "Second.pdf")
     assert error.value.code == "USER_SOURCE_QUOTA_EXCEEDED"
+
+
+async def test_source_reads_one_query_and_owner_scoped(postgres_connection):
+    from sqlalchemy import event
+
+    connection, sessions = postgres_connection
+    store = PostgresPhase1Store(sessions)
+    ws = await store.create_workspace("owner", "Sources")
+    assert await store.list_accessible_sources(ws.id, "owner") == []
+    source = await _add_source(store, ws, "test.pdf")
+    assert await store.list_accessible_sources(ws.id, None) is None
+    assert await store.list_accessible_sources(ws.id, "other") is None
+    assert await store.get_source(ws.id, source, "other") is None
+    assert await store.get_workspace(ws.id, "other") is None
+    queries = []
+
+    @event.listens_for(connection.sync_connection, "before_cursor_execute")
+    def record(conn, cursor, statement, *args):
+        if statement.startswith("SELECT"):
+            queries.append(statement)
+
+    assert (await store.get_workspace(ws.id, "owner")).storage_used_bytes == 100
+    assert (await store.get_source(ws.id, source, "owner")).filename == "test.pdf"
+    assert [s.id for s in await store.list_accessible_sources(ws.id, "owner")] == [source]
+    assert len(queries) == 3
+
+
+async def test_database_requires_matching_model(postgres_connection, offline_settings):
+    from app.embeddings.factory import check_embedding_model
+    from app.embeddings.hosted_static import MODEL_ID
+
+    conn, _ = postgres_connection
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    @asynccontextmanager
+    async def connect():
+        yield conn
+
+    engine = SimpleNamespace(connect=connect)
+    static = offline_settings.model_copy(
+        update={"embedding_provider": "hosted_static", "embedding_model": MODEL_ID}
+    )
+    await check_embedding_model(engine, offline_settings)
+    with pytest.raises(RuntimeError):
+        await check_embedding_model(engine, static)
+    await conn.exec_driver_sql("CREATE SCHEMA aura_embedding")
+    await conn.exec_driver_sql(f"COMMENT ON SCHEMA aura_embedding IS '{MODEL_ID}'")
+    await check_embedding_model(engine, static)
+    with pytest.raises(RuntimeError):
+        await check_embedding_model(engine, offline_settings)
+
+
+async def test_restart_and_direct_upload(postgres_connection, offline_settings):
+    from contextlib import asynccontextmanager
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from app.core.errors import AppError
+    from app.embeddings.protocol import EmbeddingProviderError
+    from app.services.enrichment import Enrichment
+    from app.services.transfers import prepare, receive
+    from app.storage.memory import InMemoryObjectStorage
+
+    conn, sessions = postgres_connection
+
+    class Engine:
+        @asynccontextmanager
+        async def begin(self):
+            async with conn.begin_nested():
+                yield conn
+
+        connect = begin
+
+    class Provider:
+        fail = True
+
+        async def embed_texts(self, texts, **kwargs):
+            if self.fail:
+                self.fail = False
+                raise EmbeddingProviderError("Quota", retry_after_seconds=120)
+            return [QUERY_VECTOR] * len(texts)
+
+    store = PostgresPhase1Store(sessions, enrichment=True)
+    ws = await store.create_workspace("one", "test")
+    source = await _add_source(
+        store, ws, "a.pdf", texts=["chunk"] * 17, vectors=[QUERY_VECTOR] * 17
+    )
+    provider = Provider()
+    engine = Engine()
+    job = Enrichment(engine, provider)
+    assert await job.batch()
+    assert await conn.scalar(text("SELECT failures FROM enrichment_jobs")) == 1
+    assert not await job.batch()
+    await conn.execute(text("UPDATE enrichment_jobs SET due=now()"))
+    assert await job.batch()
+    assert await job.query(ws.id, "one", [source], "q") is None
+    assert await Enrichment(engine, provider).batch()
+    assert await job.query(ws.id, "two", [source], "q") is None
+    assert await job.query(ws.id, "one", [source, uuid4()], "q") is None
+    assert await job.query(ws.id, "one", [source], "q") == QUERY_VECTOR
+    assert await store.search_dense_chunks(
+        ws.id, "one", QUERY_VECTOR, source_ids=[source], limit=1, enriched=True
+    )
+    provider.fail = True
+    assert await job.query(ws.id, "one", [source], "q") is None
+
+    class Storage(InMemoryObjectStorage):
+        def sign_upload(self, key, size):
+            return key
+
+    state = SimpleNamespace(
+        db_engine=engine,
+        phase1_store=store,
+        object_storage=Storage(),
+        settings=offline_settings.model_copy(update={"direct_upload_enabled": True}),
+    )
+    data = b"test"
+    for case in ["ok", "digest", "expired"]:
+        plan = await prepare(state, ws.id, "one", 4, sha256(data).hexdigest())
+        await state.object_storage.put_object(plan["url"], data if case != "digest" else b"fake")
+        with pytest.raises(AppError):
+            await receive(state, ws.id, "two", plan["ticket"], "a.pdf")
+        if case == "expired":
+            await conn.execute(text("UPDATE upload_tickets SET expires=now()"))
+        if case == "ok":
+            assert (
+                await (await receive(state, ws.id, "one", plan["ticket"], "a.pdf")).read() == data
+            )
+        with pytest.raises(AppError):
+            await receive(state, ws.id, "one", plan["ticket"], "a.pdf")
+
+    class TimeoutProvider:
+        async def embed_texts(self, texts, **kwargs):
+            raise TimeoutError
+
+    assert await Enrichment(engine, TimeoutProvider()).query(ws.id, "one", [source], "q") is None
+    original = await conn.scalar(
+        text(
+            "SELECT sha256 FROM stored_objects WHERE id=(SELECT stored_object_id FROM source_documents WHERE id=:id)"
+        ),
+        {"id": source},
+    )
+    other = await store.create_workspace("two", "other")
+    own = await prepare(state, ws.id, "one", 100, original)
+    unrelated = await prepare(state, other.id, "two", 100, original)
+    assert own["url"] is None
+    assert unrelated["url"] is not None
+    with pytest.raises(AppError):
+        await receive(state, other.id, "one", own["ticket"], "a.pdf")
+    await conn.execute(text("DELETE FROM source_documents WHERE id=:id"), {"id": source})
+    assert (
+        await conn.scalar(
+            text("SELECT count(*) FROM enrichment_jobs WHERE source_id=:id"), {"id": source}
+        )
+        == 0
+    )
+    with pytest.raises(AppError):
+        await receive(state, ws.id, "one", own["ticket"], "a.pdf")
+
+    from asyncio import Semaphore
+
+    from fastapi import BackgroundTasks
+
+    from app.services.ingestion import IngestionService
+    from app.services.transfers import sweep_once
+    from tests.test_phase1_quotas_and_dedup import _valid_pdf
+
+    content = _valid_pdf()
+    digest = sha256(content).hexdigest()
+    first = await prepare(state, ws.id, "one", len(content), digest)
+    duplicate = await prepare(state, other.id, "two", len(content), digest)
+    storage = state.object_storage
+    service = IngestionService(
+        store=store,
+        object_storage=storage,
+        settings=state.settings,
+        ocr_engine=None,
+        ocr_semaphore=Semaphore(),
+        chunk_indexer=None,
+    )
+    for plan, space in [(first, ws), (duplicate, other)]:
+        await storage.put_object(plan["url"], content)
+        verified = await receive(state, space.id, space.owner_id, plan["ticket"], "file.pdf")
+        record = await service.upload_source(
+            workspace_id=space.id,
+            owner_id=space.owner_id,
+            upload_file=verified,
+            doc_type="notes",
+            background_tasks=BackgroundTasks(),
+        )
+        assert record.object_key == first["url"]
+    assert storage.put_calls == 5
+    await conn.execute(text("UPDATE upload_tickets SET expires=now()-interval '10 minutes'"))
+    await sweep_once(engine, storage)
+    assert await storage.head_object(first["url"])
+    assert not await storage.head_object(duplicate["url"])
+    assert await conn.scalar(text("SELECT count(*) FROM upload_tickets")) == 0
+    with pytest.raises(AppError):
+        await store.acquire_or_create_stored_object(
+            sha256=digest, size_bytes=len(content), object_key=duplicate["url"]
+        )
+
+    import gzip
+
+    from app.services.transfers import unpack
+
+    raw = b"%PDF-" + b"z" * (2**20)
+    zipped = gzip.compress(raw)
+    with pytest.raises(AppError):
+        unpack(zipped, len(raw) - 1)
+    with pytest.raises(AppError):
+        unpack(zipped + b"extra", len(raw))
+    for payload, count in [(zipped, 1), (raw, 2)]:
+        plan = await prepare(
+            state, ws.id, "one", len(raw), sha256(raw).hexdigest(), len(payload), count
+        )
+        width = (len(payload) + count - 1) // count
+        for i, path in enumerate(plan["urls"]):
+            await storage.put_object(path, payload[i * width : (i + 1) * width])
+        upload = await receive(state, ws.id, "one", plan["ticket"], "file.pdf")
+        assert upload.data == raw and upload.direct_key is None
+        await conn.execute(text("UPDATE upload_tickets SET expires=now()-interval '10 minutes'"))
+        await sweep_once(engine, storage)
+        for path in plan["urls"]:
+            assert not await storage.head_object(path)
+    await conn.execute(text("UPDATE pdf_transfer_usage SET reserved_bytes=99999999999"))
+    assert await prepare(state, ws.id, "one", len(raw), sha256(raw).hexdigest()) is None

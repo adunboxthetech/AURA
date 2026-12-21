@@ -1,3 +1,4 @@
+import { pending, runJob, type Job } from '../api/resume';
 import {
   Suspense,
   lazy,
@@ -38,9 +39,12 @@ import { SourcesPanel } from '../components/SourcesPanel';
 import { SpacesHome } from '../components/SpacesHome';
 import { Squircle } from '../components/Squircle';
 import { TopBar } from '../components/TopBar';
+import { isProcessing, startSourcePolling } from '../utils/sourcePolling';
 import { warmAllStudioArtworks } from '../utils/subjectArtwork';
 import { getGeneratedDemoPdfs } from '../utils/samplePdfs';
 import {
+  adoptLocalPreview,
+  loadCachedPdfDocument,
   invalidateCachedPdfDocument,
   invalidateWorkspacePdfs,
   prewarmPdfSource,
@@ -140,10 +144,23 @@ export function WorkspacePage() {
 
   /* Sources */
   const [sources, setSources] = useState<SourceDocument[]>([]);
+  const sourceRevision = useRef(0);
+  const workspaceGeneration = useRef(0);
+  const pollBudget = useRef(0);
+  const [pollRevision, restartPolling] = useState(0);
+  function sourceChanged() {
+    restartPolling(++sourceRevision.current);
+  }
   /** null means all ready sources are active; string[] is an explicit subset (may be empty) */
   const [selectedSourceIds, setSelectedSourceIds] = useState<string[] | null>(null);
 
   /* PDF Viewer */
+  const [previews, setPreviews] = useState<Array<{
+    id: string; filename: string; file: File; progress: string; workspace: string;
+  }>>([]);
+  const [uploadError, setUploadError] = useState('');
+  const localPreviews = previews.filter(p => p.workspace === activeWorkspaceId);
+  const viewerSources = [...localPreviews, ...sources.filter(s => s.workspace_id === activeWorkspaceId)];
   const [viewerSourceId, setViewerSourceId] = useState<string | null>(null);
   const [viewerPage, setViewerPage] = useState<number>(1);
   const [activeCitation, setActiveCitation] = useState<ActiveCitationTarget | null>(
@@ -247,6 +264,10 @@ export function WorkspacePage() {
 
   /* Load workspace sources and conversations when active workspace changes */
   useEffect(() => {
+    workspaceGeneration.current++;
+    setPreviews([]);
+    setUploadError('');
+    const initialRevision = ++sourceRevision.current;
     if (!activeWorkspaceId) return;
     let active = true;
 
@@ -269,14 +290,19 @@ export function WorkspacePage() {
         const { items: srcList } = await apiClient.listSources(activeWorkspaceId);
         if (!active) return;
 
-        setSources(srcList);
+        if (initialRevision === sourceRevision.current) {
+          setSources(srcList);
+        } else {
+          // Preserve newly created sources if the initial list was still in flight.
+          setSources(prev => [...prev, ...srcList.filter(s => !prev.some(p => p.id === s.id))]);
+        }
         // Default PDF viewer to notes or first available source
         const preferredPdf =
           srcList.find((s) => s.doc_type === 'notes' && s.status === 'ready') ??
           srcList.find((s) => s.status === 'ready') ??
           srcList[0] ??
           null;
-        setViewerSourceId(preferredPdf?.id ?? null);
+        if (initialRevision === sourceRevision.current) setViewerSourceId(id => id ?? preferredPdf?.id ?? null);
 
         // Eagerly spin up PDF.js worker + parse + render Page 1 while user is still on SpacesHome
         if (apiClient.isOfflineDemo && preferredPdf?.status === 'ready') {
@@ -322,46 +348,29 @@ export function WorkspacePage() {
   }, [apiClient, activeWorkspaceId]);
 
   /* Poll sources while any source is ingesting or deleting */
-  const hasTransientSource = sources.some(
-    (s) =>
-      s.status === 'pending' ||
-      s.status === 'parsing' ||
-      s.status === 'indexing' ||
-      s.status === 'deleting',
-  );
-
+  const hasTransientSource = sources.some(isProcessing);
   useEffect(() => {
     if (!activeWorkspaceId || !hasTransientSource) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const delay = apiClient.isOfflineDemo ? 400 : 5_000;
-    const poll = async () => {
-      try {
-        const { items } = await apiClient.listSources(activeWorkspaceId);
-        if (!active) return;
-        if (!items.some(s => ['pending', 'parsing', 'indexing', 'deleting'].includes(s.status))) {
-          if (activeWorkspaceId !== DEMO_WORKSPACE_ID) {
-            const wsList = await apiClient.listWorkspaces();
-            if (active) {
-              setOwnedWorkspaces(wsList.items);
-            }
-          }
-          if (active) setSources(items);
-          return;
-        }
+    const revision = sourceRevision.current;
+    return startSourcePolling({
+      offline: apiClient.isOfflineDemo,
+      budget: pollBudget,
+      read: async () => (await apiClient.listSources(activeWorkspaceId, true)).items,
+      retryAfter: error => error instanceof ApiClientError ? error.retryAfterSeconds : undefined,
+      publish(items, finished) {
+        if (sourceRevision.current !== revision) return;
         setSources(items);
-        timer = setTimeout(poll, delay);
-      } catch (error) {
-        const retry = error instanceof ApiClientError ? error.retryAfterSeconds : undefined;
-        if (active) timer = setTimeout(poll, Math.max(delay, (retry ?? 10) * 1000));
-      }
-    };
-    timer = setTimeout(poll, delay);
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [apiClient, activeWorkspaceId, hasTransientSource]);
+        if (!finished || activeWorkspaceId === DEMO_WORKSPACE_ID) return;
+        // Publish readiness before the secondary quota refresh, even if it fails.
+        void apiClient.listWorkspaces().then(({ items: spaces }) => {
+          if (sourceRevision.current !== revision) return;
+          const updated = spaces.find(space => space.id === activeWorkspaceId);
+          if (updated) setOwnedWorkspaces(prev =>
+            prev.map(space => space.id === updated.id ? updated : space));
+        }).catch(() => { /* A later refresh reconciles space totals. */ });
+      },
+    });
+  }, [apiClient, activeWorkspaceId, hasTransientSource, pollRevision]);
 
   useEffect(() => {
     const request = ++auditRequestRef.current;
@@ -544,10 +553,14 @@ export function WorkspacePage() {
     ],
   );
 
+  const accountEpoch = useRef(0);
   const handleSignOut = useCallback(async () => {
     setSignOutError(null);
     try {
       await apiClient.signOut();
+      accountEpoch.current++;
+      if (user) await pending(user.id, undefined, true).catch(() => {});
+      setUploadError('');
       clearPdfCache();
       setMessages([]);
       if (activeWorkspaceId !== demoWorkspace?.id) setSources([]);
@@ -567,11 +580,12 @@ export function WorkspacePage() {
           : 'Could not complete sign-out with Neon Auth. Please try again.',
       );
     }
-  }, [activeWorkspaceId, apiClient, demoWorkspace]);
+  }, [activeWorkspaceId, apiClient, demoWorkspace, user]);
 
   const handleDeleteWorkspace = useCallback(
     async (workspaceId: string) => {
       await apiClient.deleteWorkspace(workspaceId);
+      if (user) await pending(user.id, workspaceId, true).catch(() => {});
       invalidateWorkspacePdfs(workspaceId);
       setOwnedWorkspaces((prev) => {
         const nextOwned = prev.filter((w) => w.id !== workspaceId);
@@ -581,7 +595,7 @@ export function WorkspacePage() {
         return nextOwned;
       });
     },
-    [activeWorkspaceId, apiClient, demoWorkspace],
+    [activeWorkspaceId, apiClient, demoWorkspace, user],
   );
 
   /* Source Handlers */
@@ -604,20 +618,97 @@ export function WorkspacePage() {
     setSelectedSourceIds(null);
   }, []);
 
+  const prepared = useRef(new WeakMap<File, string>());
+  const prepare = useCallback((file: File) => {
+    if (!activeWorkspaceId) return () => {};
+    const id = 'local-' + crypto.randomUUID();
+    const files = prepared.current;
+    files.set(file, id);
+    void loadCachedPdfDocument(apiClient, activeWorkspaceId, id, {
+      uploadedFile: file, warmSnapshot: false,
+    }).catch(() => { /* Viewer retries after submit. */ });
+    return () => {
+      if (files.get(file) === id) {
+        files.delete(file);
+        invalidateCachedPdfDocument(activeWorkspaceId, id);
+      }
+    };
+  }, [activeWorkspaceId, apiClient]);
+
+  const runningJobs = useRef(new Set<string>());
   const handleUploadSource = useCallback(
     async (file: File, docType: DocType, options?: UploadSourceOptions) => {
       if (!activeWorkspaceId) return;
-      const created = await apiClient.uploadSource(
-        activeWorkspaceId,
-        file,
-        docType,
-        options,
-      );
-      setSources((prev) => [created, ...prev]);
-      setViewerSourceId(created.id);
-      setViewerPage(1);
-      setActiveCitation(null);
-      setUploadOnboarding(false);
+      const generation = workspaceGeneration.current;
+      const epoch = accountEpoch.current;
+      const localId = apiClient.isOfflineDemo ? null : options?.resume?.key ?? prepared.current.get(file) ?? 'local-' + crypto.randomUUID();
+      if (localId && runningJobs.current.has(localId)) return;
+      if (localId) runningJobs.current.add(localId);
+      setUploadError('');
+      const job = localId && user && import.meta.env.VITE_RESUME_HOST && activeWorkspaceId !== DEMO_WORKSPACE_ID
+        ? options?.resume ?? { key: localId, owner: user.id, workspace: activeWorkspaceId, file, docType, created: Date.now() }
+        : undefined;
+      let paused = false;
+      prepared.current.delete(file);
+      if (localId) {
+        setPreviews(prev => [...prev.filter(p => p.id !== localId), {
+          id: localId, file, filename: file.name, progress: 'Uploading', workspace: activeWorkspaceId,
+        }]);
+        setUploadModalOpen(false);
+        setUploadOnboarding(false);
+        setMobilePane('pdf');
+        setViewerSourceId(localId);
+        setViewerPage(1);
+        setActiveCitation(null);
+      }
+      let created: SourceDocument;
+      try {
+        const send = (resume?: Job) => apiClient.uploadSource(activeWorkspaceId, file, docType, localId ? {
+          ...options, resume,
+          onUploadPhase(phase, percent) {
+            if (generation !== workspaceGeneration.current) return;
+            const progress = phase === 'processing' ? 'Validating'
+              : percent === undefined ? 'Uploading' : `Uploading ${percent}%`;
+            setPreviews(prev => prev.map(p => p.id === localId ? { ...p, progress } : p));
+          },
+        } : options);
+        const result = job ? await runJob(job, !!options?.resume, () => epoch === accountEpoch.current, send, message => {
+          if (workspaceGeneration.current !== generation) return;
+          paused = message.startsWith('Sync paused');
+          setUploadError(message);
+          if (paused) setPreviews(prev => prev.map(p => p.id === localId ? { ...p, progress: 'Sync paused' } : p));
+        }) : await send();
+        if (!result || workspaceGeneration.current !== generation) return;
+        created = result;
+        if (options?.resume) setUploadError('');
+        if (localId && file.size === created.size_bytes &&
+            !adoptLocalPreview(activeWorkspaceId, localId, created.id)) {
+          void loadCachedPdfDocument(apiClient, activeWorkspaceId, created.id, {
+            uploadedFile: file,
+          }).catch(() => { /* The viewer can retry from storage. */ });
+        }
+      } catch (error) {
+        if (!localId) throw error;
+        if (generation === workspaceGeneration.current) {
+          setViewerSourceId(id => id === localId ? null : id);
+          setUploadError(file.name + ' · ' + (error instanceof Error ? error.message : 'Upload failed.'));
+        }
+        return;
+      } finally {
+        if (localId) runningJobs.current.delete(localId);
+        if (localId && !paused) {
+          invalidateCachedPdfDocument(activeWorkspaceId, localId);
+          setPreviews(prev => prev.filter(p => p.id !== localId));
+        }
+      }
+      sourceChanged();
+      setSources((prev) => [created, ...prev.filter(s => s.id !== created.id)]);
+      setViewerSourceId(id => !localId || id === localId ? created.id : id);
+      if (!localId) {
+        setViewerPage(1);
+        setActiveCitation(null);
+        setUploadOnboarding(false);
+      }
       // The upload already succeeded. Reconcile totals when ingestion finishes.
       setOwnedWorkspaces((previous) => previous.map((workspace) =>
         workspace.id === activeWorkspaceId
@@ -629,13 +720,34 @@ export function WorkspacePage() {
           : workspace,
       ));
     },
-    [activeWorkspaceId, apiClient],
+    [activeWorkspaceId, apiClient, user],
   );
+
+  useEffect(() => {
+    if (!user || !activeWorkspaceId || apiClient.isOfflineDemo || !import.meta.env.VITE_RESUME_HOST ||
+        !ownedWorkspaces.some(w => w.id === activeWorkspaceId)) return;
+    let live = true;
+    const owner = user.id;
+    const workspace = activeWorkspaceId;
+    async function restore() {
+      const jobs = await pending(owner, workspace).catch(() => []);
+      for (const job of jobs) {
+        if (!live || !navigator.onLine) return;
+        if (!runningJobs.current.has(job.key)) await handleUploadSource(job.file, job.docType, { resume: job });
+      }
+    }
+    void restore();
+    window.addEventListener('online', restore);
+    return () => { live = false; window.removeEventListener('online', restore); };
+  }, [user, activeWorkspaceId, ownedWorkspaces, apiClient, handleUploadSource]);
 
   const handleRetrySource = useCallback(
     async (sourceId: string) => {
       if (!activeWorkspaceId) return;
+      const generation = workspaceGeneration.current;
       const updated = await apiClient.retrySource(activeWorkspaceId, sourceId);
+      if (workspaceGeneration.current !== generation) return;
+      sourceChanged();
       setSources((prev) => prev.map((s) => (s.id === sourceId ? updated : s)));
     },
     [activeWorkspaceId, apiClient],
@@ -644,7 +756,10 @@ export function WorkspacePage() {
   const handleDeleteSource = useCallback(
     async (sourceId: string) => {
       if (!activeWorkspaceId) return;
+      const generation = workspaceGeneration.current;
       await apiClient.deleteSource(activeWorkspaceId, sourceId);
+      if (workspaceGeneration.current !== generation) return;
+      sourceChanged();
       invalidateCachedPdfDocument(activeWorkspaceId, sourceId);
       setSources((prev) => {
         const next = prev.map((s) =>
@@ -1163,6 +1278,19 @@ export function WorkspacePage() {
         />
       ) : (
         <>
+          {localPreviews.map(p => (
+            <div key={p.id} className="flex items-center gap-3 px-4 py-1.5 text-xs bg-amber-50 text-amber-950 dark:bg-amber-950 dark:text-amber-100">
+              <span className="truncate">{p.filename}</span>
+              <span className="ml-auto shrink-0">{p.progress} · Local preview</span>
+            </div>
+          ))}
+          {uploadError && (
+            <div role="alert" className="flex items-center gap-3 px-4 py-2 text-xs bg-red-50 text-red-900">
+              <span className="min-w-0 break-words">{uploadError}</span>
+              <button className="ml-auto shrink-0 underline" onClick={() => { setUploadError(''); handleOpenUploadModal(); }}>Choose PDF</button>
+              <button aria-label="Dismiss upload error" onClick={() => setUploadError('')}><X size={16} /></button>
+            </div>
+          )}
           {/* Mobile / Narrow-Screen Draggable Segmented Switcher (< lg) */}
           <div className="lg:hidden shrink-0 px-3 sm:px-4 pb-2.5">
             <DraggableSegmentedControl
@@ -1391,8 +1519,9 @@ export function WorkspacePage() {
             <PdfViewerPane
               apiClient={apiClient}
               workspaceId={activeWorkspaceId}
-              sources={sources}
-              activeSourceId={viewerSourceId}
+              sources={viewerSources}
+              localFile={localPreviews.find(p => p.id === viewerSourceId)?.file}
+              activeSourceId={viewerSources.some(s => s.id === viewerSourceId) ? viewerSourceId : null}
               activePage={viewerPage}
               activeCitation={activeCitation}
               theme={theme}
@@ -1427,6 +1556,7 @@ export function WorkspacePage() {
             isOnboarding={uploadOnboarding}
             quotaUsage={quotaUsage}
             onClose={handleCloseUploadModal}
+            prepare={import.meta.env.VITE_DEVICE_SEARCH === 'true' ? prepare : undefined}
             onUpload={handleUploadSource}
           />
         </Suspense>

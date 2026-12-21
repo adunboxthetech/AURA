@@ -175,7 +175,7 @@ async def seed_demo_corpus(
 async def seed_live_demo() -> None:
     """Explicit deployment step. Never invoke paid/provider work at startup."""
     from app.db.session import create_engine_and_sessionmaker
-    from app.embeddings.google_provider import GoogleEmbeddingProvider
+    from app.embeddings.factory import check_embedding_model, live_provider
     from app.repositories.postgres import PostgresPhase1Store
     from app.storage.s3_adapter import S3CompatibleStorageAdapter
 
@@ -184,6 +184,7 @@ async def seed_live_demo() -> None:
         raise RuntimeError("Live demo seeding requires a live configuration.")
     engine, sessions = create_engine_and_sessionmaker(settings)
     try:
+        await check_embedding_model(engine, settings)
         store = PostgresPhase1Store(sessions)
         workspace = UUID(settings.demo_workspace_id)
         existing = await store.get_curriculum_audit(
@@ -193,7 +194,7 @@ async def seed_live_demo() -> None:
             return
         await seed_demo_corpus(
             store=store, object_storage=S3CompatibleStorageAdapter.from_settings(settings),
-            settings=settings, provider=GoogleEmbeddingProvider.from_settings(settings),
+            settings=settings, provider=live_provider(settings),
         )
     finally:
         await engine.dispose()

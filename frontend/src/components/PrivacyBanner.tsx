@@ -28,7 +28,7 @@ export function PrivacyBanner({ onDismiss, offline }: PrivacyBannerProps) {
           </span>{' '}
           {offline
             ? 'Offline demo. Simulated accounts, documents and answers stay in this browser. Use sample data only.'
-            : 'PDFs stay in private cloud storage. Google receives extracted text and queries for embeddings. Groq or Gemini receives your question and selected excerpts. Follow-ups can include recent questions. If enabled, web search sends a standalone query. Use only material you can share.'}
+            : 'PDFs stay in private cloud storage. Google may process extracted text and queries for search. Groq or Gemini receives your question and selected excerpts. When review is enabled, Gemini also checks the answer against cited passages. Follow-ups can include recent questions. If enabled, web search sends a standalone query. Use only material you can share.'}
         </p>
       </div>
       <button

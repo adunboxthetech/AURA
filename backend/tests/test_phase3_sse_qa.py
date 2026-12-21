@@ -628,3 +628,89 @@ async def test_tavily_web_fallback_persists_only_cited_web_attribution(owned) ->
     assert messages[-1]["web_citations_json"] == [
         {"title": "Cited Source", "url": "https://example.test/cited"}
     ]
+
+
+@pytest.mark.parametrize("supported", [True, False, "retry"])
+async def test_decision_review_before_output_and_storage(owned, supported):
+    import httpx
+
+    from app.services.decision import DecisionReview
+
+    app, client, workspace, _, source, _, _ = owned
+    calls = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        data = json.loads(body["input"])
+        assert "Private notes" not in body["input"]
+        assert "sorting" not in body["input"]
+        calls.append(data)
+        reject = not supported or (supported == "retry" and len(calls) == 2)
+        return httpx.Response(200, json={"answers": {
+            k: {"type": "noul", "noul": 0 if k == "grounded" and reject else 1}
+            for k in body["questions"]
+        }})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        class Drafts(Provider):
+            async def stream(self, messages, **kwargs):
+                self.calls += 1
+                if self.calls == 2:
+                    assert "short sentences" in str(messages)
+                    assert "rejected draft" not in str(messages)
+                yield ("More faults [1]" if supported is True or self.calls == 2
+                       else "rejected draft [1]")
+
+        router = FailoverLLMRouter(Drafts("groq", []), None)
+        qa = _mock_live_service(app, router)
+        qa._review = DecisionReview(http, "test", "gemini-decision-2")
+        app.state.qa_service = qa
+        base = f"/api/workspaces/{workspace.id}"
+        frames = _frames(await client.post(base + "/questions", json={
+            "question": _IN_SCOPE, "selected_source_ids": [str(source)]
+        }))
+        assert len(calls) == (2 if supported is True else 3) and "FIFO" in calls[1]["citations"]["1"]
+        if supported:
+            assert _payload(frames, "token")["text"] == "More faults [1]"
+            assert frames[-1][0] == "done"
+        else:
+            assert "More faults" not in str(frames)
+            assert "source excerpt" in _payload(frames, "token")["text"]
+            assert "FIFO" in _payload(frames, "token")["text"]
+            assert _payload(frames, "citations")["items"][0]["source_id"] == str(source)
+            assert frames[-1][0] == "done"
+        assert sum(name == "token" for name, _ in frames) == 1
+        assert "rejected draft" not in str(frames)
+        cid = _payload(frames, "done")["conversation_id"]
+        stored = (await client.get(f"{base}/conversations/{cid}/messages")).json()["items"]
+        assert "rejected draft" not in str(stored)
+        assert _payload(frames, "token")["text"] in stored[-1].values()
+
+
+@pytest.mark.parametrize("fail_at", ["selection", "verification"])
+async def test_throttled_review_only_displays_quoted_source(owned, fail_at):
+    import httpx
+
+    from app.services.decision import DecisionReview
+
+    app, client, workspace, _, source, _, _ = owned
+
+    def respond(request):
+        checks = json.loads(request.content)["questions"]
+        if fail_at == "selection" or "grounded" in checks:
+            return httpx.Response(429, headers={"Retry-After": "30"})
+        return httpx.Response(200, json={"answers": {
+            k: {"type": "noul", "noul": 1} for k in checks
+        }})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        qa = _mock_live_service(app, FailoverLLMRouter(Provider("groq", ["bad draft [1]"]), None))
+        qa._review = DecisionReview(http, "test", "gemini-decision-2")
+        app.state.qa_service = qa
+        response = await client.post(f"/api/workspaces/{workspace.id}/questions", json={
+            "question": _IN_SCOPE, "selected_source_ids": [str(source)]
+        })
+        events = _frames(response)
+        assert "bad draft" not in response.text
+        assert "source excerpt" in _payload(events, "token")["text"]
+        assert _payload(events, "citations")["items"][0]["source_id"] == str(source)

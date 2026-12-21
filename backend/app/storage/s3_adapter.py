@@ -209,3 +209,10 @@ class S3CompatibleStorageAdapter:
                 message="Failed to delete stored object.",
                 retryable=True,
             ) from exc
+
+    def sign_upload(self, key: str, size: int) -> str:
+        return self._client.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": self._bucket, "Key": key, "ContentLength": size, "IfNoneMatch": "*"},
+            ExpiresIn=180,
+        )

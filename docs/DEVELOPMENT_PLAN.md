@@ -71,3 +71,9 @@ Build one demonstrable phase at a time. `CONTRACTS.md` is the API/schema/config 
 ## Evaluation discipline
 
 Use Recall@K and MRR for ranked retrieval; nDCG@K only with graded labels. Use a written rubric for citation accuracy, answer faithfulness, and abstention precision/recall. Measure TTFT plus p50/p95 latency only when sample size supports stable percentiles. Compare on frozen, permitted data; record provider/model versions and dates without inventing results. Automated judges are supplementary to human review.
+
+Singapore preview experiments include direct private PDF uploads and durable Gemini enrichment. The release criterion remains end-to-end time to a searchable new file under matched conditions, with separate checks for repeat uploads, citations and abstention. See [the staging measurements](SINGAPORE_UPLOAD.md).
+
+[New PDF and local viewer measurements](SINGAPORE_P0.md) cover the two subsequent P0 changes and supersede the synthetic results for the new-file release gate.
+
+[Singapore search benchmark](SINGAPORE_SEARCH.md) records the profile, transport comparison, CLIP fix and remaining 10× release gap.

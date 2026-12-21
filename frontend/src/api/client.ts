@@ -1,3 +1,5 @@
+import { persist, reusable, type Job, type Plan } from './resume';
+import { partCount, transportBody } from './uploadTransport';
 import type {
   ApiErrorBody,
   AuditSummary,
@@ -45,7 +47,8 @@ export class ApiClientError extends Error {
 export type UploadPhase = 'uploading' | 'processing';
 
 export interface UploadSourceOptions {
-  onUploadPhase?: (phase: UploadPhase) => void;
+  resume?: Job;
+  onUploadPhase?: (phase: UploadPhase, percent?: number) => void;
   /** Optional offline demo simulation hint (ignored by live HTTP backend). */
   simulateOcrPages?: number;
   simulateFailure?: boolean;
@@ -72,7 +75,7 @@ export interface AuraApiClient {
   deleteWorkspace(workspaceId: string): Promise<void>;
 
   /* Sources */
-  listSources(workspaceId: string): Promise<{ items: SourceDocument[] }>;
+  listSources(workspaceId: string, wait?: boolean): Promise<{ items: SourceDocument[] }>;
   getSource(workspaceId: string, sourceId: string): Promise<SourceDocument>;
   uploadSource(
     workspaceId: string,
@@ -156,17 +159,25 @@ type FetchApiInit = RequestInit & {
 };
 
 // Fetch only exposes response completion. XHR also reports when the request body is sent.
-function sendUpload(url: string, headers: Headers, body: FormData, onPhase: (phase: UploadPhase) => void) {
+function sendUpload(url: string, headers: Headers, body: FormData | Blob, onPhase: NonNullable<UploadSourceOptions["onUploadPhase"]>) {
   return new Promise<Response>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    xhr.upload.onprogress = ({ lengthComputable, loaded, total }) => {
+      if (lengthComputable && total > 0) onPhase('uploading', Math.min(99, Math.floor(100 * loaded / total)));
+    };
     xhr.upload.onload = () => onPhase('processing');
-    xhr.open('POST', url);
+    const direct = !(body instanceof FormData);
+    xhr.open(direct ? 'PUT' : 'POST', url);
+    if (direct) {
+      xhr.timeout = 180000;
+      xhr.ontimeout = () => reject(new TypeError('Upload timed out.'));
+    }
     headers.forEach((value, name) => xhr.setRequestHeader(name, value));
     xhr.onerror = () => reject(new TypeError('PDF upload failed. Check your connection and try again.'));
     xhr.onabort = () => reject(new DOMException('Upload cancelled.', 'AbortError'));
     xhr.onload = () => {
       const responseHeaders = new Headers();
-      const retryAfter = xhr.getResponseHeader('Retry-After');
+      const retryAfter = direct ? null : xhr.getResponseHeader('Retry-After');
       if (retryAfter) responseHeaders.set('Retry-After', retryAfter);
       resolve(new Response(xhr.responseText || null, {
         status: xhr.status,
@@ -492,21 +503,105 @@ export class HttpAuraApiClient implements AuraApiClient {
     return this.requestJson(`/workspaces/${workspaceId}`, { method: 'DELETE' });
   }
 
-  listSources(workspaceId: string): Promise<{ items: SourceDocument[] }> {
-    return this.requestJson(`/workspaces/${workspaceId}/sources`);
+  listSources(workspaceId: string, wait?: boolean): Promise<{ items: SourceDocument[] }> {
+    return this.requestJson(`/workspaces/${workspaceId}/sources${wait ? '?wait=true' : ''}`);
   }
 
   getSource(workspaceId: string, sourceId: string): Promise<SourceDocument> {
     return this.requestJson(`/workspaces/${workspaceId}/sources/${sourceId}`);
   }
 
-  uploadSource(
+  async uploadSource(
     workspaceId: string,
     file: File,
     docType: DocType,
     options?: UploadSourceOptions,
   ): Promise<SourceDocument> {
-    return this.requestJson(`/workspaces/${workspaceId}/sources`, {
+    const root = `/workspaces/${workspaceId}/sources`;
+    const job = options?.resume;
+    const finishing = async () => {
+      if (job) {
+        job.finishing = true;
+        await persist(job);
+        checkSession();
+      }
+    };
+    const phase = options?.onUploadPhase ?? (() => {});
+    const generation = this.authGeneration;
+    const checkSession = () => {
+      if (generation !== this.authGeneration) throw new DOMException('Session changed.', 'AbortError');
+    };
+    if (import.meta.env?.VITE_DIRECT_UPLOAD === 'true' && file.size >= 256 * 1024
+        && file.size <= 40 * 1024 ** 2 && globalThis.crypto?.subtle) {
+      phase('uploading');
+      const [hash, wire] = await Promise.all([
+        file.arrayBuffer().then(bytes => crypto.subtle.digest('SHA-256', bytes)),
+        transportBody(file),
+      ]);
+      const connection = (navigator as Navigator & {connection?: {saveData?: boolean}}).connection;
+      const parts = partCount(wire.size, Number(import.meta.env?.VITE_PARALLEL_UPLOAD_MIB ?? 0), connection?.saveData);
+      const digest = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+      checkSession();
+      const previous = job && reusable(job, digest, wire.size, import.meta.env.VITE_RESUME_HOST);
+      const plan = previous ?? await this.requestJson<Plan | null>(
+        root + '/prepare', { method: 'POST', body: JSON.stringify({ size: file.size, digest, wire_size: wire.size, parts }) },
+      );
+      checkSession();
+      if (plan) {
+        if (job && !previous) {
+          job.stage = { plan, until: Date.now() + 150000, digest, size: wire.size, saved: [] };
+          await persist(job);
+          checkSession();
+        }
+        const urls = plan.urls ?? (plan.url ? [plan.url] : []);
+        let uploaded = urls.length === 0 && plan.url === null && !plan.urls;
+        if (urls.length && urls.length <= 4 && urls.every(url => new URL(url).protocol === 'https:')) {
+          // Older servers return one URL and expect the original uncompressed file.
+          const body = plan.urls ? wire : file;
+          const width = Math.ceil(body.size / urls.length);
+          const progress = urls.map(() => 0);
+          const complete = new Set<number>();
+          const results = await Promise.allSettled(urls.map(async (url, i) => {
+            if (job?.stage?.saved.includes(i)) {
+              complete.add(i);
+              return { ok: true };
+            }
+            const piece = urls.length === 1 ? body : body.slice(i * width, (i + 1) * width);
+            const result = await sendUpload(url, new Headers({ 'If-None-Match': '*' }), piece, (state, value) => {
+              if (generation !== this.authGeneration) return;
+              if (state === 'processing') complete.add(i);
+              progress[i] = piece.size * (complete.has(i) ? 100 : (value ?? 0));
+              if (complete.size === urls.length) phase('processing');
+              else phase('uploading', Math.min(99, Math.floor(progress.reduce((a, b) => a + b, 0) / body.size)));
+            });
+            if (result.ok && job?.stage) {
+              checkSession();
+              job.stage.saved.push(i);
+              await persist(job);
+            }
+            return result;
+          }));
+          checkSession();
+          if (results.some(r => r.status === 'rejected' && r.reason?.name === 'AbortError')) {
+            throw new DOMException('Upload cancelled.', 'AbortError');
+          }
+          if (job && results.some(r => r.status === 'rejected')) throw new TypeError('Transfer interrupted.');
+          uploaded = results.every(r => r.status === 'fulfilled' && r.value.ok);
+        }
+
+        if (uploaded) {
+          if (job) await finishing();
+          phase('processing');
+          // Never retry a potentially committed finish via the multipart path.
+          return this.requestJson(root + '/finish', {
+            method: 'POST',
+            body: JSON.stringify({ ticket: plan.ticket, filename: file.name, doc_type: docType }),
+          });
+        }
+      }
+    }
+    if (job) await finishing();
+    return this.requestJson(root, {
       method: 'POST',
       onUploadPhase: options?.onUploadPhase,
       bodyFactory: () => {
@@ -536,7 +631,7 @@ export class HttpAuraApiClient implements AuraApiClient {
       throw new ApiClientError(res.status, {
         code: 'FILE_FETCH_FAILED',
         message: res.status === 503 && (await res.json().catch(() => null))?.error?.code === 'PDF_TRANSFER_LIMIT_REACHED'
-          ? 'The monthly PDF transfer limit has been reached. Please retry next month.'
+          ? 'This server has reached its shared PDF transfer allowance. Your personal storage is unaffected.'
           : 'Could not load PDF file stream.',
         retryable: res.status >= 500,
         request_id: crypto.randomUUID(),

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import ssl
+from time import monotonic
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from sqlalchemy import event
+from sqlalchemy.exc import DisconnectionError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -12,6 +15,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import Settings
+from app.core.performance import observe_queries
 
 
 def normalize_asyncpg_url(database_url: str) -> tuple[str, dict[str, Any]]:
@@ -60,6 +64,24 @@ def normalize_asyncpg_url(database_url: str) -> tuple[str, dict[str, Any]]:
     return clean_url, connect_args
 
 
+def _check_idle_connection(dbapi, record, proxy) -> None:
+    # asyncpg's ordinary transactional pre-ping adds BEGIN and ROLLBACK to SELECT 1.
+    # Probe idle connections outside a transaction and never replay application writes.
+    driver = record.driver_connection
+    if driver.is_closed():
+        raise DisconnectionError("Postgres connection closed")
+    last_used = record.info.get("returned_at")
+    if last_used is not None and monotonic() - last_used >= 5:
+        try:
+            dbapi.run_async(lambda connection: connection.execute("SELECT 1", timeout=5))
+        except Exception as exc:
+            raise DisconnectionError("Idle Postgres connection unavailable") from exc
+
+
+def _mark_returned(dbapi, record) -> None:
+    record.info["returned_at"] = monotonic()
+
+
 def create_engine_and_sessionmaker(
     settings: Settings,
 ) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
@@ -69,11 +91,14 @@ def create_engine_and_sessionmaker(
     engine = create_async_engine(
         clean_url,
         connect_args=connect_args,
-        pool_pre_ping=True,
+        pool_use_lifo=True,
         hide_parameters=True,
         pool_size=5,
         max_overflow=5,
     )
+    event.listen(engine.sync_engine, "checkout", _check_idle_connection)
+    event.listen(engine.sync_engine, "checkin", _mark_returned)
+    observe_queries(engine)
     session_factory = async_sessionmaker(
         bind=engine,
         class_=AsyncSession,

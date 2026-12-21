@@ -82,6 +82,7 @@ chunks (
   page_segments_json jsonb NOT NULL,
   extraction_method extraction_method NOT NULL,
   embedding vector(768) NULL,
+  gemini_embedding vector(768) NULL,
   search_tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(text,''))) STORED,
   content_sha256 char(64) NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -166,8 +167,8 @@ All queries still include explicit workspace/owner predicates; indexes are not a
 - Before a storage GET, atomically reserve the full object or requested range against the UTC month (YYYYMM). 304 and rejected requests consume no PDF bytes. Failed or cancelled storage reads retain their reservation. Exhaustion yields 503 PDF_TRANSFER_LIMIT_REACHED or a retryable ingestion failure. This estimate excludes SQL traffic and other consumers.
 - A source references one `stored_objects` row. `ref_count` must equal referencing source rows. On duplicate SHA-256, reuse the existing object only in `ready` state and increment ref count atomically. Serialize first-upload races on the digest; compensate/remove partial object on failed metadata commit.
 - Source deletion atomically removes derived records and source reference, then deletes remote object only when the final reference count becomes zero. `deleting` and recovery paths handle partial failures idempotently.
-- `processed_pages` ranges from 0 through `total_pages`; `total_pages` is populated after PyMuPDF validation. Enforce `processed_pages <= total_pages` once total_pages is non-null. Retry increments `ingestion_attempt` atomically; worker writes require the current attempt. Refresh `heartbeat_at` on each successful page/batch/stage progress; the stale watchdog measures time since heartbeat, not total job duration. Files over 500 pages return `413 PDF_PAGE_LIMIT_EXCEEDED`. Files requiring OCR on more than 40 pages return `413 OCR_PAGE_LIMIT_EXCEEDED` before embedding/indexing, with the user-facing message: “This PDF has more scanned pages than this free demo can process. Upload chapters separately or provide a searchable PDF.” Explain the same recovery path in the UI.
-- `search_tsv` is generated from chunk text. `embedding` is null until successful indexing. A source is `ready` only when all its chunks are indexed.
+- `processed_pages` ranges from 0 through `total_pages`; `total_pages` is populated after PyMuPDF validation. Enforce `processed_pages <= total_pages` once total_pages is non-null. Retry increments `ingestion_attempt` atomically; worker writes require the current attempt. Refresh `heartbeat_at` on first and last page, every OCR page, each batch and stage transition. Coalesce searchable page progress until 50 pages or one second elapses, checked at page boundaries; the stale watchdog measures time since heartbeat, not total job duration. Files over 500 pages return `413 PDF_PAGE_LIMIT_EXCEEDED`. Files requiring OCR on more than 40 pages return `413 OCR_PAGE_LIMIT_EXCEEDED` before embedding/indexing, with the user-facing message: “This PDF has more scanned pages than this free demo can process. Upload chapters separately or provide a searchable PDF.” Explain the same recovery path in the UI.
+- `search_tsv` is generated from chunk text. `embedding` is null until successful indexing. A source is `ready` only when all its chunks are indexed. Queries and documents must use the same embedding model. The optional `hosted_static` deployment requires an isolated database with the model ID recorded as the comment on schema `aura_embedding`. Legacy databases without this marker are Google-only.
 
 ## 2. Authentication and authorization
 
@@ -206,6 +207,10 @@ Base path `/api`. JSON uses `application/json`; upload uses `multipart/form-data
 
 ### Sources
 
+- With `VITE_DIRECT_UPLOAD=true`, the browser may use `POST /api/workspaces/{workspace_id}/sources/prepare` with JSON `{size,digest,wire_size?,parts?}` (bytes and lowercase SHA-256). Counts as an upload attempt. Returns null when disabled or `{ticket,url}` with no-store. A null URL indicates a matching ready PDF in this account. Otherwise PUT the exact bytes once to the temporary HTTPS URL with `If-None-Match: *`, without credentials. The URL expires after 180 seconds. Never log the capability. It authorizes only conditional creation. After validation, the service may adopt the private object at that same key. The URL cannot read or overwrite the PDF.
+- The default transport is a single body. A smaller wire_size means gzip. For gzip or a split transfer, a nonempty `urls` array takes precedence over a null url. Send one conditional PUT per URL with equally sized slices rounded up except the last, then finish once. Up to four parts are supported. The server reconstructs and verifies original bytes. A null plan indicates multipart fallback, including when the shared read allowance cannot cover verification.
+- Authenticated `GET /api/workspaces/{workspace_id}/sources?wait=true` waits up to 1.25 seconds for an active local ingestion to finish before the owner-scoped read. Other workers and missed notifications use normal polling.
+- `POST /api/workspaces/{workspace_id}/sources/finish` with JSON `{ticket,filename,doc_type}` claims a five-minute single-use ticket bound to the workspace and authenticated owner. Invalid or stale claims return 409. The server reserves PDF transfer budget, checks size and digest, and applies normal ingestion and quota checks. Returns 202 Source. Never automatically resubmit after an ambiguous finish.
 - `POST /api/workspaces/{workspace_id}/sources` multipart fields: `file` (PDF), `doc_type` (`syllabus|notes|pyq|other`, default `other`). → `202 Source`. Enforces 40 MB, 500 total pages, 40 OCR-required pages, max 10 active sources, and 100 MB logical user storage.
 - `GET /api/workspaces/{workspace_id}/sources` → `200 {"items":[Source]}`.
 - `GET /api/workspaces/{workspace_id}/sources/{source_id}` → `200 Source`, including live progress.
@@ -298,6 +303,13 @@ Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `r
 | `OBJECT_STORAGE_SECRET_ACCESS_KEY` | placeholder | Server-only credential |
 | `OBJECT_STORAGE_ADDRESSING_STYLE` | `path` | S3 client addressing mode |
 | `PDF_CACHE_MAX_AGE_SECONDS` | `86400` | Private viewer cache lifetime |
+| `DIRECT_UPLOAD_ENABLED` | `false` | Enable private PUT reservations with S3-compatible storage |
+| `VITE_PARALLEL_UPLOAD_MIB` | `0` | Positive threshold for two or four concurrent signed PUTs. Zero disables splitting. |
+| `VITE_DEVICE_SEARCH` | `false` | Enable in-memory viewer search and extractive Ask for new PDFs. Local excerpts are separate from verified server Q&A. |
+| `VITE_RESUME_HOST` | empty | Exact storage hostname. Enables pending browser uploads with short-lived signed part checkpoints. No auth JWT stored. |
+| `VITE_DIRECT_UPLOAD` | `false` | Browser opt-in for 256 KiB through 40 MiB |
+| `ENRICHMENT_ENABLED` | `false` | Enable asynchronous secondary indexing for newly ready private sources on hosted_static |
+| `ENRICHMENT_MODEL` | `gemini-embedding-2` | Pinned to the separate 768-dimensional secondary column |
 | `MAX_UPLOAD_MB` | `40` | Max PDF upload size |
 | `MAX_PDF_PAGES` | `500` | Max total PDF pages |
 | `MAX_OCR_PAGES` | `40` | Max pages requiring OCR |
@@ -311,10 +323,11 @@ Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `r
 | `OCR_MAX_PAGE_PIXELS` | `12000000` | Raster resource ceiling |
 | `OCR_PAGE_TIMEOUT_SECONDS` | `30` | Per-page OCR timeout |
 | `INGESTION_STALE_TIMEOUT_SECONDS` | `300` | Parsing/indexing stale threshold |
+| `EMBEDDING_CONCURRENCY` | `2` | Maximum concurrent document embedding requests per indexer (1 or 2) |
 | `EMBEDDING_BATCH_SIZE` | `64` | Texts per provider request batch |
 | `EMBEDDING_MAX_RETRIES` | `5` | Max transient retry count |
 | `EMBEDDING_BACKOFF_BASE_SECONDS` | `1` | Exponential backoff base |
-| `EMBEDDING_PROVIDER` | `google` | Configured embedding adapter |
+| `EMBEDDING_PROVIDER` | `google` | Embedding adapter, either `google` or `hosted_static` |
 | `EMBEDDING_MODEL` | `configure-current-supported-model` | Active model ID, verified at implementation |
 | `EMBEDDING_DIMENSIONS` | `768` | Must match DB vector migration/model output |
 | `MAX_HISTORY_TURNS` | `3` | Conversation turns available to query rewrite |
@@ -323,6 +336,8 @@ Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `r
 | `DENSE_CANDIDATE_LIMIT` | `30` | Dense candidate count |
 | `LEXICAL_CANDIDATE_LIMIT` | `30` | Lexical candidate count |
 | `RETRIEVAL_TOP_K` | `8` | Final evidence count |
+| `EVIDENCE_MODE` | `legacy` | Grounded Q&A only. `calibrated` changes the dense floor to 0.45 for hosted static or 0.70 for Gemini Embedding 2. `decision` checks up to eight fused candidates and, if none pass, up to eight more before filtering and checks the answer before emitting any text. `selective` skips selection on a strong first dense hit with calibrated evidence and retains verification. Both review modes show a source preview via a retrieving status. After a rejected draft, retry once with a shorter independently verified answer. On repeated rejection or provider failure with included evidence, show only a labeled, fenced source excerpt with its citation. Never stream or persist the rejected draft. Offline mode never calls Decision. |
+| `DECISION_MODEL` | `gemini-decision-2` | Google Decisions API model. Both review modes require GEMINI_API_KEY. Google receives the rewritten question and candidate passages for selection, then the answer and cited prompt excerpts for support checks. |
 | `ABSTENTION_THRESHOLD` | `configure-after-evaluation` | Phase 3 uses a provisional RRF cutoff of 0.015 and checks lexical or semantic relevance |
 | `LLM_PRIMARY` | `groq` | Primary provider, `groq\|gemini` |
 | `LLM_FALLBACK` | `gemini` | Pre-first-token fallback, `gemini\|groq\|none` |

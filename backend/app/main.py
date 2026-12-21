@@ -5,6 +5,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -18,10 +19,12 @@ from app.core.middleware import RequestIDMiddleware
 from app.core.rate_limit import InMemorySlidingWindowRateLimiter, RateLimiter
 from app.db.session import create_engine_and_sessionmaker
 from app.documents.ocr import OcrEngine, TesseractOcrEngine, get_ocr_semaphore
+from app.embeddings.factory import check_embedding_model, live_provider
 from app.embeddings.google_provider import GoogleEmbeddingProvider
 from app.embeddings.indexer import EmbeddingChunkIndexer
 from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
 from app.embeddings.protocol import EmbeddingProvider
+from app.providers.http import ProviderPool
 from app.providers.protocol import WebSearchLLMProvider
 from app.providers.router import FailoverLLMRouter
 from app.providers.web_search import build_web_search_provider
@@ -30,9 +33,12 @@ from app.repositories.postgres import PostgresPhase1Store
 from app.repositories.protocols import Phase1Store
 from app.retrieval.service import HybridRetrievalService
 from app.services.curriculum_audit import CurriculumAuditService
+from app.services.decision import DecisionReview
 from app.services.demo_seed import seed_offline_demo_corpus
+from app.services.enrichment import Enrichment
 from app.services.ingestion import ChunkIndexer, IngestionService
 from app.services.qa_service import QAService
+from app.services.transfers import sweep_uploads
 from app.services.watchdog import run_startup_reconciliation, watchdog_loop
 from app.storage.memory import InMemoryObjectStorage
 from app.storage.protocol import ObjectStorage
@@ -98,6 +104,9 @@ def create_app(
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
 
+    embedding_client = None
+    generation_pool = None if resolved_settings.offline_demo_mode else ProviderPool()
+
     if embedding_provider is not None:
         resolved_provider = embedding_provider
     elif resolved_settings.offline_demo_mode:
@@ -105,7 +114,15 @@ def create_app(
             resolved_settings.embedding_dimensions
         )
     else:
-        resolved_provider = GoogleEmbeddingProvider.from_settings(resolved_settings)
+        if resolved_settings.embedding_provider == "google":
+            embedding_client = httpx.AsyncClient(
+                limits=httpx.Limits(
+                    max_connections=12, max_keepalive_connections=6, keepalive_expiry=30
+                )
+            )
+        resolved_provider = live_provider(
+            resolved_settings, client=embedding_client
+        )
 
     engine = None
     session_factory = None
@@ -123,30 +140,54 @@ def create_app(
         resolved_store: Phase1Store = phase1_store
     elif session_factory is not None:
         resolved_store = PostgresPhase1Store(
-            session_factory, max_user_sources=resolved_settings.max_user_sources,
+            session_factory, enrichment=resolved_settings.enrichment_enabled, max_user_sources=resolved_settings.max_user_sources,
             max_user_bytes=resolved_settings.max_user_storage_mb * 1024**2,
         )
     else:
-        resolved_store = InMemoryPhase1Store()
+        resolved_store = InMemoryPhase1Store(
+            max_user_sources=resolved_settings.max_user_sources,
+            max_user_bytes=resolved_settings.max_user_storage_mb * 1024**2,
+        )
 
     resolved_ocr_engine: OcrEngine = ocr_engine or TesseractOcrEngine()
     resolved_ocr_semaphore = ocr_semaphore or get_ocr_semaphore()
     resolved_indexer = chunk_indexer or EmbeddingChunkIndexer(
         store=resolved_store, embedding_provider=resolved_provider, settings=resolved_settings
     )
+    enrichment = None
+    if resolved_settings.enrichment_enabled:
+        if engine is None or resolved_settings.embedding_provider != "hosted_static" or not resolved_settings.gemini_api_key:
+            raise ValueError("Enrichment requires Postgres, hosted_static and a Gemini key.")
+        if embedding_client is None:
+            embedding_client = httpx.AsyncClient()
+        enrichment = Enrichment(engine, GoogleEmbeddingProvider(
+            resolved_settings.gemini_api_key.get_secret_value(), resolved_settings.enrichment_model,
+            max_retries=0, timeout_seconds=20, client=embedding_client,
+        ))
     resolved_retrieval = retrieval_service or HybridRetrievalService(
+        enrichment=enrichment,
         store=resolved_store, embedding_provider=resolved_provider, settings=resolved_settings
     )
     resolved_llm = (
-        FailoverLLMRouter.from_settings(resolved_settings)
+        FailoverLLMRouter.from_settings(resolved_settings, transport=generation_pool)
         if resolved_settings.offline_demo_mode or llm_router is None else llm_router
     )
     resolved_web_search = None
     if not resolved_settings.offline_demo_mode:
         resolved_web_search = web_search_provider or build_web_search_provider(
-            resolved_settings, resolved_llm
+            resolved_settings, resolved_llm, transport=generation_pool
+        )
+    review = None
+    if not resolved_settings.offline_demo_mode and resolved_settings.evidence_mode in {"decision", "selective"}:
+        if embedding_client is None:
+            embedding_client = httpx.AsyncClient()
+        assert resolved_settings.gemini_api_key
+        review = DecisionReview(
+            embedding_client, resolved_settings.gemini_api_key.get_secret_value(),
+            resolved_settings.decision_model,
         )
     resolved_qa = qa_service or QAService(
+        review=review,
         store=resolved_store, retrieval_service=resolved_retrieval, settings=resolved_settings,
         llm_router=resolved_llm, web_search_provider=resolved_web_search,
     )
@@ -167,32 +208,46 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        workers = []
         watchdog_task: asyncio.Task[None] | None = None
-        if resolved_settings.offline_demo_mode and not getattr(app.state, "demo_seeded", False):
-            async with app.state.demo_seed_lock:
-                if not getattr(app.state, "demo_seeded", False):
-                    await seed_offline_demo_corpus(
-                        store=resolved_store,
-                        object_storage=resolved_storage,
-                        settings=resolved_settings,
-                    )
-                    app.state.demo_seeded = True
-
-        await run_startup_reconciliation(
-            resolved_store, resolved_storage, settings=resolved_settings
-        )
-
-        if should_run_watchdog:
-            watchdog_task = asyncio.create_task(
-                watchdog_loop(resolved_store, resolved_settings, resolved_storage)
-            )
         try:
+            if engine is not None:
+                await check_embedding_model(engine, resolved_settings)
+            if resolved_settings.offline_demo_mode and not getattr(app.state, "demo_seeded", False):
+                async with app.state.demo_seed_lock:
+                    if not getattr(app.state, "demo_seeded", False):
+                        await seed_offline_demo_corpus(
+                            store=resolved_store,
+                            object_storage=resolved_storage,
+                            settings=resolved_settings,
+                        )
+                        app.state.demo_seeded = True
+
+            await run_startup_reconciliation(
+                resolved_store, resolved_storage, settings=resolved_settings
+            )
+
+            if should_run_watchdog:
+                watchdog_task = asyncio.create_task(
+                    watchdog_loop(resolved_store, resolved_settings, resolved_storage)
+                )
+            if enrichment:
+                workers.append(asyncio.create_task(enrichment.run()))
+            if engine is not None and isinstance(resolved_storage, S3CompatibleStorageAdapter):
+                workers.append(asyncio.create_task(sweep_uploads(engine, resolved_storage)))
             yield
         finally:
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
             if watchdog_task is not None:
                 watchdog_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await watchdog_task
+            if embedding_client is not None:
+                await embedding_client.aclose()
+            if generation_pool is not None:
+                await generation_pool.shutdown()
             if engine is not None:
                 await engine.dispose()
 

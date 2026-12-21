@@ -1,3 +1,4 @@
+import { DeviceSearch, deviceIndexes } from './deviceSearch';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { AuraApiClient } from '../api/client';
@@ -35,7 +36,7 @@ let generation = 0;
 
 export function clearPdfCache(): void {
   generation++;
-  for (const entry of docCache.values()) void entry.loadingTask.destroy().catch(() => {});
+  for (const entry of docCache.values()) dispose(entry);
   docCache.clear();
   docInFlight.clear();
   snapshotInFlight.clear();
@@ -44,6 +45,12 @@ export function clearPdfCache(): void {
 
 export function makeDocCacheKey(workspaceId: string, sourceId: string): string {
   return `${workspaceId}::${sourceId}`;
+}
+
+function dispose(entry: CachedDocEntry) {
+  deviceIndexes.get(entry.doc)?.stop();
+  deviceIndexes.delete(entry.doc);
+  void entry.loadingTask.destroy().catch(() => {});
 }
 
 function touchDocLru(key: string, entry: CachedDocEntry): void {
@@ -55,9 +62,13 @@ function touchDocLru(key: string, entry: CachedDocEntry): void {
     const evicted = docCache.get(oldestKey);
     docCache.delete(oldestKey);
     if (evicted) {
-      void evicted.loadingTask.destroy().catch(() => {});
+      dispose(evicted);
     }
   }
+}
+
+export function isAdopted(workspace: string | null, id: string | null, doc: pdfjsLib.PDFDocumentProxy) {
+  return workspace && id && docCache.get(makeDocCacheKey(workspace, id))?.doc === doc;
 }
 
 export function getCachedPdfDocumentSync(
@@ -106,6 +117,23 @@ export function invalidateWorkspacePdfs(workspaceId: string): void {
   }
 }
 
+// The viewer may already be on page N when the server returns its permanent ID.
+export function adoptLocalPreview(workspaceId: string, localId: string, sourceId: string) {
+  const key = makeDocCacheKey(workspaceId, localId);
+  const accepted = makeDocCacheKey(workspaceId, sourceId);
+  const entry = docCache.get(key);
+  if (!entry || docCache.has(accepted) || docInFlight.has(accepted)) return false;
+  docCache.delete(key);
+  touchDocLru(accepted, entry);
+  for (const [bitmapKey, bitmap] of Array.from(pageBitmapCache)) {
+    if (bitmapKey.startsWith(localId + ':')) {
+      pageBitmapCache.delete(bitmapKey);
+      putCachedPageBitmap(sourceId + bitmapKey.slice(localId.length), bitmap);
+    }
+  }
+  return true;
+}
+
 export function invalidateCachedPdfDocument(
   workspaceId: string | null,
   sourceId: string | null,
@@ -115,7 +143,7 @@ export function invalidateCachedPdfDocument(
   const entry = docCache.get(key);
   if (entry) {
     docCache.delete(key);
-    void entry.loadingTask.destroy().catch(() => {});
+    dispose(entry);
   }
   docInFlight.delete(key);
   snapshotInFlight.delete(key);
@@ -185,7 +213,7 @@ export async function loadCachedPdfDocument(
   apiClient: AuraApiClient,
   workspaceId: string,
   sourceId: string,
-  options?: { forceReload?: boolean; warmSnapshot?: boolean },
+  options?: { forceReload?: boolean; warmSnapshot?: boolean; uploadedFile?: File },
 ): Promise<pdfjsLib.PDFDocumentProxy> {
   const key = makeDocCacheKey(workspaceId, sourceId);
 
@@ -208,17 +236,32 @@ export async function loadCachedPdfDocument(
   }
 
   const started = generation;
-  const promise = (async () => {
-    const bytes = await apiClient.getSourceFileData(workspaceId, sourceId);
+  const promise = Promise.resolve().then(async () => {
+    // A local preview has no server identity, including on a PDF.js retry.
+    const readRemote = () => apiClient.getSourceFileData(workspaceId, sourceId);
+    const localOnly = sourceId.startsWith('local-');
+    const file = options?.uploadedFile;
+    if (localOnly && !file) throw new Error('Preview closed.');
+    const bytes = file
+      ? await file.arrayBuffer().then(data => new Uint8Array(data), error => {
+          if (localOnly) throw error;
+          return readRemote();
+        })
+      : await readRemote();
     const loadingTask = pdfjsLib.getDocument({ data: bytes });
     try {
       const doc = await loadingTask.promise;
-      if (started !== generation || !docInFlight.has(key)) throw new Error('PDF closed.');
+      if (started !== generation || docInFlight.get(key) !== promise) throw new Error('PDF closed.');
       touchDocLru(key, {
         doc,
         loadingTask,
         firstPageSnapshot: null,
       });
+      if (import.meta.env.VITE_DEVICE_SEARCH === 'true' && file && file.size <= 40 * 1024 ** 2) {
+        const search = new DeviceSearch();
+        deviceIndexes.set(doc, search);
+        void search.run(doc);
+      }
       if (options?.warmSnapshot) {
         void renderFirstPageSnapshot(key, doc);
       }
@@ -227,7 +270,7 @@ export async function loadCachedPdfDocument(
       void loadingTask.destroy().catch(() => {});
       throw err;
     }
-  })();
+  });
 
   docInFlight.set(key, promise);
   try {

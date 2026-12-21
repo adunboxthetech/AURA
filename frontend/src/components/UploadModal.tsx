@@ -20,6 +20,7 @@ interface UploadModalProps {
   workspaceName?: string | null;
   isOnboarding?: boolean;
   quotaUsage: { sourceCount: number; storageBytes: number };
+  prepare?: (file: File) => () => void;
   onClose: () => void;
   onUpload: (
     file: File,
@@ -41,11 +42,15 @@ export function UploadModal({
   workspaceName = null,
   isOnboarding = false,
   quotaUsage,
+  prepare,
   onClose,
   onUpload,
 }: UploadModalProps) {
   const [docType, setDocType] = useState<DocType>('notes');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  useEffect(() => {
+    if (isOpen && selectedFile && !isOfflineDemo) return prepare?.(selectedFile);
+  }, [selectedFile, prepare, isOpen, isOfflineDemo]);
   const [isDragging, setIsDragging] = useState(false);
   const [oversizedFile, setOversizedFile] = useState<File | null>(null);
   const [readingFile, setReadingFile] = useState(false);
@@ -55,6 +60,7 @@ export function UploadModal({
   const compressionAttempt = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [uploadPhase, setUploadPhase] = useState<UploadPhase | null>(null);
+  const [percent, setPercent] = useState<number>();
   const uploading = uploadPhase !== null;
   const [showSimOptions, setShowSimOptions] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -187,12 +193,18 @@ export function UploadModal({
       return;
     }
 
+    setPercent(undefined);
     setUploadPhase('uploading');
     setError(null);
     try {
-      await onUpload(selectedFile, docType, { onUploadPhase: setUploadPhase });
+      await onUpload(selectedFile, docType, {
+        onUploadPhase: (phase, progress) => {
+          setUploadPhase(phase);
+          setPercent(progress);
+        },
+      });
       setSelectedFile(null);
-      onClose();
+      if (isOfflineDemo) onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
@@ -229,6 +241,7 @@ export function UploadModal({
       { type: 'application/pdf' },
     );
 
+    setPercent(undefined);
     setUploadPhase('uploading');
     try {
       await onUpload(file, scenario === 'pyq' ? 'pyq' : 'notes', {
@@ -326,6 +339,9 @@ export function UploadModal({
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
+          {!isOfflineDemo && import.meta.env.VITE_RESUME_HOST && (
+            <p className="text-xs opacity-80">Pending uploads are saved on this device. Reopen this space to resume. Sign out to clear pending files.</p>
+          )}
           <fieldset className="space-y-2">
             <legend className="text-xs font-medium text-[#3F3F46] dark:text-[#D4D4D8]">
               Document classification
@@ -566,7 +582,7 @@ export function UploadModal({
                 <span aria-live="polite">
                   {uploadPhase === 'processing'
                     ? 'PDF uploaded. Processing…'
-                    : uploading ? 'Uploading…' : 'Upload & Enter Studio'}
+                    : uploading ? (percent == null ? 'Connecting…' : `Uploading ${percent}%`) : 'Upload & Enter Studio'}
                 </span>
               </Squircle>
             </div>
