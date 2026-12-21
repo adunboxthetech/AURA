@@ -16,7 +16,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from app.core.auth import NeonAuthVerifier
 from app.core.config import Settings
-from app.db.models import ExtractionMethod, SourceStatus
+from app.db.models import ExtractionMethod
 from app.documents.ocr import OcrEngine, TesseractOcrEngine
 from app.documents.pdf_extractor import OCR_PAGE_LIMIT_RECOVERY_MESSAGE, extract_pdf_pages
 from app.main import create_app
@@ -295,23 +295,16 @@ async def test_over_40_ocr_pages_fails_cleanly_with_zero_ocr_calls() -> None:
             headers=headers,
             files={"file": ("scanned41.pdf", over_ocr_pdf, "application/pdf")},
         )
-        assert r_up.status_code == 202
-        src_id = r_up.json()["id"]
-
-        r_src = await client.get(
-            f"/api/workspaces/{ws_id}/sources/{src_id}", headers=headers
-        )
-        body = r_src.json()
-        assert body["status"] == SourceStatus.FAILED.value
-        assert body["error_code"] == "OCR_PAGE_LIMIT_EXCEEDED"
-        assert body["error_message"] == OCR_PAGE_LIMIT_RECOVERY_MESSAGE
-        assert body["retryable"] is False
+        assert r_up.status_code == 413
+        error = r_up.json()["error"]
+        assert error["code"] == "OCR_PAGE_LIMIT_EXCEEDED"
+        assert error["message"] == OCR_PAGE_LIMIT_RECOVERY_MESSAGE
+        assert error["retryable"] is False
         assert fake_ocr.calls == 0
-
-    chunks = await app.state.phase1_store.list_source_chunks(
-        UUID(ws_id), UUID(src_id), "user-pdf-tester"
-    )
-    assert chunks == []
+        sources = await client.get(f"/api/workspaces/{ws_id}/sources", headers=headers)
+        assert sources.json()["items"] == []
+        usage, _ = await app.state.phase1_store.upload_preflight("user-pdf-tester")
+        assert usage.active_sources == usage.logical_storage_bytes == 0
 
 
 def _body_scan(header: bool, *, native_y: int = 45, caption: str = "", tiles: int = 1, overlap: bool = False) -> bytes:

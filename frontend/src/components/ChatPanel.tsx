@@ -186,6 +186,13 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
 });
 
 interface ChatPanelProps {
+  webAvailable: boolean;
+  pendingUpload: boolean;
+  previewOnly: boolean;
+  previewId?: string;
+  loadingSources: boolean;
+  onAddPdf: () => void;
+  onChoosePages: (id: string) => void;
   workspaceId?: string | null;
   theme: 'dark' | 'light';
   workspaceName: string | null;
@@ -220,6 +227,7 @@ const ANSWER_ENGINES = [
 ] as const;
 
 function StudioSettings({
+  webAvailable,
   isDemoWorkspace,
   preferredProvider,
   allowWebSearch,
@@ -227,7 +235,7 @@ function StudioSettings({
   onToggleWebSearch,
 }: Pick<ChatPanelProps,
   'isDemoWorkspace' | 'preferredProvider' | 'allowWebSearch'
-  | 'onChangePreferredProvider' | 'onToggleWebSearch'
+  | 'webAvailable' | 'onChangePreferredProvider' | 'onToggleWebSearch'
 >) {
   const [open, setOpen] = useState(false);
   const settingsId = useId();
@@ -293,7 +301,7 @@ function StudioSettings({
                 ))}
               </div>
             </fieldset>
-            <div className="border-t border-black/[0.08] pt-2.5 dark:border-white/[0.08]">
+            {webAvailable && <div className="border-t border-black/[0.08] pt-2.5 dark:border-white/[0.08]">
               <div className="flex items-center justify-between gap-1.5">
                 <span className="font-semibold">Web Search Fallback</span>
                 <button
@@ -312,11 +320,11 @@ function StudioSettings({
               <p id={`${settingsId}-web-hint`} className="mt-1 text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
                 Only searches the web when your uploaded PDFs lack evidence.
               </p>
-            </div>
+            </div>}
             {isDemoWorkspace && (
               <p className="flex items-center gap-1.5 text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
                 <Lock className="size-3 shrink-0" aria-hidden="true" />
-                Sign in to customize engine or enable web fallback
+                Sign in to choose an answer engine
               </p>
             )}
           </Squircle>
@@ -327,6 +335,7 @@ function StudioSettings({
 }
 
 export const ChatPanel = memo(function ChatPanel({
+  webAvailable, pendingUpload, previewOnly, previewId, loadingSources, onAddPdf, onChoosePages,
   workspaceId,
   theme,
   workspaceName,
@@ -361,7 +370,7 @@ export const ChatPanel = memo(function ChatPanel({
   // Clear unsent composer draft when switching workspaces
   useEffect(() => {
     setInput('');
-  }, [workspaceId]);
+  }, [workspaceId, activeConversationId]);
 
   // Smoothly auto-size multi-line composer up to 128px (fixes Shift+Enter / long prompt clipping)
   useLayoutEffect(() => {
@@ -386,7 +395,10 @@ export const ChatPanel = memo(function ChatPanel({
   const artworkAvailable = artworkErrorDomain !== subjectArtwork.domain;
   const hasMessages = messages.length > 0;
   const isDark = theme === 'dark';
-  const minimalSuggestions = DEMO_SUGGESTED_QUESTIONS.slice(0, 2);
+  const minimalSuggestions = isDemoWorkspace ? DEMO_SUGGESTED_QUESTIONS.slice(0, 2) : [
+    { id: 'overview', label: 'Explain the main concepts in my sources' },
+    { id: 'review', label: 'Quiz me on the key ideas' },
+  ];
 
   // Retain & decode both theme lighting twins + study lamp in GPU cache (0ms Light <-> Dark toggle)
   useEffect(() => {
@@ -419,7 +431,22 @@ export const ChatPanel = memo(function ChatPanel({
       ? readySources.length
       : selectedSourceIds.filter((id) => readySources.some((r) => r.id === id))
           .length;
-  const canUseWebOnly = !isDemoWorkspace && allowWebSearch;
+  const canUseWebOnly = webAvailable && allowWebSearch && readySources.length === 0;
+  const pending = pendingUpload || sources.some(s => ['pending', 'parsing', 'indexing'].includes(s.status));
+  const failedScan = sources.find(s => s.status === 'failed' && s.error_code === 'OCR_PAGE_LIMIT_EXCEEDED');
+  const partial = readySources.find(s => s.status !== 'ready' && (!selectedSourceIds || selectedSourceIds.includes(s.id)));
+  const rangeId = previewId ?? failedScan?.id;
+  const emptyTitle = loadingSources ? 'Opening your space…'
+    : readySources.length ? 'Select a PDF to chat'
+    : pending ? 'Preparing your PDF for chat'
+    : rangeId ? (previewOnly ? 'Reading on this device' : 'Choose pages to study')
+    : canUseWebOnly ? 'Ask the web' : 'Add a PDF to start';
+  const emptyHint = loadingSources ? 'Checking your sources…'
+    : readySources.length ? 'Select a source in the Sources panel.'
+    : pending ? canUseWebOnly ? 'Web is on. Until pages are available, answers will use web sources.'
+      : 'Read now or draft a question. You can send it as soon as the first pages are searchable.'
+    : rangeId ? 'Choose a section for chat with citations. Each upload supports up to 40 scanned pages.'
+    : canUseWebOnly ? 'Answers will use web sources.' : 'Chat uses your selected documents and links answers to their pages.';
   const canChat = activeSourceCount > 0 || canUseWebOnly;
 
   useEffect(() => {
@@ -429,7 +456,7 @@ export const ChatPanel = memo(function ChatPanel({
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const trimmed = input.trim();
-    if (!trimmed || isStreaming) return;
+    if (!trimmed || isStreaming || !canChat) return;
     setInput('');
     await onSendQuestion(trimmed);
   };
@@ -534,15 +561,6 @@ export const ChatPanel = memo(function ChatPanel({
                 <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             )}
-            <span className="hidden xl:inline text-black/20 dark:text-white/20" aria-hidden="true">
-              ·
-            </span>
-            <span
-              className="hidden xl:inline text-[11px] text-[#8F5B12] dark:text-[#E2A44D]/85 truncate"
-              title={`Detected subject artwork: ${subjectArtwork.label} (${subjectArtwork.motif})`}
-            >
-              {subjectArtwork.label}
-            </span>
           </div>
         )}
 
@@ -556,7 +574,7 @@ export const ChatPanel = memo(function ChatPanel({
             <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
             New Chat
           </button>
-          <StudioSettings
+          <StudioSettings webAvailable={webAvailable}
             key={workspaceId}
             isDemoWorkspace={isDemoWorkspace}
             preferredProvider={preferredProvider}
@@ -578,7 +596,7 @@ export const ChatPanel = memo(function ChatPanel({
           className={`relative z-10 flex-1 min-h-0 px-4 sm:px-6 flex flex-col ${
             hasMessages
               ? 'overflow-y-auto py-4'
-              : 'overflow-hidden py-2 sm:py-3'
+              : 'overflow-y-auto py-2 sm:py-3'
           }`}
         >
           {messages.length === 0 ? (
@@ -669,20 +687,23 @@ export const ChatPanel = memo(function ChatPanel({
               <div className="w-full -mt-3 sm:-mt-2.5 space-y-2.5 sm:space-y-3 shrink-0 pb-1">
                 <div className="space-y-0.5">
                   <h2 className="font-serif text-[25px] sm:text-[29px] leading-[1.1] font-medium tracking-tight text-[#111215] dark:text-[#FAFAFA] text-balance">
-                    Ask your{' '}
-                    <span className="italic font-normal text-[#8F550B] dark:text-[#F0BC68]">
-                      coursework
-                    </span>
-                    .
+                    {activeSourceCount ? 'Ask your sources' : emptyTitle}
                   </h2>
-                  <p className="text-[11px] sm:text-[11.5px] font-medium text-[#52525B] dark:text-[#9CA3AF] tabular-nums">
-                    {activeSourceCount}{' '}
-                    {activeSourceCount === 1 ? 'source' : 'sources'} grounded
+                  <p className="text-sm mt-2 text-[#52525B] dark:text-[#A1A1AA] text-balance">
+                    {activeSourceCount ? partial
+                      ? `Searching ${partial.extraction_summary.indexed_pages} of ${partial.total_pages} pages while processing continues.`
+                      : `Answers cite your selected ${activeSourceCount === 1 ? 'PDF' : 'PDFs'}.`
+                      : emptyHint}
                   </p>
                 </div>
-
+                {!loadingSources && !isDemoWorkspace && !readySources.length && !pending && (
+                  <button type="button" className="rounded-xl bg-[#E2A44D] text-[#18130C] px-4 py-2.5 text-sm font-semibold"
+                    onClick={() => rangeId ? onChoosePages(rangeId) : onAddPdf()}>
+                    {rangeId ? 'Choose pages' : 'Add PDF'}
+                  </button>
+                )}
                 <div className="flex flex-col items-stretch gap-2 w-full">
-                  {minimalSuggestions.map((item) => (
+                  {activeSourceCount > 0 && minimalSuggestions.map((item) => (
                     <div key={item.id} className="relative">
                       <Squircle
                         as="button"
@@ -816,7 +837,7 @@ export const ChatPanel = memo(function ChatPanel({
                           Enable additional sources in the Sources rail or upload notes
                           covering this topic.
                         </p>
-                        {!isDemoWorkspace && question && (
+                        {webAvailable && question && (
                           <button
                             type="button"
                             disabled={isStreaming || activeSourceCount === 0}
@@ -890,7 +911,7 @@ export const ChatPanel = memo(function ChatPanel({
               id="chat-question-input"
               rows={1}
               value={input}
-              disabled={!canChat}
+              disabled={!canChat && !pending}
               onFocus={() => setComposerFocused(true)}
               onBlur={() => setComposerFocused(false)}
               onChange={(e) => setInput(e.target.value)}
@@ -904,16 +925,15 @@ export const ChatPanel = memo(function ChatPanel({
                 activeSourceCount > 0
                   ? 'Ask your sources…'
                   : canUseWebOnly
-                    ? 'Ask the web while PDFs upload or scan…'
-                    : isDemoWorkspace
-                      ? 'Select a ready source…'
-                      : 'Select a source or turn on Web…'
+                    ? 'Ask the web…'
+                    : pending ? 'Draft your question…'
+                      : readySources.length ? 'Select a PDF to chat…' : rangeId ? 'Upload pages to chat…' : 'Add a PDF to chat…'
               }
               className="block flex-1 min-w-0 min-h-[32px] max-h-32 resize-none overflow-hidden bg-transparent py-[6px] px-0 text-[13.5px] leading-[20px] text-[#141518] dark:text-[#F4F4F5] placeholder:text-[#8E92A4] focus:outline-none"
             />
 
             <div className="h-8 flex items-center gap-2 shrink-0">
-              {!isDemoWorkspace && (
+              {webAvailable && (
                 <button
                   type="button"
                   role="switch"
@@ -930,9 +950,9 @@ export const ChatPanel = memo(function ChatPanel({
                   Web
                 </button>
               )}
-              <span className="hidden xl:inline font-mono text-[11px] leading-none text-[#71717A] dark:text-[#8E92A4] tabular-nums whitespace-nowrap">
+              {activeSourceCount > 0 && <span className="hidden xl:inline font-mono text-[11px] leading-none text-[#71717A] dark:text-[#8E92A4] tabular-nums whitespace-nowrap">
                 {activeSourceCount} {activeSourceCount === 1 ? 'source' : 'sources'}
-              </span>
+              </span>}
 
               {isStreaming ? (
                 <Squircle

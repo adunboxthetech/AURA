@@ -122,9 +122,9 @@ async def test_auth_session_accepts_valid_rs256_and_eddsa_tokens(
         )
 
     assert r1.status_code == 200
-    assert r1.json() == {"user": {"id": "user-rsa-123", "email": "student@makaut.ac.in"}}
+    assert r1.json() == {"web_search_available": False, "user": {"id": "user-rsa-123", "email": "student@makaut.ac.in"}}
     assert r2.status_code == 200
-    assert r2.json() == {"user": {"id": "user-ed-456", "email": None}}
+    assert r2.json() == {"web_search_available": False, "user": {"id": "user-ed-456", "email": None}}
 
 
 async def test_auth_session_rejects_reserved_demo_subject(

@@ -135,6 +135,9 @@ export function WorkspacePage() {
   const [privacyDismissed, setPrivacyDismissed] = useState(false);
   const [startupError, setStartupError] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [uploadDraft, setUploadDraft] = useState<{ file: File; docType: DocType; range?: boolean; previewId?: string; sourceId?: string }>();
+  const [webAvailable, setWebAvailable] = useState(false);
+  const [loadingSources, setLoadingSources] = useState(true);
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [uploadOnboarding, setUploadOnboarding] = useState(false);
   const [pendingSpaceName, setPendingSpaceName] = useState<string | null>(null);
@@ -159,6 +162,7 @@ export function WorkspacePage() {
   /* PDF Viewer */
   const [previews, setPreviews] = useState<Array<{
     id: string; filename: string; file: File; progress: string; workspace: string;
+    docType: DocType; localOnly?: boolean; percent?: number;
   }>>([]);
   const [uploadError, setUploadError] = useState('');
   const localPreviews = previews.filter(p => p.workspace === activeWorkspaceId);
@@ -249,6 +253,7 @@ export function WorkspacePage() {
 
         if (authSession?.user) {
           setUser(authSession.user);
+          setWebAvailable(authSession.web_search_available === true);
           const { items } = await apiClient.listWorkspaces();
           if (active) {
             setOwnedWorkspaces(items);
@@ -268,6 +273,8 @@ export function WorkspacePage() {
   useEffect(() => {
     workspaceGeneration.current++;
     setPreviews([]);
+    setUploadDraft(undefined);
+    setLoadingSources(true);
     setUploadError('');
     const initialRevision = ++sourceRevision.current;
     if (!activeWorkspaceId) return;
@@ -292,6 +299,7 @@ export function WorkspacePage() {
         const { items: srcList } = await apiClient.listSources(activeWorkspaceId);
         if (!active) return;
 
+        setLoadingSources(false);
         if (initialRevision === sourceRevision.current) {
           setSources(srcList);
         } else {
@@ -339,6 +347,7 @@ export function WorkspacePage() {
         }
       } catch (error) {
         if (active) {
+          setLoadingSources(false);
           setStreamError(error instanceof Error ? error.message : 'Unable to load the workspace.');
         }
       }
@@ -454,6 +463,7 @@ export function WorkspacePage() {
     setIsStreaming(false);
     setStreamStatus(null);
     setUploadModalOpen(false);
+    setUploadDraft(undefined);
     setUploadOnboarding(false);
     setView('home');
   }, []);
@@ -463,13 +473,10 @@ export function WorkspacePage() {
     setStudioTab('chat');
     setMobilePane('studio');
     setView('studio');
-    if (!workspace.is_demo && workspace.source_count === 0) {
-      setUploadOnboarding(true);
-      setUploadModalOpen(true);
-    } else {
-      setUploadOnboarding(false);
-      setUploadModalOpen(false);
-    }
+    // Only newly created spaces need onboarding. Reopening an empty space
+    // must not cover a local reader or an upload still in progress.
+    setUploadOnboarding(false);
+    setUploadModalOpen(false);
   }, []);
 
   const handlePrefetchSpace = useCallback(
@@ -492,20 +499,12 @@ export function WorkspacePage() {
 
   const handleSelectWorkspace = useCallback(
     (workspaceId: string) => {
-      const target =
-        demoWorkspace && demoWorkspace.id === workspaceId
-          ? demoWorkspace
-          : ownedWorkspaces.find((w) => w.id === workspaceId) ?? null;
       setActiveWorkspaceId(workspaceId);
       setView('studio');
-      if (target && !target.is_demo && target.source_count === 0) {
-        setUploadOnboarding(true);
-        setUploadModalOpen(true);
-      } else {
-        setUploadOnboarding(false);
-      }
+      setUploadOnboarding(false);
+      setUploadModalOpen(false);
     },
-    [demoWorkspace, ownedWorkspaces],
+    [],
   );
 
   /* Workspace Handlers */
@@ -532,6 +531,7 @@ export function WorkspacePage() {
           : await apiClient.signUpWithEmail(email, password);
       setSignOutError(null);
       setUser(session.user);
+      setWebAvailable(session.web_search_available === true);
       const { items } = await apiClient.listWorkspaces();
       setOwnedWorkspaces(items);
 
@@ -567,6 +567,9 @@ export function WorkspacePage() {
       setMessages([]);
       if (activeWorkspaceId !== demoWorkspace?.id) setSources([]);
       setUser(null);
+      setWebAvailable(false);
+      setUploadDraft(undefined);
+      setPreviews([]);
       setOwnedWorkspaces([]);
       setPendingSpaceName(null);
       setUploadModalOpen(false);
@@ -622,20 +625,73 @@ export function WorkspacePage() {
 
   const prepared = useRef(new WeakMap<File, string>());
   const prepare = useCallback((file: File) => {
-    if (!activeWorkspaceId) return () => {};
-    const id = 'local-' + crypto.randomUUID();
+    if (!activeWorkspaceId) throw Error('Select a space to open a PDF.');
+    // Reuse the original server document for recovery. Its ID must never be
+    // adopted by a new upload or invalidated when the dialog closes.
+    if (uploadDraft?.file === file && uploadDraft.sourceId) {
+      return {
+        document: loadCachedPdfDocument(apiClient, activeWorkspaceId, uploadDraft.sourceId, { uploadedFile: file }),
+        dispose() {},
+      };
+    }
     const files = prepared.current;
+    const existing = uploadDraft?.file === file ? uploadDraft.previewId : undefined;
+    const id = existing ?? 'local-' + crypto.randomUUID();
     files.set(file, id);
-    void loadCachedPdfDocument(apiClient, activeWorkspaceId, id, {
-      uploadedFile: file, warmSnapshot: false,
-    }).catch(() => { /* Viewer retries after submit. */ });
-    return () => {
+    const document = loadCachedPdfDocument(apiClient, activeWorkspaceId, id, { uploadedFile: file });
+    return { document, dispose() {
       if (files.get(file) === id) {
         files.delete(file);
-        invalidateCachedPdfDocument(activeWorkspaceId, id);
+        if (!existing) invalidateCachedPdfDocument(activeWorkspaceId, id);
       }
-    };
-  }, [activeWorkspaceId, apiClient]);
+    } };
+  }, [activeWorkspaceId, apiClient, uploadDraft]);
+
+  const previewOnly = (file: File, docType: DocType) => {
+    if (!activeWorkspaceId) return;
+    if (uploadDraft?.file === file && uploadDraft.sourceId) {
+      handleCloseUploadModal();
+      if (viewerSourceId !== uploadDraft.sourceId) handleOpenSourceInViewer(uploadDraft.sourceId);
+      else setMobilePane('pdf');
+      return;
+    }
+    const id = prepared.current.get(file) ?? 'local-' + crypto.randomUUID();
+    prepared.current.delete(file);
+    setPreviews(prev => [...prev.filter(p => p.id !== id), {
+      id, file, docType, filename: file.name, workspace: activeWorkspaceId,
+      progress: 'On this device only', localOnly: true,
+    }]);
+    setUploadDraft(undefined);
+    setUploadModalOpen(false);
+    setUploadOnboarding(false);
+    setViewerSourceId(id);
+    setActiveCitation(null);
+    setViewerPage(1);
+    setMobilePane('pdf');
+  };
+
+  const choosePages = async (id: string) => {
+    const generation = workspaceGeneration.current;
+    const local = localPreviews.find(p => p.id === id);
+    const source = sources.find(s => s.id === id);
+    if (local) setUploadDraft({ file: local.file, docType: local.docType, range: true, previewId: id });
+    else if (source && activeWorkspaceId) {
+      try {
+        const doc = await loadCachedPdfDocument(apiClient, activeWorkspaceId, id);
+        const bytes = await doc.getData();
+        if (workspaceGeneration.current !== generation) return;
+        setUploadDraft({ file: new File([new Uint8Array(bytes)], source.filename, { type: 'application/pdf' }),
+          docType: source.doc_type, range: true, sourceId: id });
+      } catch {
+        if (workspaceGeneration.current !== generation) return;
+        setUploadError('Could not reopen the original. Choose the PDF from your device.');
+        return;
+      }
+    } else return;
+    setUploadError('');
+    setUploadOnboarding(false);
+    setUploadModalOpen(true);
+  };
 
   const runningJobs = useRef(new Set<string>());
   const handleUploadSource = useCallback(
@@ -651,11 +707,13 @@ export function WorkspacePage() {
         ? options?.resume ?? { key: localId, owner: user.id, workspace: activeWorkspaceId, file, docType, created: Date.now() }
         : undefined;
       let paused = false;
+      let keepPreview = false;
       prepared.current.delete(file);
       if (localId) {
         setPreviews(prev => [...prev.filter(p => p.id !== localId), {
-          id: localId, file, filename: file.name, progress: 'Uploading', workspace: activeWorkspaceId,
+          id: localId, file, docType, filename: file.name, progress: 'Uploading', workspace: activeWorkspaceId,
         }]);
+        setUploadDraft(undefined);
         setUploadModalOpen(false);
         setUploadOnboarding(false);
         setMobilePane('pdf');
@@ -674,7 +732,11 @@ export function WorkspacePage() {
               : percent === undefined
                 ? 'Uploading'
                 : formatUploadProgressLabel(percent, detail);
-            setPreviews(prev => prev.map(p => p.id === localId ? { ...p, progress } : p));
+            setPreviews(prev => {
+              const current = prev.find(p => p.id === localId);
+              if (!current || current.progress === progress) return prev;
+              return prev.map(p => p.id === localId ? { ...p, progress, percent } : p);
+            });
           },
         } : options);
         const result = job ? await runJob(job, !!options?.resume, () => epoch === accountEpoch.current, send, message => {
@@ -695,13 +757,16 @@ export function WorkspacePage() {
       } catch (error) {
         if (!localId) throw error;
         if (generation === workspaceGeneration.current) {
-          setViewerSourceId(id => id === localId ? null : id);
+          // A failed cloud transfer must not close the reader or lose the page.
+          keepPreview = true;
+          setPreviews(prev => prev.map(p => p.id === localId
+            ? { ...p, percent: undefined, localOnly: true, progress: 'Upload failed · Local copy' } : p));
           setUploadError(file.name + ' · ' + (error instanceof Error ? error.message : 'Upload failed.'));
         }
         return;
       } finally {
         if (localId) runningJobs.current.delete(localId);
-        if (localId && !paused) {
+        if (localId && !paused && !keepPreview) {
           invalidateCachedPdfDocument(activeWorkspaceId, localId);
           setPreviews(prev => prev.filter(p => p.id !== localId));
         }
@@ -802,6 +867,7 @@ export function WorkspacePage() {
     setPendingSpaceName(null);
   }, []);
   const handleCloseUploadModal = useCallback(() => {
+    setUploadDraft(undefined);
     setUploadModalOpen(false);
     setUploadOnboarding(false);
   }, []);
@@ -818,6 +884,7 @@ export function WorkspacePage() {
     setMobilePane('pdf');
   }, []);
   const handleOpenUploadModal = useCallback(() => {
+    setUploadDraft(undefined);
     setUploadOnboarding(false);
     setUploadModalOpen(true);
   }, []);
@@ -908,8 +975,8 @@ export function WorkspacePage() {
   const handleSendQuestion = useCallback(
     async (question: string, useWebSearch = allowWebSearch, sourceIds = selectedSourceIds) => {
       if (!activeWorkspaceId || isStreaming || abortControllerRef.current) return;
-      if (sourceIds !== null && sourceIds.length === 0 && !(useWebSearch && !isDemoWorkspace)) {
-        setStreamError('Select a searchable source or turn on Web search to continue.');
+      if (sourceIds !== null && sourceIds.length === 0 && !(useWebSearch && webAvailable && !isDemoWorkspace && !sources.some(isSourceSearchable))) {
+        setStreamError('Select a searchable PDF to continue.');
         return;
       }
 
@@ -957,7 +1024,7 @@ export function WorkspacePage() {
           conversation_id: isDemoWorkspace ? null : activeConversationId,
           selected_source_ids: sourceIds ?? undefined,
           ...(!isDemoWorkspace && {
-            allow_web_search: useWebSearch,
+            allow_web_search: webAvailable && useWebSearch,
             preferred_provider: preferredProvider,
           }),
         },
@@ -1091,6 +1158,8 @@ export function WorkspacePage() {
       isStreaming,
       selectedSourceIds,
       allowWebSearch,
+      webAvailable,
+      sources,
       preferredProvider,
     ],
   );
@@ -1288,14 +1357,8 @@ export function WorkspacePage() {
         />
       ) : (
         <>
-          {localPreviews.map(p => (
-            <div key={p.id} className="flex items-center gap-3 px-4 py-1.5 text-xs bg-amber-50 text-amber-950 dark:bg-amber-950 dark:text-amber-100">
-              <span className="truncate">{p.filename}</span>
-              <span className="ml-auto shrink-0">{p.progress} · Local preview</span>
-            </div>
-          ))}
           {uploadError && (
-            <div role="alert" className="flex items-center gap-3 px-4 py-2 text-xs bg-red-50 text-red-900">
+            <div role="alert" className="flex items-center gap-3 px-4 py-2 text-xs bg-red-50 text-red-900 dark:bg-red-950 dark:text-red-100">
               <span className="min-w-0 break-words">{uploadError}</span>
               <button className="ml-auto shrink-0 underline" onClick={() => { setUploadError(''); handleOpenUploadModal(); }}>Choose PDF</button>
               <button aria-label="Dismiss upload error" onClick={() => setUploadError('')}><X size={16} /></button>
@@ -1325,7 +1388,7 @@ export function WorkspacePage() {
                       : FileText;
                 const badge =
                   item.value === 'sources'
-                    ? sources.length
+                    ? sources.length + localPreviews.length
                     : item.value === 'pdf' && viewerSourceId
                       ? `p.${viewerPage}`
                       : null;
@@ -1355,6 +1418,18 @@ export function WorkspacePage() {
           } transition-[width] duration-200`}
         >
           <SourcesPanel
+            previews={localPreviews}
+            loading={loadingSources}
+            onChoosePages={choosePages}
+            onClosePreview={id => {
+              invalidateCachedPdfDocument(activeWorkspaceId, id);
+              setPreviews(prev => prev.filter(p => p.id !== id));
+              if (viewerSourceId === id) {
+                setViewerSourceId(localPreviews.find(p => p.id !== id)?.id ?? sources[0]?.id ?? null);
+                setViewerPage(1);
+                setActiveCitation(null);
+              }
+            }}
             sources={sources}
             isDemoWorkspace={isDemoWorkspace}
             selectedSourceIds={selectedSourceIds}
@@ -1366,7 +1441,11 @@ export function WorkspacePage() {
             onSelectAllReady={handleSelectAllReady}
             onOpenSourceInViewer={handleOpenSourceInViewer}
             onOpenUploadModal={handleOpenUploadModal}
-            onQuickDropUpload={handleUploadSource}
+            onQuickDropUpload={async (file, docType) => {
+              setUploadDraft({ file, docType });
+              setUploadOnboarding(false);
+              setUploadModalOpen(true);
+            }}
             onRetrySource={handleRetrySource}
             onDeleteSource={async (id) => {
               const source = sources.find((item) => item.id === id);
@@ -1433,11 +1512,6 @@ export function WorkspacePage() {
                   }}
                 />
 
-                <span className="hidden xl:inline-flex items-center gap-1.5 pr-1.5 text-[11px] font-medium text-[#71717A] dark:text-[#8E92A4] truncate">
-                  {studioTab === 'chat'
-                    ? 'Grounded Q&A'
-                    : 'Syllabus Coverage'}
-                </span>
               </div>
 
             <div
@@ -1448,6 +1522,13 @@ export function WorkspacePage() {
               }
             >
               <ChatPanel
+                webAvailable={webAvailable && !isDemoWorkspace}
+                pendingUpload={localPreviews.some(p => !p.localOnly)}
+                previewOnly={localPreviews.some(p => p.localOnly)}
+                loadingSources={loadingSources}
+                onAddPdf={handleOpenUploadModal}
+                onChoosePages={choosePages}
+                previewId={(localPreviews.find(p => p.localOnly && p.id === viewerSourceId) ?? localPreviews.find(p => p.localOnly))?.id}
                 theme={theme}
                 workspaceId={activeWorkspaceId}
                 workspaceName={activeWorkspace?.name ?? null}
@@ -1530,6 +1611,8 @@ export function WorkspacePage() {
               apiClient={apiClient}
               workspaceId={activeWorkspaceId}
               sources={viewerSources}
+              onChoosePages={choosePages}
+              onOpenChat={() => { setStudioTab('chat'); setMobilePane('studio'); }}
               conversationId={activeConversationId}
               onCloudQuestion={!isStreaming && !apiClient.isOfflineDemo && !isDemoWorkspace
                 ? handleCloudQuestion : undefined}
@@ -1569,7 +1652,9 @@ export function WorkspacePage() {
             isOnboarding={uploadOnboarding}
             quotaUsage={quotaUsage}
             onClose={handleCloseUploadModal}
-            prepare={import.meta.env.VITE_DEVICE_SEARCH === 'true' ? prepare : undefined}
+            prepare={prepare}
+            initial={uploadDraft}
+            onPreview={previewOnly}
             onUpload={handleUploadSource}
           />
         </Suspense>

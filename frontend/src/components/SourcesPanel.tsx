@@ -24,6 +24,10 @@ import {
 import { Squircle } from './Squircle';
 
 interface SourcesPanelProps {
+  previews: { id: string; filename: string; progress: string; percent?: number; localOnly?: boolean }[];
+  loading: boolean;
+  onChoosePages: (id: string) => void;
+  onClosePreview: (id: string) => void;
   sources: SourceDocument[];
   isDemoWorkspace: boolean;
   /** null means all ready sources are included; array means explicit selection */
@@ -188,6 +192,7 @@ function StatusChip({ status }: { status: SourceStatus }) {
 }
 
 export const SourcesPanel = memo(function SourcesPanel({
+  previews, loading, onChoosePages, onClosePreview,
   sources,
   isDemoWorkspace,
   selectedSourceIds,
@@ -233,7 +238,8 @@ export const SourcesPanel = memo(function SourcesPanel({
       currentUserSourceCount: quotaUsage.sourceCount,
       currentUserStorageBytes: quotaUsage.storageBytes,
     });
-    if (err) {
+    if (err && !err.code.startsWith('USER_') &&
+        !(err.code === 'FILE_TOO_LARGE' && file.size <= UPLOAD_LIMITS.MAX_USER_STORAGE_BYTES)) {
       setDropError(err.message);
       return;
     }
@@ -255,7 +261,8 @@ export const SourcesPanel = memo(function SourcesPanel({
       currentUserSourceCount: quotaUsage.sourceCount,
       currentUserStorageBytes: quotaUsage.storageBytes,
     });
-    if (bufferedErr) {
+    if (bufferedErr && !bufferedErr.code.startsWith('USER_') &&
+        !(bufferedErr.code === 'FILE_TOO_LARGE' && bufferedFile.size <= UPLOAD_LIMITS.MAX_USER_STORAGE_BYTES)) {
       setDropError(bufferedErr.message);
       return;
     }
@@ -303,6 +310,9 @@ export const SourcesPanel = memo(function SourcesPanel({
           </button>
         )}
         <div className="flex-1 flex flex-col items-center gap-2 overflow-y-auto pt-1">
+          {previews.map(p => <button key={p.id} title={p.filename + ' · ' + p.progress}
+            aria-label={p.filename + ' · ' + p.progress} className="p-2 text-amber-600"
+            onClick={() => onOpenSourceInViewer(p.id)}><FileText size={17} /></button>)}
           {sources.map((src) => {
             const active = activeViewerSourceId === src.id;
             return (
@@ -360,7 +370,7 @@ export const SourcesPanel = memo(function SourcesPanel({
             Sources
           </h2>
           <span className="font-mono text-[11px] text-[#71717A] tabular-nums">
-            {sources.length}
+            {sources.length + previews.length}
           </span>
         </div>
         {onToggleCollapse && (
@@ -425,7 +435,7 @@ export const SourcesPanel = memo(function SourcesPanel({
             </div>
 
             <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-[#71717A] dark:text-[#8E92A4]">
-              <span>Drop PDF anywhere · tag as</span>
+              <span>Drop a PDF here as</span>
               <label htmlFor="quick-doc-type" className="sr-only">
                 Default document type for dropped PDF
               </label>
@@ -485,14 +495,30 @@ export const SourcesPanel = memo(function SourcesPanel({
 
       {/* Scrollable Sources List (exact 12px horizontal rail inset matching notice card) */}
       <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-1.5 min-h-0">
-        {sources.length === 0 ? (
+        {previews.map(p => (
+          <div key={p.id} className="rounded-xl bg-amber-500/[.07] border border-amber-500/25 p-3 space-y-2 text-xs">
+            <button className="flex items-start gap-2 text-left w-full font-medium"
+              title={p.filename} onClick={() => onOpenSourceInViewer(p.id)}>
+              <FileText size={16} className="shrink-0 text-amber-600 dark:text-amber-400"/>
+              <span className="line-clamp-2 break-all">{p.filename}</span>
+            </button>
+            {p.percent != null && <progress aria-label="PDF upload" max={100} value={p.percent}
+              className="block w-full h-1.5 accent-[#D4943A]" />}
+            <p className="text-zinc-600 dark:text-zinc-300 tabular-nums">{p.progress}</p>
+            {p.localOnly && <div className="flex items-center justify-between">
+              <button onClick={() => onChoosePages(p.id)} className="text-amber-800 dark:text-amber-300 font-medium">Upload pages</button>
+              <button onClick={() => onClosePreview(p.id)}>Close</button>
+            </div>}
+          </div>
+        ))}
+        {!sources.length && !previews.length ? (
           <div className="py-10 px-4 text-center space-y-2">
             <FileText
               className="w-6 h-6 text-[#A1A1AA] dark:text-[#3F4354] mx-auto"
               aria-hidden="true"
             />
             <p className="text-xs text-[#71717A] dark:text-[#8E92A4]">
-              No PDF sources yet.
+              {loading ? 'Loading PDFs…' : 'No PDFs in this space yet.'}
             </p>
           </div>
         ) : (
@@ -563,10 +589,10 @@ export const SourcesPanel = memo(function SourcesPanel({
                       <div className="flex items-center flex-wrap gap-1.5 text-[11px] text-[#71717A] dark:text-[#8E92A4]">
                         <span>{DOC_TYPE_LABELS[source.doc_type]}</span>
                         <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">
-                          {source.total_pages ? `${source.total_pages}p` : '—'}
-                        </span>
-                        <span aria-hidden="true">·</span>
+                        {!!source.total_pages && <>
+                          <span className="tabular-nums">{source.total_pages}p</span>
+                          <span aria-hidden="true">·</span>
+                        </>}
                         <StatusChip status={source.status} />
                       </div>
                       {isReady && (source.extraction_summary.ocr_pages ?? 0) > 0 && (
@@ -583,16 +609,15 @@ export const SourcesPanel = memo(function SourcesPanel({
                     </div>
                   </button>
 
-                  <div className="flex items-center gap-1 pt-1 shrink-0">
+                  {isSearchable && <div className="flex items-center gap-1 pt-1 shrink-0">
                     <input
                       type="checkbox"
                       checked={isChecked}
-                      disabled={!isSearchable}
                       onChange={() => onToggleSelectSource(source.id)}
                       aria-label={`Include ${source.filename} in Q&A`}
                       className="h-3.5 w-3.5 rounded accent-[#D4943A] border-black/20 dark:border-white/20 disabled:opacity-35 cursor-pointer"
                     />
-                  </div>
+                  </div>}
                 </div>
 
                 {/* Live page ingestion bar */}
@@ -613,12 +638,16 @@ export const SourcesPanel = memo(function SourcesPanel({
                 {/* Error & Action Row for owned sources */}
                 {source.status === 'failed' && source.error_message && (
                   <p className="relative z-10 mt-1.5 pl-8 text-[11px] text-red-600 dark:text-red-400 leading-snug">
-                    {source.error_message}
+                    {source.error_code === 'OCR_PAGE_LIMIT_EXCEEDED'
+                      ? 'Too many scanned pages. Choose up to 40 pages to study, or remove this file to free storage.'
+                      : source.error_message}
                   </p>
                 )}
 
                 {!isDemoWorkspace && source.status !== 'deleting' && (
-                  <div className="relative z-10 mt-1.5 pl-8 flex items-center gap-2 opacity-80 group-hover:opacity-100">
+                  <div className="relative z-10 mt-1.5 pl-8 flex flex-wrap items-center gap-3 opacity-90 group-hover:opacity-100">
+                    {source.status === 'failed' && source.error_code === 'OCR_PAGE_LIMIT_EXCEEDED' &&
+                      <button onClick={() => onChoosePages(source.id)} className="text-xs text-[#8F550B] dark:text-[#F0BC68] font-medium">Choose pages</button>}
                     {source.status === 'failed' && source.retryable && (
                       <button
                         type="button"
@@ -637,7 +666,7 @@ export const SourcesPanel = memo(function SourcesPanel({
                       className="inline-flex items-center gap-1 text-[11px] text-[#71717A] hover:text-red-500 transition-colors"
                     >
                       <Trash2 className="w-3 h-3" aria-hidden="true" />
-                      Remove
+                      Remove{source.status === 'failed' && source.size_bytes > 0 ? ' · ' + formatBytes(source.size_bytes) : ''}
                     </button>
                   </div>
                 )}
@@ -652,7 +681,7 @@ export const SourcesPanel = memo(function SourcesPanel({
         <div className="px-4 py-3 border-t border-black/[0.05] dark:border-white/[0.06] space-y-1.5 shrink-0">
           <div className="flex items-center justify-between text-[11px] text-[#71717A] dark:text-[#8E92A4] tabular-nums">
             <span>
-              {quotaUsage.sourceCount}/{UPLOAD_LIMITS.MAX_USER_SOURCES} sources
+              Account · {quotaUsage.sourceCount}/{UPLOAD_LIMITS.MAX_USER_SOURCES} files
             </span>
             <span>
               {formatBytes(quotaUsage.storageBytes)}/{UPLOAD_LIMITS.MAX_USER_STORAGE_MB} MB
@@ -662,15 +691,7 @@ export const SourcesPanel = memo(function SourcesPanel({
             <div
               className="h-full bg-gradient-to-r from-[#D4943A] to-[#F0BE6D] rounded-full transition-all"
               style={{
-                width: `${Math.min(
-                  100,
-                  Math.max(
-                    3,
-                    Math.round(
-                      (quotaUsage.sourceCount / UPLOAD_LIMITS.MAX_USER_SOURCES) * 100,
-                    ),
-                  ),
-                )}%`,
+                width: `${Math.min(100, quotaUsage.storageBytes / UPLOAD_LIMITS.MAX_USER_STORAGE_BYTES * 100)}%`,
               }}
             />
           </div>

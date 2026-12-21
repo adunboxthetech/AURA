@@ -28,6 +28,7 @@ export default defineConfig(() => {
         },
       },
     ],
+    worker: { format: 'es' as const },
     build: {
       assetsInlineLimit: 24576,
     },

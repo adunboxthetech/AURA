@@ -1,5 +1,5 @@
 import { quickAnswer } from './quickAnswer';
-import { isSubstantivePageText } from './pdfScanInspect';
+import { readPageText, isSubstantivePageText } from './pdfScanInspect';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 
 function normalize(text: string) {
@@ -85,12 +85,7 @@ export class DeviceSearch {
       // Bound a stalled PDF.js batch without launching more work on a stuck worker.
       const batch = Promise.all(Array.from({ length: count }, async (_, i) => {
         try {
-          const page = await doc.getPage(start + i);
-          if (this.stopped) return '';
-          const content = await page.getTextContent();
-          if (this.stopped) return '';
-          return content.items.map(item => 'str' in item
-            ? item.str + (item.hasEOL ? '\n' : ' ') : '').join('');
+          return await readPageText(doc, start + i);
         } catch { return ''; } // Cloud extraction/OCR is independent.
       }));
       let timer: ReturnType<typeof setTimeout>;

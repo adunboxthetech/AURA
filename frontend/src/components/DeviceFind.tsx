@@ -7,10 +7,13 @@ export function DeviceFind({
   sync,
   jump,
   cloud,
-  failed,
+  failed, localOnly, onChoosePages, onOpenChat,
 }: {
   cloud?: (question: string) => void;
+  onChoosePages?: () => void;
+  onOpenChat?: () => void;
   failed: boolean;
+  localOnly: boolean;
   search: DeviceSearch;
   total: number;
   sync: string;
@@ -35,7 +38,22 @@ export function DeviceFind({
     ask('');
     setQuery('');
   }, [asked, done, answer, allowCloud, cloud, failed]);
-  const results = asked ? [] : search.index.find(query);
+  const results = useMemo(() => asked || !query.trim() ? [] : search.index.find(query),
+    [asked, search, query, indexed]);
+  const action = onChoosePages ?? onOpenChat;
+  const shortcut = action && (
+    <button type="button" className="lg:hidden shrink-0 text-amber-800 dark:text-amber-300 font-semibold py-2"
+      onClick={action}>
+      {onChoosePages ? 'Choose pages' : 'Open chat'}
+    </button>
+  );
+  if (done && !indexed) {
+    return <div className="flex items-center justify-between gap-2 px-4 py-2 text-xs border-b border-current/10 text-zinc-600 dark:text-zinc-300"
+      data-testid="device-find" data-indexed="0" data-done="true">
+      <span>{scanned ? 'No local text to search' : 'Local text unavailable'}{sync && ' · ' + sync}</span>
+      {shortcut}
+    </div>;
+  }
   return (
     <div
       className="relative shrink-0 px-3 py-2 border-b border-current/10 text-xs"
@@ -78,34 +96,20 @@ export function DeviceFind({
           Ask
         </button>
       </form>
-      {!failed && (
+      {!failed && !localOnly && query.trim() && (
         <label className="mt-1 flex gap-1 items-center">
           <input
             type="checkbox"
             checked={allowCloud}
             onChange={(e) => setAllowCloud(e.target.checked)}
           />
-          Ask cloud chat about this PDF if no local excerpt matches
+          Use chat if no excerpt matches
         </label>
       )}
-      <div className="mt-1 opacity-80">
-        {done
-          ? scanned > 0
-            ? `${indexed}/${total} searchable · ${scanned} scanned (OCR needed)`
-            : `${indexed}/${total} pages on device`
-          : `Reading ${processed}/${total}${scanned > 0 ? ` · ${scanned} scanned` : ''}`}
-        {' · '}
-        {sync}
-        {done && scanned > 0 && (
-          <div>
-            {indexed === 0
-              ? 'No embedded text found. Upload must finish so cloud OCR can extract text, or turn on Web Search in Chat.'
-              : 'Some pages look scanned. Cloud OCR will extract those pages in the background.'}
-          </div>
-        )}
-        {done && scanned === 0 && indexed < total && (
-          <div>Local search is incomplete. Cloud chat can check the full PDF.</div>
-        )}
+      <div className="mt-1 flex items-center justify-between gap-2">
+        <span className="opacity-80">{done ? `${indexed} of ${total} pages searchable locally` : `Reading page ${processed} of ${total}…`}
+        {sync && ' · ' + sync}</span>
+        {shortcut}
       </div>
       {query.trim() && (
         <div className="absolute inset-x-0 top-full z-50 max-h-[32dvh] overflow-auto bg-white dark:bg-zinc-950 shadow-lg">
@@ -125,8 +129,8 @@ export function DeviceFind({
                   <strong>On-device excerpt · Page {answer.page}</strong>
                   <blockquote>{answer.quote}</blockquote>
                 </button>
-              ) : failed ? (
-                'No confident excerpt. Cloud processing failed.'
+              ) : failed || localOnly ? (
+                'No matching excerpt in the local text.'
               ) : allowCloud ? (
                 'No confident excerpt. Waiting for cloud chat…'
               ) : (

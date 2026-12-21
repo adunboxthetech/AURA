@@ -41,10 +41,14 @@ interface PdfViewerPaneProps {
   sources: (Pick<SourceDocument, 'id' | 'filename'> & {
     status?: string;
     progress?: string;
+    localOnly?: boolean;
+    percent?: number;
     total_pages?: number | null;
     extraction_summary?: SourceDocument['extraction_summary'];
   })[];
   localFile?: File;
+  onChoosePages: (id: string) => void;
+  onOpenChat: () => void;
   onCloudQuestion?: (question: string, sourceId: string) => void;
   conversationId?: string | null;
   activeSourceId: string | null;
@@ -192,7 +196,7 @@ export const PdfViewerPane = memo(function PdfViewerPane({
   workspaceId,
   sources,
   localFile,
-  onCloudQuestion,
+  onCloudQuestion, onOpenChat, onChoosePages,
   conversationId,
   activeSourceId,
   activePage,
@@ -214,6 +218,9 @@ export const PdfViewerPane = memo(function PdfViewerPane({
       isAdopted(workspaceId, activeSourceId, loadedDoc.doc)) ? loadedDoc.doc : null;
   const deviceSearch = pdfDoc && deviceIndexes.get(pdfDoc);
   const syncSource = sources.find(s => s.id === activeSourceId);
+  const indexedPages = syncSource?.extraction_summary?.indexed_pages ?? 0;
+  const canChat = syncSource?.status === 'ready' ||
+    ((syncSource?.status === 'parsing' || syncSource?.status === 'indexing') && indexedPages > 0);
   const numPages = pdfDoc ? pdfDoc.numPages : 0;
   const [zoom, setZoom] = useState<number>(FIT_ZOOM);
   const [liveZoom, setLiveZoom] = useState<number>(FIT_ZOOM);
@@ -1443,13 +1450,18 @@ export const PdfViewerPane = memo(function PdfViewerPane({
 
       {deviceSearch && <DeviceFind key={deviceSearch.id + ':' + conversationId} search={deviceSearch}
         failed={syncSource?.status === 'failed'}
-        cloud={syncSource && (syncSource.status === 'ready' || ((syncSource.status === 'parsing' || syncSource.status === 'indexing') && (syncSource.extraction_summary?.indexed_pages ?? 0) > 0)) && onCloudQuestion
+        localOnly={!!syncSource?.localOnly}
+        onChoosePages={syncSource?.localOnly ? () => onChoosePages(syncSource.id) : undefined}
+        onOpenChat={canChat ? onOpenChat : undefined}
+        cloud={syncSource && canChat && onCloudQuestion
           ? question => onCloudQuestion(question, syncSource.id) : undefined} total={numPages}
-        sync={syncSource?.progress ?? (syncSource?.status === 'ready' ? 'Cloud ready'
-          : syncSource?.status === 'failed' ? 'Cloud processing failed'
-          : (syncSource?.extraction_summary?.indexed_pages ?? 0) > 0
-            ? `${syncSource?.extraction_summary?.indexed_pages}/${syncSource?.total_pages ?? numPages} indexed · OCR running`
-            : 'Syncing · keep open')}
+        sync={syncSource?.localOnly ? 'Read only'
+          : syncSource?.progress ? (syncSource.progress.startsWith('Uploading')
+              ? syncSource.percent == null ? 'Uploading' : `Uploading ${syncSource.percent}%`
+              : syncSource.progress)
+          : syncSource?.status === 'ready' ? 'Chat ready'
+          : syncSource?.status === 'failed' ? 'Preview only'
+          : canChat ? `${indexedPages}/${syncSource?.total_pages ?? numPages} pages in chat` : 'Processing'}
         jump={page => { onClearCitation(); onPageChange(page); }} />}
 
       {/* OCR Citation Callout Banner (when extraction_method === 'ocr') */}

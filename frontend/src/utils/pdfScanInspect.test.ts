@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  estimateUploadSeconds,
+  inspectPdfScanEstimate,
   formatEta,
   formatSpeed,
   formatUploadProgressLabel,
@@ -18,7 +18,7 @@ test('substantive page check ignores short watermarks and headers', () => {
   );
 });
 
-test('upload telemetry formats bytes, speed, ETA, part progress, and retries', () => {
+test('upload labels keep measured ETA and retries without part or bandwidth noise', () => {
   assert.equal(formatSpeed(25 * 1024), '25 KB/s');
   assert.equal(formatSpeed(2.5 * 1024 * 1024), '2.5 MB/s');
   assert.equal(formatEta(42), '~42s left');
@@ -35,12 +35,9 @@ test('upload telemetry formats bytes, speed, ETA, part progress, and retries', (
     retrying: true,
   });
   assert.match(label, /Uploading 12%/);
-  assert.match(label, /32 KB\/s/);
-  assert.match(label, /part 5\/39/);
+  assert.doesNotMatch(label, /KB\/s/);
+  assert.doesNotMatch(label, /part/);
   assert.match(label, /retrying/);
-
-  assert.ok((estimateUploadSeconds(10 * 1024 * 1024, 2) ?? 0) > 100);
-  assert.equal(estimateUploadSeconds(10 * 1024 * 1024, 0), null);
 });
 
 test('isSourceSearchable allows partially indexed processing sources only', () => {
@@ -49,4 +46,41 @@ test('isSourceSearchable allows partially indexed processing sources only', () =
   assert.equal(isSourceSearchable({ status: 'parsing', extraction_summary: { indexed_pages: 3 } }), true);
   assert.equal(isSourceSearchable({ status: 'indexing', extraction_summary: { indexed_pages: 12 } }), true);
   assert.equal(isSourceSearchable({ status: 'failed', extraction_summary: { indexed_pages: 3 } }), false);
+});
+
+function documentWithPages(total: number, text: (n: number) => string, y = 400) {
+  return {
+    numPages: total,
+    async getPage(n: number) {
+      return { view: [0, 0, 600, 800], async getTextContent() {
+        return { items: [{ str: text(n), transform: [1, 0, 0, 1, 30, y], height: 10 }] };
+      } };
+    },
+  } as unknown as import('pdfjs-dist').PDFDocumentProxy;
+}
+
+test('long URL watermarks and margin-only text do not make 152 scans searchable', async () => {
+  const link = 'https://www.example.com/in/long-profile-watermark-123456789';
+  const heading = 'A very long running header across the top of every textbook page';
+  for (const doc of [documentWithPages(152, () => link), documentWithPages(152, () => heading, 770)]) {
+    const scan = await inspectPdfScanEstimate(doc);
+    assert.equal(scan.exceedsOcrLimit, true);
+    assert.ok(scan.scannedSampled > 40);
+    assert.ok(scan.sampledPages < 152);
+  }
+});
+
+test('a sample projection cannot reject a mixed PDF at the exact OCR limit', async () => {
+  const text = 'Embedded text describing the support vector machine training process in detail.';
+  const scan = await inspectPdfScanEstimate(documentWithPages(152, n => n <= 40 ? '' : text));
+  assert.equal(scan.exceedsOcrLimit, false);
+  assert.equal(scan.scannedSampled, 40);
+  assert.equal((await inspectPdfScanEstimate(documentWithPages(152, () => text))).sampledPages, 12);
+});
+
+test('a sparse cover does not delay a digital paper for a full text pass', async () => {
+  const doc = documentWithPages(152, n => n === 1 ? '' : 'A complete page of searchable engineering concepts and examples.');
+  const scan = await inspectPdfScanEstimate(doc);
+  assert.equal(scan.sampledPages, 12);
+  assert.equal(scan.exceedsOcrLimit, false);
 });

@@ -6,6 +6,8 @@
 
 A split-screen workspace places a source-grounded streaming chat and course controls beside a PDF viewer. Citation clicks jump to the cited page. Students can upload searchable PDFs up to the configured limits; scanned pages use local Tesseract OCR, subject to a separate scanned-page limit. OCR also checks for scanned bodies beneath selectable headers or footers. Curriculum audits distinguish past-paper questions from likely explanations and retain citations for both. A read-only demo workspace lets visitors try the product without signing up. `OFFLINE_DEMO_MODE` supports viva demos without network/provider calls.
 
+For a scanned textbook, open **Add PDF** and choose a section of up to 40 consecutive pages, or **Read without uploading** to keep the full book on this device for the session. The browser prepares a separate PDF with the original page range in its filename. Citation page 1 refers to the first page of that section. The copy omits links and annotations. The original stays unchanged. Chat becomes available as pages are indexed. Web search is opt-in on installations with a configured provider. See [how uploads work](docs/ARCHITECTURE.md).
+
 ## Architecture and cost
 
 Vercel Hobby hosts the React/Vite frontend. Neon Free provides Postgres (`pgvector` + `tsvector`), S3-compatible object storage, and managed auth from day one. FastAPI runs as a Docker container on Azure Container Apps through the active Azure for Students period, then the same stateless image can move to Render Free or a comparable no-card host without migrating database or file storage. Free quotas and terms can change; the app must not auto-upgrade or silently incur charges.

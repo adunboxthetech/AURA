@@ -22,14 +22,21 @@ export function PrivacyBanner({ onDismiss, offline }: PrivacyBannerProps) {
           className="w-3.5 h-3.5 text-[#A66A14] dark:text-[#E2A44D] shrink-0"
           aria-hidden="true"
         />
-        <p className="leading-snug">
-          <span className="font-medium text-[#18181B] dark:text-[#E4E4E7]">
-            Privacy
-          </span>{' '}
-          {offline
-            ? 'Offline demo. Simulated accounts, documents and answers stay in this browser. Use sample data only.'
-            : 'PDFs stay in private cloud storage. Google may process extracted text and queries for search. Groq or Gemini receives your question and selected excerpts. When review is enabled, Gemini also checks the answer against cited passages. Follow-ups can include recent questions. If enabled, web search sends a standalone query. Use only material you can share.'}
-        </p>
+        {offline ? (
+          <p>Offline demo. Simulated accounts, documents and answers stay in this browser. Use sample data only.</p>
+        ) : (
+          <details className="leading-snug">
+            <summary className="cursor-pointer font-medium text-zinc-800 dark:text-zinc-200">
+              Uploads are private. How AI uses your PDFs
+            </summary>
+            <p className="mt-1 max-w-3xl">
+              Uploaded files use private cloud storage. Google may process extracted text and queries for search.
+              Groq or Gemini receives your question and selected excerpts. When review is enabled, Gemini checks
+              answers against cited passages. Follow-ups can include recent questions. Optional web search sends
+              a standalone query. Only upload material you can share.
+            </p>
+          </details>
+        )}
       </div>
       <button
         type="button"

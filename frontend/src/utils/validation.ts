@@ -15,7 +15,7 @@ export const UPLOAD_LIMITS = {
 } as const;
 
 export const OCR_PAGE_LIMIT_RECOVERY_MESSAGE =
-  'This PDF has more scanned pages than this free demo can process. Upload chapters separately or provide a searchable PDF.';
+  'This PDF needs more text recognition than one upload allows. Choose a smaller page range or a searchable PDF.';
 
 export interface UploadValidationInput {
   filename: string;
