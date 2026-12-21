@@ -46,6 +46,20 @@ export class ApiClientError extends Error {
 
 export type UploadPhase = 'uploading' | 'processing';
 
+/**
+ * Treat HTTP 412 (Precondition Failed on `If-None-Match: *`) as committed only
+ * after a prior attempt on the same ticket-scoped URL (retry or resumed ticket),
+ * since storage already holds that exact key and `/finish` re-verifies bytes + SHA-256.
+ */
+export function isPartUploadCommitted(
+  status: number,
+  attempt: number,
+  resumed: boolean,
+): boolean {
+  if (status >= 200 && status < 300) return true;
+  return status === 412 && (attempt > 0 || resumed);
+}
+
 export interface UploadProgress {
   bytesUploaded?: number;
   totalBytes?: number;
@@ -670,6 +684,7 @@ export class HttpAuraApiClient implements AuraApiClient {
               const piece = urls.length === 1 ? body : body.slice(i * width, (i + 1) * width);
               let lastErr: unknown = null;
               let result: Response | null = null;
+              let committed = false;
               for (let attempt = 0; attempt < 3; attempt++) {
                 try {
                   checkSession();
@@ -685,7 +700,11 @@ export class HttpAuraApiClient implements AuraApiClient {
                       emitTelemetry(Math.min(urls.length, complete.size + 1), attempt > 0);
                     },
                   );
-                  if (result.ok || (result.status < 500 && result.status !== 403 && result.status !== 429)) {
+                  if (isPartUploadCommitted(result.status, attempt, Boolean(previous))) {
+                    committed = true;
+                    break;
+                  }
+                  if (result.status < 500 && result.status !== 403 && result.status !== 429) {
                     break;
                   }
                   if (result.status === 403) {
@@ -709,7 +728,7 @@ export class HttpAuraApiClient implements AuraApiClient {
                 allOk = false;
                 return;
               }
-              if (!result.ok) {
+              if (!committed) {
                 allOk = false;
                 if (job) {
                   failed = new TypeError('Transfer interrupted.');
