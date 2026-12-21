@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import logging
 import math
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
+from time import perf_counter
 
 import pymupdf
 from PIL import Image
@@ -129,6 +131,15 @@ def _has_scanned_body(page: pymupdf.Page, text_page: pymupdf.TextPage) -> bool:
         return mask.histogram()[0] <= size * size * 0.75
 
 
+def _clean_text(text: str, page: int, method: str) -> str:
+    if "\x00" in text:
+        logging.getLogger(__name__).warning(
+            "Removed PDF NULs page=%d method=%s count=%d", page, method, text.count("\x00")
+        )
+        return text.replace("\x00", "")
+    return text
+
+
 def _extract_embedded_pass(
     data: bytes,
     *,
@@ -159,7 +170,7 @@ def _extract_embedded_pass(
         for idx in range(total_pages):
             page = doc[idx]
             text_page = page.get_textpage(flags=pymupdf.TEXTFLAGS_TEXT)
-            raw_text = text_page.extractText()
+            raw_text = _clean_text(text_page.extractText(), idx + 1, "embedded")
             embedded_texts.append(raw_text)
             page_needs_ocr = (
                 len(raw_text.strip()) < ocr_min_text_chars or _has_scanned_body(page, text_page)
@@ -180,22 +191,52 @@ def _render_single_page_png(
     render_dpi: int,
     max_pixels: int,
 ) -> bytes:
-    """Thread-confined PyMuPDF render of a single page to PNG bytes."""
+    """Thread-confined PyMuPDF render of a single page to grayscale PNG bytes."""
     doc = pymupdf.open(stream=data, filetype="pdf")
     try:
-        page = doc[page_index]
-        zoom = render_dpi / 72.0
-        rect = page.rect
-        width = max(1.0, float(rect.width))
-        height = max(1.0, float(rect.height))
-        projected_pixels = (width * zoom) * (height * zoom)
-        if projected_pixels > max_pixels:
-            zoom = math.sqrt(max_pixels / (width * height))
-        matrix = pymupdf.Matrix(zoom, zoom)
-        pixmap = page.get_pixmap(matrix=matrix, alpha=False)
-        return pixmap.tobytes("png")
+        return _render_doc_page_png(doc, page_index=page_index, render_dpi=render_dpi, max_pixels=max_pixels)
     finally:
         doc.close()
+
+
+def _render_doc_page_png(
+    doc: pymupdf.Document,
+    *,
+    page_index: int,
+    render_dpi: int,
+    max_pixels: int,
+) -> bytes:
+    page = doc[page_index]
+    zoom = render_dpi / 72.0
+    rect = page.rect
+    width = max(1.0, float(rect.width))
+    height = max(1.0, float(rect.height))
+    projected_pixels = (width * zoom) * (height * zoom)
+    if projected_pixels > max_pixels:
+        zoom = math.sqrt(max_pixels / (width * height))
+    matrix = pymupdf.Matrix(zoom, zoom)
+    pixmap = page.get_pixmap(matrix=matrix, colorspace=pymupdf.csGRAY, alpha=False)
+    return pixmap.tobytes("png")
+
+
+class _PdfRenderSession:
+    """Reuses one PyMuPDF document handle inside the single-threaded PyMuPDF executor."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._doc: pymupdf.Document | None = None
+
+    def render_page_png(self, page_index: int, *, render_dpi: int, max_pixels: int) -> bytes:
+        if self._doc is None:
+            self._doc = pymupdf.open(stream=self._data, filetype="pdf")
+        return _render_doc_page_png(
+            self._doc, page_index=page_index, render_dpi=render_dpi, max_pixels=max_pixels
+        )
+
+    def close(self) -> None:
+        if self._doc is not None:
+            self._doc.close()
+            self._doc = None
 
 
 async def extract_pdf_pages(
@@ -205,8 +246,9 @@ async def extract_pdf_pages(
     ocr_engine: OcrEngine,
     ocr_semaphore: asyncio.Semaphore,
     on_page_done: Callable[[int, int, int, int], Awaitable[None]] | None = None,
+    on_pages_ready: Callable[[list[ExtractedPage]], Awaitable[None]] | None = None,
 ) -> ExtractedDocument:
-    """Extract per-page text with PyMuPDF and bounded sequential Tesseract OCR."""
+    """Extract per-page text with PyMuPDF and bounded sequential grayscale Tesseract OCR."""
     total_pages, embedded_texts, needs_ocr, ocr_required_count = await run_in_pymupdf_thread(
         _extract_embedded_pass,
         data,
@@ -219,46 +261,86 @@ async def extract_pdf_pages(
             ocr_pages=ocr_required_count, max_ocr_pages=settings.max_ocr_pages
         )
 
-    pages: list[ExtractedPage] = []
+    pages: list[ExtractedPage | None] = [None] * total_pages
     embedded_done = 0
     ocr_done = 0
 
+    # When OCR is required and progressive callback is supplied, publish embedded
+    # pages immediately so users can search/chat with digital pages while OCR runs.
+    embedded_batch: list[ExtractedPage] = []
     for idx in range(total_pages):
-        page_number = idx + 1
         if not needs_ocr[idx]:
-            text = embedded_texts[idx].strip()
-            method = ExtractionMethod.EMBEDDED
-            embedded_done += 1
-        else:
-            async with ocr_semaphore:
-                png_bytes = await run_in_pymupdf_thread(
-                    _render_single_page_png,
-                    data,
-                    page_index=idx,
-                    render_dpi=settings.ocr_render_dpi,
-                    max_pixels=settings.ocr_max_page_pixels,
-                )
-                recognized = await ocr_engine.recognize(
-                    png_bytes,
-                    timeout_seconds=settings.ocr_page_timeout_seconds,
-                )
-            text = recognized.strip() or embedded_texts[idx].strip()
-            method = ExtractionMethod.OCR
-            ocr_done += 1
-
-        pages.append(
-            ExtractedPage(
-                page_number=page_number,
-                text=text,
-                extraction_method=method,
+            page = ExtractedPage(
+                page_number=idx + 1,
+                text=embedded_texts[idx].strip(),
+                extraction_method=ExtractionMethod.EMBEDDED,
             )
-        )
-        if on_page_done is not None:
-            await on_page_done(page_number, total_pages, embedded_done, ocr_done)
+            pages[idx] = page
+            embedded_done += 1
+            if ocr_required_count > 0 and on_pages_ready is not None:
+                embedded_batch.append(page)
+            if on_page_done is not None and ocr_required_count == 0:
+                await on_page_done(idx + 1, total_pages, embedded_done, ocr_done)
 
+    if embedded_batch and on_pages_ready is not None:
+        if on_page_done is not None:
+            await on_page_done(embedded_done, total_pages, embedded_done, 0)
+        await on_pages_ready(embedded_batch)
+
+    if ocr_required_count > 0:
+        if not embedded_batch and on_page_done is not None:
+            await on_page_done(0, total_pages, embedded_done, 0)
+        session = _PdfRenderSession(data)
+        pending_ocr: list[ExtractedPage] = []
+        last_flush = perf_counter()
+        try:
+            for idx in range(total_pages):
+                if not needs_ocr[idx]:
+                    continue
+                page_number = idx + 1
+                async with ocr_semaphore:
+                    png_bytes = await run_in_pymupdf_thread(
+                        session.render_page_png,
+                        idx,
+                        render_dpi=settings.ocr_render_dpi,
+                        max_pixels=settings.ocr_max_page_pixels,
+                    )
+                    recognized = await ocr_engine.recognize(
+                        png_bytes,
+                        timeout_seconds=settings.ocr_page_timeout_seconds,
+                    )
+                text = (
+                    _clean_text(recognized, page_number, "ocr").strip()
+                    or embedded_texts[idx].strip()
+                )
+                ocr_page = ExtractedPage(
+                    page_number=page_number,
+                    text=text,
+                    extraction_method=ExtractionMethod.OCR,
+                )
+                pages[idx] = ocr_page
+                ocr_done += 1
+                if on_pages_ready is not None:
+                    pending_ocr.append(ocr_page)
+                    should_flush = (
+                        ocr_done == 1
+                        or ocr_done == ocr_required_count
+                        or len(pending_ocr) >= 3
+                        or perf_counter() - last_flush >= 6.0
+                    )
+                    if should_flush:
+                        await on_pages_ready(pending_ocr)
+                        pending_ocr = []
+                        last_flush = perf_counter()
+                if on_page_done is not None:
+                    await on_page_done(embedded_done + ocr_done, total_pages, embedded_done, ocr_done)
+        finally:
+            await run_in_pymupdf_thread(session.close)
+
+    final_pages = [p for p in pages if p is not None]
     return ExtractedDocument(
         total_pages=total_pages,
         embedded_pages=embedded_done,
         ocr_pages=ocr_done,
-        pages=pages,
+        pages=final_pages,
     )

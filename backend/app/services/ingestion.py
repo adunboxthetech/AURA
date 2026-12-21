@@ -50,7 +50,13 @@ class _Upload:
 class ChunkIndexer(Protocol):
     """Indexes persisted chunks before ingestion marks a source ready."""
 
-    async def index_chunks(self, source: SourceRecord, chunks: list[ChunkRecord]) -> None: ...
+    async def index_chunks(
+        self,
+        source: SourceRecord,
+        chunks: list[ChunkRecord],
+        *,
+        expected_status: SourceStatus = SourceStatus.INDEXING,
+    ) -> None: ...
 
 
 def _sanitize_upload_filename(raw_name: str | None) -> str:
@@ -85,19 +91,30 @@ class IngestionService:
 
         self._jobs: dict[tuple[str, UUID], set[asyncio.Event]] = {}
 
-    async def wait_for_change(self, owner: str, workspace: UUID):
-        # Wake all listeners on the first local completion. Remote workers and
-        # restarts fall through to a regular authoritative database read.
-        events = self._jobs.get((owner, workspace))
+    def _pulse_jobs(self, owner: str, workspace: UUID) -> None:
+        key = (owner, workspace)
+        events = self._jobs.get(key)
         if not events:
             return
-        tasks = [asyncio.create_task(event.wait()) for event in events]
+        for event in list(events):
+            event.set()
+
+    async def wait_for_change(self, owner: str, workspace: UUID):
+        # Wake all listeners on the first local completion or progressive flush.
+        # Remote workers and restarts fall through to an authoritative DB read.
+        key = (owner, workspace)
+        if key not in self._jobs:
+            return
+        event = asyncio.Event()
+        self._jobs[key].add(event)
         try:
-            await asyncio.wait(tasks, timeout=1.25, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait_for(event.wait(), timeout=1.25)
+        except TimeoutError:
+            return
         finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            active = self._jobs.get(key)
+            if active is not None:
+                active.discard(event)
 
     async def _tracked_job(self, source: SourceRecord, upload: _Upload | None = None):
         key = (source.owner_id, source.workspace_id)
@@ -376,24 +393,94 @@ class IngestionService:
                 del buf
 
             last_page = last_ocr = 0
+            known_total: int | None = None
             last_flush = perf_counter()
+            indexed_pages = 0
+            progressive_batches = 0
+            prog_embedded = 0
+            prog_ocr = 0
+            chunk_count = 0
 
             async def _on_page_done(
                 processed: int, total: int, embedded: int, ocr: int
             ) -> None:
-                nonlocal last_page, last_ocr, last_flush
-                if (processed not in (1, total) and ocr == last_ocr
-                        and processed - last_page < 50 and perf_counter() - last_flush < 1):
+                nonlocal last_page, last_ocr, known_total, last_flush
+                if (
+                    known_total is not None
+                    and processed not in (1, total)
+                    and ocr == last_ocr
+                    and processed - last_page < 50
+                    and perf_counter() - last_flush < 1
+                ):
                     return
+                summary: dict[str, object] = {"embedded_pages": embedded, "ocr_pages": ocr}
+                if progressive_batches > 0:
+                    summary["indexed_pages"] = indexed_pages
+                    summary["progressive"] = True
                 await self._store.update_source_progress(
                     source_id,
                     expected_attempt=expected_attempt,
                     expected_status=SourceStatus.PARSING,
                     total_pages=total,
                     processed_pages=processed,
-                    extraction_summary={"embedded_pages": embedded, "ocr_pages": ocr},
+                    extraction_summary=summary,
                 )
-                last_page, last_ocr, last_flush = processed, ocr, perf_counter()
+                last_page, last_ocr, known_total, last_flush = processed, ocr, total, perf_counter()
+
+            async def _on_pages_ready(batch) -> None:
+                nonlocal indexed_pages, progressive_batches, prog_embedded, prog_ocr, chunk_count
+                batch_drafts = await asyncio.to_thread(chunk_extracted_pages, batch)
+                if batch_drafts:
+                    can_inline = isinstance(
+                        self._chunk_indexer, EmbeddingChunkIndexer
+                    ) and self._chunk_indexer.can_inline(len(batch_drafts))
+                    if can_inline:
+                        vectors = await self._chunk_indexer.local_vectors(
+                            [c.text for c in batch_drafts]
+                        )
+                        batch_drafts = [
+                            replace(c, embedding=v)
+                            for c, v in zip(batch_drafts, vectors, strict=True)
+                        ]
+                    if progressive_batches == 0:
+                        written_chunks = await self._store.replace_source_chunks(
+                            *scope,
+                            chunks=batch_drafts,
+                            expected_attempt=expected_attempt,
+                            expected_status=stage,
+                        )
+                    else:
+                        written_chunks = await self._store.append_source_chunks(
+                            *scope,
+                            chunks=batch_drafts,
+                            expected_attempt=expected_attempt,
+                            expected_status=stage,
+                        )
+                    if not can_inline:
+                        await self._chunk_indexer.index_chunks(
+                            source, written_chunks, expected_status=stage
+                        )
+                    chunk_count += len(written_chunks)
+                for p in batch:
+                    if p.extraction_method.value == "ocr":
+                        prog_ocr += 1
+                    else:
+                        prog_embedded += 1
+                indexed_pages += len(batch)
+                progressive_batches += 1
+                await self._store.update_source_progress(
+                    source_id,
+                    expected_attempt=expected_attempt,
+                    expected_status=SourceStatus.PARSING,
+                    processed_pages=indexed_pages,
+                    extraction_summary={
+                        "embedded_pages": prog_embedded,
+                        "ocr_pages": prog_ocr,
+                        "indexed_pages": indexed_pages,
+                        "progressive": True,
+                    },
+                )
+                self._pulse_jobs(source.owner_id, source.workspace_id)
 
             parsing = perf_counter()
             extracted = await extract_pdf_pages(
@@ -402,6 +489,7 @@ class IngestionService:
                 ocr_engine=self._ocr_engine,
                 ocr_semaphore=self._ocr_semaphore,
                 on_page_done=_on_page_done,
+                on_pages_ready=_on_pages_ready,
             )
             del pdf_bytes
             if upload is not None:
@@ -409,36 +497,58 @@ class IngestionService:
             parsed = perf_counter()
             logger.info("parse_ms=%.1f pages=%d ocr=%d", (parsed - parsing) * 1000,
                         extracted.total_pages, extracted.ocr_pages)
-            drafts = await asyncio.to_thread(chunk_extracted_pages, extracted.pages)
-            split = perf_counter()
-            fused = isinstance(self._chunk_indexer, EmbeddingChunkIndexer) and self._chunk_indexer.can_inline(len(drafts))
-            if fused:
-                vectors = await self._chunk_indexer.local_vectors([c.text for c in drafts])
-                drafts = [replace(c, embedding=v) for c,v in zip(drafts, vectors, strict=True)]
-            embedded = perf_counter()
-            chunks = await self._store.replace_source_chunks(
-                *scope,
-                chunks=drafts,
-                expected_attempt=expected_attempt,
-                expected_status=stage,
-            )
-            written = perf_counter()
-            indexing_source = await self._store.update_source_progress(
-                source_id,
-                expected_attempt=expected_attempt,
-                expected_status=stage,
-                status=SourceStatus.INDEXING,
-                total_pages=extracted.total_pages,
-                processed_pages=extracted.total_pages,
-                extraction_summary={
-                    "embedded_pages": extracted.embedded_pages,
-                    "ocr_pages": extracted.ocr_pages,
-                },
-            )
-            stage = SourceStatus.INDEXING
-            indexing = perf_counter()
-            if not fused:
-                await self._chunk_indexer.index_chunks(indexing_source, chunks)
+            if progressive_batches > 0:
+                split = embedded = written = parsed
+                fused = True
+                indexing_source = await self._store.update_source_progress(
+                    source_id,
+                    expected_attempt=expected_attempt,
+                    expected_status=stage,
+                    status=SourceStatus.INDEXING,
+                    total_pages=extracted.total_pages,
+                    processed_pages=extracted.total_pages,
+                    extraction_summary={
+                        "embedded_pages": extracted.embedded_pages,
+                        "ocr_pages": extracted.ocr_pages,
+                        "indexed_pages": extracted.total_pages,
+                        "progressive": True,
+                    },
+                )
+                stage = SourceStatus.INDEXING
+                indexing = perf_counter()
+            else:
+                drafts = await asyncio.to_thread(chunk_extracted_pages, extracted.pages)
+                split = perf_counter()
+                fused = isinstance(self._chunk_indexer, EmbeddingChunkIndexer) and self._chunk_indexer.can_inline(len(drafts))
+                if fused:
+                    vectors = await self._chunk_indexer.local_vectors([c.text for c in drafts])
+                    drafts = [replace(c, embedding=v) for c,v in zip(drafts, vectors, strict=True)]
+                embedded = perf_counter()
+                chunks = await self._store.replace_source_chunks(
+                    *scope,
+                    chunks=drafts,
+                    expected_attempt=expected_attempt,
+                    expected_status=stage,
+                )
+                written = perf_counter()
+                indexing_source = await self._store.update_source_progress(
+                    source_id,
+                    expected_attempt=expected_attempt,
+                    expected_status=stage,
+                    status=SourceStatus.INDEXING,
+                    total_pages=extracted.total_pages,
+                    processed_pages=extracted.total_pages,
+                    extraction_summary={
+                        "embedded_pages": extracted.embedded_pages,
+                        "ocr_pages": extracted.ocr_pages,
+                        "indexed_pages": extracted.total_pages,
+                        "progressive": False,
+                    },
+                )
+                stage = SourceStatus.INDEXING
+                indexing = perf_counter()
+                if not fused:
+                    await self._chunk_indexer.index_chunks(indexing_source, chunks)
             logger.info("index_ms=%.1f", (perf_counter() - indexing) * 1000)
             if await self._store.count_unembedded_chunks(*scope):
                 raise EmbeddingProviderError("Some chunks are missing valid embeddings.")
@@ -448,7 +558,10 @@ class IngestionService:
                 expected_status=stage,
                 status=SourceStatus.READY,
                 extraction_summary={
-                    "embedded_pages": extracted.embedded_pages, "ocr_pages": extracted.ocr_pages,
+                    "embedded_pages": extracted.embedded_pages,
+                    "ocr_pages": extracted.ocr_pages,
+                    "indexed_pages": extracted.total_pages,
+                    "progressive": progressive_batches > 0,
                     "timings_ms": {
                         "parse": round((parsed-parsing)*1000,1),
                         "chunk": round((split-parsed)*1000,1),
@@ -497,7 +610,7 @@ class IngestionService:
                 )
                 message = str(exc)
             retryable = False
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - record failure without exposing SQL parameters
             await self._store.update_source_progress(
                 source_id,
                 expected_attempt=expected_attempt,
@@ -508,7 +621,9 @@ class IngestionService:
                 retryable=True,
                 touch_heartbeat=False,
             )
-            logger.exception("Ingestion failed for source_id=%s", source_id)
+            # SQL exceptions may contain entire passages and bind parameters.
+            logger.error("Ingestion failed source_id=%s stage=%s exception=%s",
+                         source_id, stage.value, type(exc).__name__)
             return
 
         await self._store.update_source_progress(

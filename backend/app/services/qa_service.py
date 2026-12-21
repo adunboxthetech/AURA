@@ -22,6 +22,7 @@ from app.providers.protocol import (
     web_citation,
 )
 from app.providers.router import FailoverLLMRouter, close_stream
+from app.db.models import SourceStatus
 from app.repositories.protocols import Phase1Store, conversation_not_found
 from app.retrieval.rrf import FusedChunk
 from app.retrieval.service import HybridRetrievalService
@@ -54,6 +55,7 @@ class PreparedQuestion:
     selected_source_ids: tuple[UUID, ...]
     allow_web_search: bool
     preferred_provider: ProviderPreference
+    partial_status_message: str | None = None
 
 
 def _sse(request_id: str, event: str, **data: object) -> str:
@@ -131,9 +133,39 @@ class QAService:
         ):
             raise conversation_not_found()
 
-        await self._store.resolve_ready_source_ids(
-            workspace_id, owner_id, selected_source_ids, allow_demo=workspace.is_demo
+        resolved = await self._store.resolve_ready_source_ids(
+            workspace_id,
+            owner_id,
+            selected_source_ids,
+            allow_demo=workspace.is_demo,
+            include_partial=not workspace.is_demo,
         )
+        partial_message: str | None = None
+        if not workspace.is_demo and resolved:
+            sources = await self._store.list_sources(
+                workspace_id, owner_id, allow_demo=False
+            )
+            partial_sources = [
+                src
+                for src in sources
+                if src.id in set(resolved)
+                and src.status in (SourceStatus.PARSING, SourceStatus.INDEXING)
+            ]
+            if partial_sources:
+                if len(partial_sources) == 1:
+                    src = partial_sources[0]
+                    idx = int((src.extraction_summary or {}).get("indexed_pages", 0))
+                    tot = src.total_pages
+                    partial_message = (
+                        f"Searching {idx} of {tot} indexed pages while OCR continues…"
+                        if tot
+                        else f"Searching {idx} indexed pages while OCR continues…"
+                    )
+                else:
+                    partial_message = (
+                        f"Searching available indexed pages across {len(partial_sources)} "
+                        "sources still processing…"
+                    )
         return PreparedQuestion(
             workspace_id,
             owner_id,
@@ -143,6 +175,7 @@ class QAService:
             tuple(selected_source_ids),
             allow_web_search,
             preferred_provider,
+            partial_message,
         )
 
     def _evidence(self, question: str, chunks: Sequence[FusedChunk], enriched=False) -> list[FusedChunk]:
@@ -211,7 +244,11 @@ class QAService:
                     max_context_tokens=min(self._settings.max_context_tokens, MAX_CONTEXT_TOKENS),
                 )
 
-            yield event("status", stage="retrieving", message="Searching the selected sources.")
+            yield event(
+                "status",
+                stage="retrieving",
+                message=prepared.partial_status_message or "Searching the selected sources.",
+            )
             if await is_disconnected():
                 return
             result = await self._retrieval.retrieve(
@@ -220,6 +257,7 @@ class QAService:
                 query=rewritten_question,
                 selected_source_ids=prepared.selected_source_ids,
                 allow_demo=prepared.is_demo,
+                include_partial=not prepared.is_demo,
             )
             trace = [item.model_dump(mode="json") for item in result.retrieval_trace]
             fallback = False

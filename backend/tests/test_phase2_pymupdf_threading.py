@@ -46,7 +46,7 @@ async def test_pdf_preflight_extraction_and_rendering_share_one_worker(
         return wrapped
 
     monkeypatch.setattr(ingestion, "preflight_pdf_bytes", watch(ingestion.preflight_pdf_bytes))
-    for name in ("_extract_embedded_pass", "_render_single_page_png"):
+    for name in ("_extract_embedded_pass", "_render_doc_page_png"):
         monkeypatch.setattr(pdf_extractor, name, watch(getattr(pdf_extractor, name)))
 
     class FakeOcr:
@@ -80,7 +80,7 @@ async def test_pdf_preflight_extraction_and_rendering_share_one_worker(
     assert {name for name, _, _ in observed} == {
         "preflight_pdf_bytes",
         "_extract_embedded_pass",
-        "_render_single_page_png",
+        "_render_doc_page_png",
     }
     assert all(worker.startswith("pymupdf") for _, worker, _ in observed)
     assert len({ident for _, _, ident in observed}) == 1

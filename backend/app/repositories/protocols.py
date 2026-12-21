@@ -278,6 +278,12 @@ class ChunkCreate:
     content_sha256: str
     embedding: list[float] | None = None
 
+    def __post_init__(self) -> None:
+        # Reject missed normalization before hashing and persisted evidence diverge.
+        if ("\x00" in self.text or "\x00" in (self.section_heading or "")
+                or any("\x00" in segment["text"] for segment in self.page_segments_json)):
+            raise ValueError(f"Invalid NUL in chunk {self.ordinal} pages {self.page_start}-{self.page_end}")
+
 
 @dataclass(frozen=True)
 class ChunkRecord:
@@ -318,7 +324,10 @@ class ChunkCandidate:
 
 
 def filter_ready_source_selection(
-    sources: Sequence[tuple[UUID, SourceStatus]], selected_source_ids: Sequence[UUID] | None
+    sources: Sequence[tuple[UUID, SourceStatus]],
+    selected_source_ids: Sequence[UUID] | None,
+    *,
+    partial_ready_ids: set[UUID] | None = None,
 ) -> list[UUID]:
     statuses = dict(sources)
     selected = dict.fromkeys(selected_source_ids) if selected_source_ids else statuses
@@ -328,7 +337,16 @@ def filter_ready_source_selection(
             code="INVALID_SOURCE_SELECTION",
             message="One or more selected sources are invalid.",
         )
-    return [source_id for source_id in selected if statuses[source_id] == SourceStatus.READY]
+    allowed_partial = partial_ready_ids or set()
+    return [
+        source_id
+        for source_id in selected
+        if statuses[source_id] == SourceStatus.READY
+        or (
+            source_id in allowed_partial
+            and statuses[source_id] in (SourceStatus.PARSING, SourceStatus.INDEXING)
+        )
+    ]
 
 
 @dataclass(frozen=True)
@@ -570,6 +588,17 @@ class Phase1Store(Protocol):
         expected_status: SourceStatus | None = None,
     ) -> list[ChunkRecord]: ...
 
+    async def append_source_chunks(
+        self,
+        source_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        chunks: list[ChunkCreate],
+        *,
+        expected_attempt: int,
+        expected_status: SourceStatus | None = None,
+    ) -> list[ChunkRecord]: ...
+
     async def delete_source_chunks(
         self, source_id: UUID, workspace_id: UUID, owner_id: str, *,
         expected_attempt: int, expected_status: SourceStatus,
@@ -591,6 +620,7 @@ class Phase1Store(Protocol):
     async def update_chunk_embeddings(
         self, source_id: UUID, workspace_id: UUID, owner_id: str,
         embeddings: list[tuple[UUID, list[float]]], *, expected_attempt: int,
+        expected_status: SourceStatus = SourceStatus.INDEXING,
     ) -> int: ...
 
     async def count_unembedded_chunks(
@@ -604,6 +634,7 @@ class Phase1Store(Protocol):
         selected_source_ids: Sequence[UUID] | None,
         *,
         allow_demo: bool = True,
+        include_partial: bool = False,
     ) -> list[UUID]: ...
 
     async def search_dense_chunks(
@@ -615,6 +646,7 @@ class Phase1Store(Protocol):
         source_ids: Sequence[UUID],
         limit: int,
         allow_demo: bool = True,
+        include_partial: bool = False,
     ) -> list[ChunkCandidate]: ...
 
     async def search_lexical_chunks(
@@ -626,6 +658,7 @@ class Phase1Store(Protocol):
         source_ids: Sequence[UUID],
         limit: int,
         allow_demo: bool = True,
+        include_partial: bool = False,
     ) -> list[ChunkCandidate]: ...
 
     async def mark_source_deleting(

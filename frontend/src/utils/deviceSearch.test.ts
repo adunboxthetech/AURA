@@ -19,7 +19,17 @@ function mockDoc(numPages: number) {
   return { numPages, async getPage(n: number) {
     if (n === 2) throw Error('bad page');
     return { async getTextContent() {
-      return { items: n === 1 ? [] : [{ str: 'page ' + n, hasEOL: true }] };
+      return {
+        items:
+          n === 1
+            ? []
+            : [
+                {
+                  str: `Operating systems lecture note page ${n} covers scheduling and virtual memory.`,
+                  hasEOL: true,
+                },
+              ],
+      };
     } };
   } } as unknown as PDFDocumentProxy;
 }
@@ -27,8 +37,34 @@ function mockDoc(numPages: number) {
 test('missing text and broken pages are excluded without shifting page numbers', async () => {
   const search = new DeviceSearch();
   await search.run(mockDoc(5));
-  assert.deepEqual(search.snapshot(), { processed: 5, indexed: 3, done: true });
+  assert.deepEqual(search.snapshot(), { processed: 5, indexed: 3, scanned: 2, done: true });
   assert.equal(search.index.find('5')[0].page, 5);
+});
+
+test('watermark-only pages are classified as scanned instead of searchable', async () => {
+  const doc = {
+    numPages: 3,
+    async getPage(n: number) {
+      return {
+        async getTextContent() {
+          return {
+            items: [
+              {
+                str:
+                  n === 2
+                    ? 'Gradient descent minimizes a differentiable objective function by stepping opposite to the gradient.'
+                    : `Scanned with CamScanner · Page ${n}`,
+              },
+            ],
+          };
+        },
+      };
+    },
+  } as unknown as PDFDocumentProxy;
+  const search = new DeviceSearch();
+  await search.run(doc);
+  assert.deepEqual(search.snapshot(), { processed: 3, indexed: 1, scanned: 2, done: true });
+  assert.equal(search.index.find('gradient')[0].page, 2);
 });
 
 test('cache disposal prevents late work and publication', async () => {
@@ -40,4 +76,21 @@ test('cache disposal prevents late work and publication', async () => {
   await running;
   assert.equal(changes, 0);
   assert.deepEqual(search.index.find('page'), []);
+});
+
+test('a stalled page ends local waiting and late text cannot change the result', async () => {
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  const doc = { numPages: 1, async getPage() {
+    return { async getTextContent() {
+      await stalled;
+      return { items: [{ str: 'stale result with enough characters to be treated as substantive page text' }] };
+    } };
+  } } as unknown as PDFDocumentProxy;
+  const search = new DeviceSearch(5);
+  await search.run(doc);
+  assert.deepEqual(search.snapshot(), { processed: 0, indexed: 0, scanned: 0, done: true });
+  release();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(search.index.find('stale'), []);
 });

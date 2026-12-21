@@ -37,6 +37,10 @@ class VerifiedUpload(UploadFile):
         self.direct_key = direct_key
 
 
+MAX_UPLOAD_PARTS = 40
+UPLOAD_URL_TTL_SECONDS = 900
+
+
 def invalid():
     return AppError(status_code=409, code="INVALID_UPLOAD", message="Please restart the upload.")
 
@@ -71,7 +75,7 @@ async def prepare(state, workspace, owner, size, digest, wire_size=None, parts=1
     wire_size = size if wire_size is None else wire_size
     if (
         not 0 < wire_size <= size
-        or not 1 <= parts <= 4
+        or not 1 <= parts <= MAX_UPLOAD_PARTS
         or (parts > 1 and wire_size < parts * 512 * 1024)
     ):
         raise invalid()
@@ -116,8 +120,8 @@ async def prepare(state, workspace, owner, size, digest, wire_size=None, parts=1
             raise AppError(status_code=422, code="UPLOAD_QUOTA", message="Upload limit reached.")
         await conn.execute(
             text("""
-            INSERT INTO upload_tickets(id,workspace_id,owner_id,size_bytes,digest,reuse,direct_key,wire_size,parts)
-            VALUES (:id,:w,:owner,:size,:digest,:reuse,:key,:wire,:parts)
+            INSERT INTO upload_tickets(id,workspace_id,owner_id,size_bytes,digest,reuse,direct_key,wire_size,parts,expires)
+            VALUES (:id,:w,:owner,:size,:digest,:reuse,:key,:wire,:parts,now()+interval '30 minutes')
         """),
             {
                 **args,
@@ -131,6 +135,7 @@ async def prepare(state, workspace, owner, size, digest, wire_size=None, parts=1
         return {
             "ticket": ticket,
             "url": None,
+            "expires_in_seconds": UPLOAD_URL_TTL_SECONDS,
             "urls": [
                 state.object_storage.sign_upload(k, n)
                 for k, n in part_layout(ticket, wire_size, parts)
@@ -138,7 +143,48 @@ async def prepare(state, workspace, owner, size, digest, wire_size=None, parts=1
         }
     return {
         "ticket": ticket,
+        "expires_in_seconds": UPLOAD_URL_TTL_SECONDS,
         "url": None if reuse else state.object_storage.sign_upload(direct_key, size),
+    }
+
+
+async def renew(state, workspace, owner, ticket):
+    """Extend an unclaimed upload ticket (max 2h total lifetime) and issue fresh PUT URLs."""
+    if not state.settings.direct_upload_enabled or not hasattr(state.object_storage, "sign_upload"):
+        raise invalid()
+    if not await state.phase1_store.get_workspace(workspace, owner, allow_demo=False):
+        raise invalid()
+    async with state.db_engine.begin() as conn:
+        row = (
+            await conn.execute(
+                text("""
+                UPDATE upload_tickets
+                SET expires = LEAST(now() + interval '30 minutes', created_at + interval '2 hours')
+                WHERE id=:id AND owner_id=:owner AND workspace_id=:w
+                AND NOT claimed AND expires>now()
+                AND created_at + interval '2 hours' > now()
+                RETURNING size_bytes, reuse, direct_key, wire_size, parts
+                """),
+                {"id": ticket, "owner": owner, "w": workspace},
+            )
+        ).first()
+    if not row or row.reuse:
+        raise invalid()
+    wire = row.wire_size or row.size_bytes
+    if row.wire_size:
+        return {
+            "ticket": ticket,
+            "url": None,
+            "expires_in_seconds": UPLOAD_URL_TTL_SECONDS,
+            "urls": [
+                state.object_storage.sign_upload(k, n)
+                for k, n in part_layout(ticket, wire, row.parts)
+            ],
+        }
+    return {
+        "ticket": ticket,
+        "expires_in_seconds": UPLOAD_URL_TTL_SECONDS,
+        "url": state.object_storage.sign_upload(row.direct_key, row.size_bytes),
     }
 
 
@@ -181,8 +227,14 @@ async def receive(state, workspace, owner, ticket, filename):
         return buf.getvalue()
 
     if row.wire_size:
+        sem = asyncio.Semaphore(4)
+
+        async def read_bounded(path, length):
+            async with sem:
+                return await read_one(path, length)
+
         pieces = await asyncio.gather(
-            *(read_one(k, n) for k, n in part_layout(ticket, wire, row.parts))
+            *(read_bounded(k, n) for k, n in part_layout(ticket, wire, row.parts))
         )
         data = b"".join(pieces)
         del pieces

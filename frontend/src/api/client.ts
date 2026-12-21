@@ -1,5 +1,5 @@
 import { persist, reusable, type Job, type Plan } from './resume';
-import { partCount, transportBody } from './uploadTransport';
+import { MAX_UPLOAD_PARTS, partConcurrency, partCount, transportBody } from './uploadTransport';
 import type {
   ApiErrorBody,
   AuditSummary,
@@ -46,9 +46,19 @@ export class ApiClientError extends Error {
 
 export type UploadPhase = 'uploading' | 'processing';
 
+export interface UploadProgress {
+  bytesUploaded?: number;
+  totalBytes?: number;
+  bytesPerSec?: number;
+  etaSeconds?: number;
+  part?: number;
+  totalParts?: number;
+  retrying?: boolean;
+}
+
 export interface UploadSourceOptions {
   resume?: Job;
-  onUploadPhase?: (phase: UploadPhase, percent?: number) => void;
+  onUploadPhase?: (phase: UploadPhase, percent?: number, progress?: UploadProgress) => void;
   /** Optional offline demo simulation hint (ignored by live HTTP backend). */
   simulateOcrPages?: number;
   simulateFailure?: boolean;
@@ -159,17 +169,29 @@ type FetchApiInit = RequestInit & {
 };
 
 // Fetch only exposes response completion. XHR also reports when the request body is sent.
-function sendUpload(url: string, headers: Headers, body: FormData | Blob, onPhase: NonNullable<UploadSourceOptions["onUploadPhase"]>) {
+function sendUpload(
+  url: string,
+  headers: Headers,
+  body: FormData | Blob,
+  onPhase: NonNullable<UploadSourceOptions["onUploadPhase"]>,
+  onBytes?: (loaded: number, total: number) => void,
+) {
   return new Promise<Response>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.upload.onprogress = ({ lengthComputable, loaded, total }) => {
-      if (lengthComputable && total > 0) onPhase('uploading', Math.min(99, Math.floor(100 * loaded / total)));
+      if (lengthComputable && total > 0) {
+        if (onBytes) onBytes(loaded, total);
+        else onPhase('uploading', Math.min(99, Math.floor(100 * loaded / total)));
+      }
     };
-    xhr.upload.onload = () => onPhase('processing');
+    xhr.upload.onload = () => {
+      if (onBytes) onBytes(body instanceof Blob ? body.size : 0, body instanceof Blob ? body.size : 0);
+      else onPhase('processing');
+    };
     const direct = !(body instanceof FormData);
     xhr.open(direct ? 'PUT' : 'POST', url);
     if (direct) {
-      xhr.timeout = 180000;
+      xhr.timeout = 120000;
       xhr.ontimeout = () => reject(new TypeError('Upload timed out.'));
     }
     headers.forEach((value, name) => xhr.setRequestHeader(name, value));
@@ -543,60 +565,192 @@ export class HttpAuraApiClient implements AuraApiClient {
       const digest = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
       checkSession();
       const previous = job && reusable(job, digest, wire.size, import.meta.env.VITE_RESUME_HOST);
-      const plan = previous ?? await this.requestJson<Plan | null>(
+      let plan = previous ?? await this.requestJson<Plan | null>(
         root + '/prepare', { method: 'POST', body: JSON.stringify({ size: file.size, digest, wire_size: wire.size, parts }) },
       );
       checkSession();
       if (plan) {
+        const ttlMs = Math.max(150000, ((plan.expires_in_seconds ?? 180) - 60) * 1000);
+        let renewAt = previous ? job!.stage!.until - 60000 : Date.now() + ttlMs;
         if (job && !previous) {
-          job.stage = { plan, until: Date.now() + 150000, digest, size: wire.size, saved: [] };
+          job.stage = { plan, until: Date.now() + ttlMs + 60000, digest, size: wire.size, saved: [] };
           await persist(job);
           checkSession();
         }
-        const urls = plan.urls ?? (plan.url ? [plan.url] : []);
+        let urls = plan.urls ?? (plan.url ? [plan.url] : []);
         let uploaded = urls.length === 0 && plan.url === null && !plan.urls;
-        if (urls.length && urls.length <= 4 && urls.every(url => new URL(url).protocol === 'https:')) {
+        if (
+          urls.length &&
+          urls.length <= MAX_UPLOAD_PARTS &&
+          urls.every(url => new URL(url).protocol === 'https:')
+        ) {
           // Older servers return one URL and expect the original uncompressed file.
           const body = plan.urls ? wire : file;
           const width = Math.ceil(body.size / urls.length);
-          const progress = urls.map(() => 0);
-          const complete = new Set<number>();
-          const results = await Promise.allSettled(urls.map(async (url, i) => {
-            if (job?.stage?.saved.includes(i)) {
-              complete.add(i);
-              return { ok: true };
+          const sent = new Array<number>(urls.length).fill(0);
+          const complete = new Set<number>(job?.stage?.saved ?? []);
+          for (const doneIdx of complete) {
+            if (doneIdx >= 0 && doneIdx < urls.length) {
+              sent[doneIdx] = Math.min(width, body.size - doneIdx * width);
             }
-            const piece = urls.length === 1 ? body : body.slice(i * width, (i + 1) * width);
-            const result = await sendUpload(url, new Headers({ 'If-None-Match': '*' }), piece, (state, value) => {
-              if (generation !== this.authGeneration) return;
-              if (state === 'processing') complete.add(i);
-              progress[i] = piece.size * (complete.has(i) ? 100 : (value ?? 0));
-              if (complete.size === urls.length) phase('processing');
-              else phase('uploading', Math.min(99, Math.floor(progress.reduce((a, b) => a + b, 0) / body.size)));
-            });
-            if (result.ok && job?.stage) {
-              checkSession();
-              job.stage.saved.push(i);
-              await persist(job);
-            }
-            return result;
-          }));
-          checkSession();
-          if (results.some(r => r.status === 'rejected' && r.reason?.name === 'AbortError')) {
-            throw new DOMException('Upload cancelled.', 'AbortError');
           }
-          if (job && results.some(r => r.status === 'rejected')) throw new TypeError('Transfer interrupted.');
-          uploaded = results.every(r => r.status === 'fulfilled' && r.value.ok);
+          const startTime = Date.now();
+          const initialBytes = sent.reduce((a, b) => a + b, 0);
+          let smoothedSpeed = 0;
+          let lastSampleTime = startTime;
+          let lastSampleBytes = initialBytes;
+          const emitTelemetry = (activePart: number, retrying = false) => {
+            if (generation !== this.authGeneration) return;
+            const totalSent = Math.min(body.size, sent.reduce((a, b) => a + b, 0));
+            const now = Date.now();
+            const dt = (now - lastSampleTime) / 1000;
+            if (dt >= 0.4) {
+              const instant = Math.max(0, totalSent - lastSampleBytes) / dt;
+              smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.65 + instant * 0.35 : instant;
+              lastSampleTime = now;
+              lastSampleBytes = totalSent;
+            }
+            const remaining = Math.max(0, body.size - totalSent);
+            const etaSeconds = smoothedSpeed > 0 ? remaining / smoothedSpeed : undefined;
+            if (complete.size === urls.length) {
+              phase('processing', 100, {
+                bytesUploaded: body.size,
+                totalBytes: body.size,
+                bytesPerSec: smoothedSpeed || undefined,
+                part: urls.length,
+                totalParts: urls.length,
+              });
+            } else {
+              phase('uploading', Math.min(99, Math.floor((100 * totalSent) / body.size)), {
+                bytesUploaded: totalSent,
+                totalBytes: body.size,
+                bytesPerSec: smoothedSpeed || undefined,
+                etaSeconds,
+                part: activePart,
+                totalParts: urls.length,
+                retrying,
+              });
+            }
+          };
+
+          let renewing: Promise<void> | null = null;
+          const ensureFreshUrls = async () => {
+            if (Date.now() < renewAt || !plan) return;
+            if (!renewing) {
+              renewing = (async () => {
+                const renewed = await this.requestJson<Plan>(
+                  `${root}/prepare/${plan!.ticket}/renew`,
+                  { method: 'POST' },
+                );
+                const freshUrls = renewed.urls ?? (renewed.url ? [renewed.url] : []);
+                if (freshUrls.length === urls.length && freshUrls.every(u => new URL(u).protocol === 'https:')) {
+                  plan = renewed;
+                  urls = freshUrls;
+                  const nextTtlMs = Math.max(150000, ((renewed.expires_in_seconds ?? 900) - 60) * 1000);
+                  renewAt = Date.now() + nextTtlMs;
+                  if (job?.stage) {
+                    job.stage.plan = renewed;
+                    job.stage.until = Date.now() + nextTtlMs + 60000;
+                    await persist(job);
+                  }
+                }
+              })().finally(() => { renewing = null; });
+            }
+            await renewing;
+          };
+
+          const queue = urls.map((_, idx) => idx).filter(idx => !complete.has(idx));
+          let aborted: unknown = null;
+          let failed: unknown = null;
+          let allOk = true;
+          const workers = Math.min(partConcurrency(Boolean(connection?.saveData)), Math.max(1, queue.length));
+          const runWorker = async () => {
+            while (queue.length && !aborted && !failed) {
+              const i = queue.shift()!;
+              const piece = urls.length === 1 ? body : body.slice(i * width, (i + 1) * width);
+              let lastErr: unknown = null;
+              let result: Response | null = null;
+              for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                  checkSession();
+                  await ensureFreshUrls();
+                  if (attempt > 0) emitTelemetry(complete.size + 1, true);
+                  result = await sendUpload(
+                    urls[i],
+                    new Headers({ 'If-None-Match': '*' }),
+                    piece,
+                    phase,
+                    (loaded) => {
+                      sent[i] = Math.min(piece.size, loaded);
+                      emitTelemetry(Math.min(urls.length, complete.size + 1), attempt > 0);
+                    },
+                  );
+                  if (result.ok || (result.status < 500 && result.status !== 403 && result.status !== 429)) {
+                    break;
+                  }
+                  if (result.status === 403) {
+                    renewAt = 0;
+                    await ensureFreshUrls().catch(() => {});
+                  }
+                } catch (err) {
+                  if (err instanceof DOMException && err.name === 'AbortError') {
+                    aborted = err;
+                    return;
+                  }
+                  lastErr = err;
+                  sent[i] = 0;
+                }
+                if (attempt < 2) {
+                  await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+                }
+              }
+              if (!result) {
+                failed = lastErr ?? new TypeError('Transfer interrupted.');
+                allOk = false;
+                return;
+              }
+              if (!result.ok) {
+                allOk = false;
+                if (job) {
+                  failed = new TypeError('Transfer interrupted.');
+                }
+                return;
+              }
+              sent[i] = piece.size;
+              complete.add(i);
+              emitTelemetry(Math.min(urls.length, complete.size + 1));
+              if (job?.stage) {
+                checkSession();
+                if (!job.stage.saved.includes(i)) job.stage.saved.push(i);
+                await persist(job);
+              }
+            }
+          };
+
+          await Promise.all(Array.from({ length: workers }, () => runWorker()));
+          checkSession();
+          if (aborted) throw new DOMException('Upload cancelled.', 'AbortError');
+          if (job && failed) throw failed;
+          uploaded = allOk && complete.size === urls.length;
         }
 
         if (uploaded) {
           if (job) await finishing();
           phase('processing');
-          // Never retry a potentially committed finish via the multipart path.
-          return this.requestJson(root + '/finish', {
-            method: 'POST',
-            body: JSON.stringify({ ticket: plan.ticket, filename: file.name, doc_type: docType }),
-          });
+          try {
+            // Never retry a potentially committed finish via the multipart path.
+            return await this.requestJson(root + '/finish', {
+              method: 'POST',
+              body: JSON.stringify({ ticket: plan.ticket, filename: file.name, doc_type: docType }),
+            });
+          } catch (err) {
+            // A 429 from the route limiter is guaranteed uncommitted; keep the job resumable.
+            if (job && err instanceof ApiClientError && err.status === 429) {
+              job.finishing = false;
+              await persist(job);
+            }
+            throw err;
+          }
         }
       }
     }

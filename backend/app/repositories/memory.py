@@ -1039,6 +1039,50 @@ class InMemoryPhase1Store:
             self._chunks[source_id] = records
             return list(records)
 
+    async def append_source_chunks(
+        self,
+        source_id: UUID,
+        workspace_id: UUID,
+        owner_id: str,
+        chunks: list[ChunkCreate],
+        *,
+        expected_attempt: int,
+        expected_status: SourceStatus | None = None,
+    ) -> list[ChunkRecord]:
+        async with self._lock:
+            self._source_for_attempt(
+                source_id,
+                expected_attempt,
+                expected_status=expected_status,
+                workspace_id=workspace_id,
+                owner_id=owner_id,
+            )
+            existing = self._chunks.setdefault(source_id, [])
+            next_ordinal = max((c.ordinal for c in existing), default=-1) + 1
+            now = _utcnow()
+            records = [
+                ChunkRecord(
+                    id=uuid.uuid4(),
+                    workspace_id=workspace_id,
+                    source_id=source_id,
+                    owner_id=owner_id,
+                    ordinal=next_ordinal + idx,
+                    text=c.text,
+                    section_heading=c.section_heading,
+                    content_type=c.content_type,
+                    page_start=c.page_start,
+                    page_end=c.page_end,
+                    page_segments_json=list(c.page_segments_json),
+                    extraction_method=c.extraction_method,
+                    embedding=c.embedding,
+                    content_sha256=c.content_sha256,
+                    created_at=now,
+                )
+                for idx, c in enumerate(chunks)
+            ]
+            existing.extend(records)
+            return list(records)
+
     async def delete_source_chunks(
         self,
         source_id: UUID,
@@ -1086,10 +1130,11 @@ class InMemoryPhase1Store:
         embeddings: list[tuple[UUID, list[float]]],
         *,
         expected_attempt: int,
+        expected_status: SourceStatus = SourceStatus.INDEXING,
     ) -> int:
         async with self._lock:
             source = self._source_for_attempt(
-                source_id, expected_attempt, expected_status=SourceStatus.INDEXING,
+                source_id, expected_attempt, expected_status=expected_status,
                 workspace_id=workspace_id, owner_id=owner_id,
             )
             vectors = dict(embeddings)
@@ -1120,6 +1165,7 @@ class InMemoryPhase1Store:
         selected_source_ids: Sequence[UUID] | None,
         *,
         allow_demo: bool = True,
+        include_partial: bool = False,
     ) -> list[UUID]:
         if await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo) is None:
             raise AppError(
@@ -1127,7 +1173,19 @@ class InMemoryPhase1Store:
             )
         sources = await self.list_sources(workspace_id, owner_id, allow_demo=allow_demo)
         statuses = sorted((source.id, source.status) for source in sources)
-        return filter_ready_source_selection(statuses, selected_source_ids)
+        partial = (
+            {
+                source.id
+                for source in sources
+                if source.status in (SourceStatus.PARSING, SourceStatus.INDEXING)
+                and int((source.extraction_summary or {}).get("indexed_pages", 0)) > 0
+            }
+            if include_partial
+            else None
+        )
+        return filter_ready_source_selection(
+            statuses, selected_source_ids, partial_ready_ids=partial
+        )
 
     async def _ready_chunks(
         self,
@@ -1136,12 +1194,18 @@ class InMemoryPhase1Store:
         source_ids: Sequence[UUID],
         *,
         allow_demo: bool,
+        include_partial: bool = False,
     ) -> list[tuple[ChunkRecord, str]]:
         if not source_ids:
             return []
         workspace = await self.get_workspace(workspace_id, owner_id, allow_demo=allow_demo)
         if workspace is None:
             return []
+        allowed_statuses = (
+            (SourceStatus.READY, SourceStatus.PARSING, SourceStatus.INDEXING)
+            if include_partial
+            else (SourceStatus.READY,)
+        )
         async with self._lock:
             return [
                 (chunk, source["filename"])
@@ -1149,9 +1213,11 @@ class InMemoryPhase1Store:
                 if (source := self._sources.get(source_id)) is not None
                 and source["workspace_id"] == workspace_id
                 and source["owner_id"] == workspace.owner_id
-                and source["status"] == SourceStatus.READY
+                and source["status"] in allowed_statuses
                 for chunk in self._chunks.get(source_id, [])
-                if chunk.workspace_id == workspace_id and chunk.owner_id == workspace.owner_id
+                if chunk.workspace_id == workspace_id
+                and chunk.owner_id == workspace.owner_id
+                and (not include_partial or chunk.embedding is not None)
             ]
 
     @staticmethod
@@ -1189,10 +1255,13 @@ class InMemoryPhase1Store:
         source_ids: Sequence[UUID],
         limit: int,
         allow_demo: bool = True,
+        include_partial: bool = False,
     ) -> list[ChunkCandidate]:
         if limit <= 0:
             return []
-        chunks = await self._ready_chunks(workspace_id, owner_id, source_ids, allow_demo=allow_demo)
+        chunks = await self._ready_chunks(
+            workspace_id, owner_id, source_ids, allow_demo=allow_demo, include_partial=include_partial
+        )
         scored = [
             (sum(a * b for a, b in zip(query_embedding, chunk.embedding, strict=True)), chunk, name)
             for chunk, name in chunks
@@ -1209,11 +1278,14 @@ class InMemoryPhase1Store:
         source_ids: Sequence[UUID],
         limit: int,
         allow_demo: bool = True,
+        include_partial: bool = False,
     ) -> list[ChunkCandidate]:
         query_terms = set(_lexical_terms(query_text))
         if not query_terms or limit <= 0:
             return []
-        chunks = await self._ready_chunks(workspace_id, owner_id, source_ids, allow_demo=allow_demo)
+        chunks = await self._ready_chunks(
+            workspace_id, owner_id, source_ids, allow_demo=allow_demo, include_partial=include_partial
+        )
         term_counts = [Counter(_lexical_terms(chunk.text)) for chunk, _ in chunks]
         document_frequency = Counter(
             term for counts in term_counts for term in query_terms.intersection(counts)

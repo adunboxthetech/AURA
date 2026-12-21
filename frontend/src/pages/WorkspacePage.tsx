@@ -40,6 +40,8 @@ import { SpacesHome } from '../components/SpacesHome';
 import { Squircle } from '../components/Squircle';
 import { TopBar } from '../components/TopBar';
 import { isProcessing, startSourcePolling } from '../utils/sourcePolling';
+import { formatUploadProgressLabel } from '../utils/pdfScanInspect';
+import { isSourceSearchable } from '../utils/validation';
 import { warmAllStudioArtworks } from '../utils/subjectArtwork';
 import { getGeneratedDemoPdfs } from '../utils/samplePdfs';
 import {
@@ -601,7 +603,7 @@ export function WorkspacePage() {
   /* Source Handlers */
   const handleToggleSelectSource = useCallback(
     (sourceId: string) => {
-      const readyIds = sources.filter((s) => s.status === 'ready').map((s) => s.id);
+      const readyIds = sources.filter((s) => isSourceSearchable(s)).map((s) => s.id);
       setSelectedSourceIds((prev) => {
         const current = prev === null ? readyIds : prev;
         if (current.includes(sourceId)) {
@@ -665,10 +667,13 @@ export function WorkspacePage() {
       try {
         const send = (resume?: Job) => apiClient.uploadSource(activeWorkspaceId, file, docType, localId ? {
           ...options, resume,
-          onUploadPhase(phase, percent) {
+          onUploadPhase(phase, percent, detail) {
             if (generation !== workspaceGeneration.current) return;
-            const progress = phase === 'processing' ? 'Validating'
-              : percent === undefined ? 'Uploading' : `Uploading ${percent}%`;
+            const progress = phase === 'processing'
+              ? 'Validating'
+              : percent === undefined
+                ? 'Uploading'
+                : formatUploadProgressLabel(percent, detail);
             setPreviews(prev => prev.map(p => p.id === localId ? { ...p, progress } : p));
           },
         } : options);
@@ -901,10 +906,10 @@ export function WorkspacePage() {
   );
 
   const handleSendQuestion = useCallback(
-    async (question: string, useWebSearch = allowWebSearch) => {
+    async (question: string, useWebSearch = allowWebSearch, sourceIds = selectedSourceIds) => {
       if (!activeWorkspaceId || isStreaming || abortControllerRef.current) return;
-      if (selectedSourceIds !== null && selectedSourceIds.length === 0) {
-        setStreamError('Select at least one ready source checkbox before asking a question.');
+      if (sourceIds !== null && sourceIds.length === 0 && !(useWebSearch && !isDemoWorkspace)) {
+        setStreamError('Select a searchable source or turn on Web search to continue.');
         return;
       }
 
@@ -950,8 +955,7 @@ export function WorkspacePage() {
         {
           question,
           conversation_id: isDemoWorkspace ? null : activeConversationId,
-          selected_source_ids:
-            selectedSourceIds !== null ? selectedSourceIds : undefined,
+          selected_source_ids: sourceIds ?? undefined,
           ...(!isDemoWorkspace && {
             allow_web_search: useWebSearch,
             preferred_provider: preferredProvider,
@@ -1090,6 +1094,12 @@ export function WorkspacePage() {
       preferredProvider,
     ],
   );
+
+  const handleCloudQuestion = useCallback((question: string, sourceId: string) => {
+    setStudioTab('chat');
+    setMobilePane('studio');
+    void handleSendQuestion(question, false, [sourceId]);
+  }, [handleSendQuestion]);
 
   const handleRetryWithWebSearch = useCallback(
     (question: string) => handleSendQuestion(question, true),
@@ -1520,6 +1530,9 @@ export function WorkspacePage() {
               apiClient={apiClient}
               workspaceId={activeWorkspaceId}
               sources={viewerSources}
+              conversationId={activeConversationId}
+              onCloudQuestion={!isStreaming && !apiClient.isOfflineDemo && !isDemoWorkspace
+                ? handleCloudQuestion : undefined}
               localFile={localPreviews.find(p => p.id === viewerSourceId)?.file}
               activeSourceId={viewerSources.some(s => s.id === viewerSourceId) ? viewerSourceId : null}
               activePage={viewerPage}

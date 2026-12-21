@@ -17,6 +17,7 @@ import {
   UPLOAD_LIMITS,
   computeIngestionPercent,
   formatBytes,
+  isSourceSearchable,
   materializePdfFile,
   validatePdfUpload,
 } from '../utils/validation';
@@ -207,7 +208,7 @@ export const SourcesPanel = memo(function SourcesPanel({
   const [isDragging, setIsDragging] = useState(false);
   const [dropError, setDropError] = useState<string | null>(null);
 
-  const readySources = sources.filter((s) => s.status === 'ready');
+  const readySources = sources.filter((s) => isSourceSearchable(s));
   const effectiveSelectedCount =
     selectedSourceIds === null
       ? readySources.length
@@ -497,8 +498,10 @@ export const SourcesPanel = memo(function SourcesPanel({
         ) : (
           sources.map((source) => {
             const isReady = source.status === 'ready';
+            const isSearchable = isSourceSearchable(source);
+            const indexedPages = source.extraction_summary.indexed_pages ?? 0;
             const isChecked =
-              isReady &&
+              isSearchable &&
               (selectedSourceIds === null ||
                 selectedSourceIds.includes(source.id));
             const isViewing = activeViewerSourceId === source.id;
@@ -572,6 +575,11 @@ export const SourcesPanel = memo(function SourcesPanel({
                           {source.extraction_summary.ocr_pages} OCR
                         </div>
                       )}
+                      {!isReady && isInProgress && indexedPages > 0 && (
+                        <div className="text-[10px] text-emerald-700 dark:text-emerald-400 tabular-nums">
+                          {indexedPages}/{source.total_pages ?? '?'} searchable · OCR running
+                        </div>
+                      )}
                     </div>
                   </button>
 
@@ -579,7 +587,7 @@ export const SourcesPanel = memo(function SourcesPanel({
                     <input
                       type="checkbox"
                       checked={isChecked}
-                      disabled={!isReady}
+                      disabled={!isSearchable}
                       onChange={() => onToggleSelectSource(source.id)}
                       aria-label={`Include ${source.filename} in Q&A`}
                       className="h-3.5 w-3.5 rounded accent-[#D4943A] border-black/20 dark:border-white/20 disabled:opacity-35 cursor-pointer"

@@ -2,13 +2,20 @@ import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, FileUp, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { DocType } from '../types/contracts';
-import type { UploadPhase, UploadSourceOptions } from '../api/client';
+import type { UploadPhase, UploadProgress, UploadSourceOptions } from '../api/client';
 import {
   UPLOAD_LIMITS,
   formatBytes,
   materializePdfFile,
   validatePdfUpload,
 } from '../utils/validation';
+import {
+  estimateUploadSeconds,
+  formatEta,
+  formatUploadProgressLabel,
+  inspectPdfScanEstimate,
+  type PdfScanEstimate,
+} from '../utils/pdfScanInspect';
 
 import { compressPdfLossless } from '../utils/pdfCompress';
 import { detectSubjectArtwork } from '../utils/subjectArtwork';
@@ -61,6 +68,9 @@ export function UploadModal({
   const [error, setError] = useState<string | null>(null);
   const [uploadPhase, setUploadPhase] = useState<UploadPhase | null>(null);
   const [percent, setPercent] = useState<number>();
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | undefined>();
+  const [scanEstimate, setScanEstimate] = useState<PdfScanEstimate | null>(null);
+  const [scanningFile, setScanningFile] = useState(false);
   const uploading = uploadPhase !== null;
   const [showSimOptions, setShowSimOptions] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -76,6 +86,8 @@ export function UploadModal({
       setReadingFile(false);
       setCompressing(false);
       setCompressionNote(null);
+      setScanEstimate(null);
+      setScanningFile(false);
       selectionSeqRef.current += 1;
       compressionAttempt.current += 1;
       setIsDragging(false);
@@ -108,6 +120,8 @@ export function UploadModal({
     setSelectedFile(null);
     setOversizedFile(null);
     setCompressionNote(null);
+    setScanEstimate(null);
+    setScanningFile(false);
 
     const preErr = validateFile(file);
     const canOfferCompression =
@@ -146,6 +160,14 @@ export function UploadModal({
       setError(clientErr.message);
     } else {
       setSelectedFile(buffered);
+      if (!isOfflineDemo) {
+        setScanningFile(true);
+        void inspectPdfScanEstimate(buffered).then((estimate) => {
+          if (seq !== selectionSeqRef.current) return;
+          setScanEstimate(estimate);
+          setScanningFile(false);
+        });
+      }
     }
   };
 
@@ -194,13 +216,15 @@ export function UploadModal({
     }
 
     setPercent(undefined);
+    setUploadProgress(undefined);
     setUploadPhase('uploading');
     setError(null);
     try {
       await onUpload(selectedFile, docType, {
-        onUploadPhase: (phase, progress) => {
+        onUploadPhase: (phase, progress, detail) => {
           setUploadPhase(phase);
           setPercent(progress);
+          setUploadProgress(detail);
         },
       });
       setSelectedFile(null);
@@ -492,6 +516,60 @@ export function UploadModal({
             </p>
           )}
 
+          {selectedFile && !isOfflineDemo && (scanningFile || scanEstimate) && (
+            <div className="relative">
+              <Squircle
+                radius={13}
+                surface="card"
+                role="status"
+                className={`px-3.5 py-2.5 text-xs leading-relaxed ${
+                  scanEstimate?.exceedsOcrLimit
+                    ? 'bg-amber-500/12 text-amber-900 dark:text-amber-200'
+                    : 'bg-[#F8F7F4] text-[#52525B] dark:bg-black dark:text-[#A1A1AA]'
+                }`}
+              >
+                {scanningFile ? (
+                  <span>Checking whether this PDF is scanned…</span>
+                ) : scanEstimate ? (
+                  <div className="space-y-1">
+                    {scanEstimate.isLikelyScanned ? (
+                      <p>
+                        <strong>Scanned PDF detected</strong> · ~{scanEstimate.estimatedOcrPages} of{' '}
+                        {scanEstimate.totalPages} pages look image-based (sample of{' '}
+                        {scanEstimate.sampledPages}).
+                        {scanEstimate.exceedsOcrLimit
+                          ? ` Exceeds the ${UPLOAD_LIMITS.MAX_OCR_PAGES}-page cloud OCR cap — split into chapters before uploading to save mobile data.`
+                          : ' Embedded pages become searchable first; OCR pages unlock progressively in chat.'}
+                      </p>
+                    ) : (
+                      <p>
+                        Searchable PDF · {scanEstimate.totalPages} pages detected
+                        {scanEstimate.estimatedOcrPages > 0
+                          ? ` (~${scanEstimate.estimatedOcrPages} may need OCR)`
+                          : ''}.
+                      </p>
+                    )}
+                    {(() => {
+                      const conn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
+                      const estSec = estimateUploadSeconds(selectedFile.size, conn?.downlink);
+                      if (estSec && estSec >= 10) {
+                        return (
+                          <p className="opacity-80 tabular-nums">
+                            Estimated upload on this connection: {formatEta(estSec).replace(' left', '')}.
+                            {selectedFile.size >= 2 * 1024 ** 2
+                              ? ' Large uploads split into retryable chunks.'
+                              : ''}
+                          </p>
+                        );
+                      }
+                      return null;
+                    })()}
+                  </div>
+                ) : null}
+              </Squircle>
+            </div>
+          )}
+
           {error && (
             <div className="relative">
               <Squircle
@@ -582,7 +660,11 @@ export function UploadModal({
                 <span aria-live="polite">
                   {uploadPhase === 'processing'
                     ? 'PDF uploaded. Processing…'
-                    : uploading ? (percent == null ? 'Connecting…' : `Uploading ${percent}%`) : 'Upload & Enter Studio'}
+                    : uploading
+                      ? percent == null
+                        ? 'Connecting…'
+                        : formatUploadProgressLabel(percent, uploadProgress)
+                      : 'Upload & Enter Studio'}
                 </span>
               </Squircle>
             </div>

@@ -283,6 +283,14 @@ export function formatBytes(bytes: number): string {
   return `${mb.toFixed(1)} MB`;
 }
 
+export function isSourceSearchable(source: Pick<SourceDocument, 'status' | 'extraction_summary'>): boolean {
+  if (source.status === 'ready') return true;
+  return (
+    (source.status === 'parsing' || source.status === 'indexing') &&
+    (source.extraction_summary?.indexed_pages ?? 0) > 0
+  );
+}
+
 export function computeIngestionPercent(
   processedPages: number,
   totalPages: number | null,

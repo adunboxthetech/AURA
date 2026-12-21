@@ -1,4 +1,5 @@
 import { quickAnswer } from './quickAnswer';
+import { isSubstantivePageText } from './pdfScanInspect';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 
 function normalize(text: string) {
@@ -57,37 +58,72 @@ export class PageIndex {
 
 // Owned by the viewer cache. A server ID change keeps the same PDF.js proxy.
 export const deviceIndexes = new WeakMap<PDFDocumentProxy, DeviceSearch>();
+let nextIndexId = 0;
 export class DeviceSearch {
+  readonly id = ++nextIndexId;
+  constructor(private readonly batchTimeoutMs = 12_000) {}
   readonly index = new PageIndex();
   private listeners = new Set<() => void>();
   private stopped = false;
-  private state = { processed: 0, indexed: 0, done: false };
+  private state = { processed: 0, indexed: 0, scanned: 0, done: false };
   snapshot = () => this.state;
   subscribe = (fn: () => void) => {
     this.listeners.add(fn);
     return () => { this.listeners.delete(fn); };
   };
-  stop() { this.stopped = true; this.listeners.clear(); }
+  private cancelBatch?: () => void;
+  stop() {
+    this.stopped = true;
+    this.cancelBatch?.();
+    this.listeners.clear();
+  }
 
   async run(doc: PDFDocumentProxy) {
     const limit = Math.min(doc.numPages, 500);
     for (let start = 1; start <= limit && !this.stopped; start += 4) {
       const count = Math.min(4, limit - start + 1);
-      const results = await Promise.all(Array.from({ length: count }, async (_, i) => {
+      // Bound a stalled PDF.js batch without launching more work on a stuck worker.
+      const batch = Promise.all(Array.from({ length: count }, async (_, i) => {
         try {
           const page = await doc.getPage(start + i);
-          if (this.stopped) return false;
+          if (this.stopped) return '';
           const content = await page.getTextContent();
-          if (this.stopped) return false;
-          const text = content.items.map(item => 'str' in item
+          if (this.stopped) return '';
+          return content.items.map(item => 'str' in item
             ? item.str + (item.hasEOL ? '\n' : ' ') : '').join('');
-          return this.index.add(start + i, text);
-        } catch { return false; } // Cloud extraction/OCR is independent.
+        } catch { return ''; } // Cloud extraction/OCR is independent.
       }));
+      let timer: ReturnType<typeof setTimeout>;
+      const deadline = new Promise<null>(resolve => {
+        this.cancelBatch = () => resolve(null);
+        timer = setTimeout(this.cancelBatch, this.batchTimeoutMs);
+      });
+      const results = await Promise.race([batch, deadline]);
+      clearTimeout(timer!);
+      this.cancelBatch = undefined;
       if (this.stopped) return;
+      if (!results) {
+        this.state = { ...this.state, done: true };
+        this.listeners.forEach(fn => fn());
+        return;
+      }
+      // Publish only completed batches, never a late page after cancellation.
+      let added = 0;
+      let scanned = 0;
+      results.forEach((text, i) => {
+        if (!text || !isSubstantivePageText(text)) {
+          scanned += 1;
+          return;
+        }
+        if (this.index.add(start + i, text)) added += 1;
+      });
       const processed = start + count - 1;
-      this.state = { processed, indexed: this.state.indexed + results.filter(Boolean).length,
-        done: processed === limit };
+      this.state = {
+        processed,
+        indexed: this.state.indexed + added,
+        scanned: this.state.scanned + scanned,
+        done: processed === limit,
+      };
       this.listeners.forEach(fn => fn());
       if (!this.state.done) await new Promise(resolve => setTimeout(resolve, 0));
     }

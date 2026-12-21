@@ -160,7 +160,12 @@ async def test_500_page_digital_pdf_succeeds_and_501_page_rejected() -> None:
         assert body["status"] == "ready"
         assert body["total_pages"] == 500
         assert body["processed_pages"] == 500
-        assert body["extraction_summary"] == {"embedded_pages": 500, "ocr_pages": 0}
+        assert body["extraction_summary"] == {
+            "embedded_pages": 500,
+            "ocr_pages": 0,
+            "indexed_pages": 500,
+            "progressive": False,
+        }
         assert fake_ocr.calls == 0
 
         chunks = await app.state.phase1_store.list_source_chunks(
@@ -219,12 +224,17 @@ async def test_mixed_pdf_within_ocr_cap_records_provenance_progress_and_semaphor
         assert body["status"] == "ready"
         assert body["total_pages"] == 7
         assert body["processed_pages"] == 7
-        assert body["extraction_summary"] == {"embedded_pages": 3, "ocr_pages": 4}
+        assert body["extraction_summary"] == {
+            "embedded_pages": 3,
+            "ocr_pages": 4,
+            "indexed_pages": 7,
+            "progressive": True,
+        }
         assert fake_ocr.calls == 4
         assert fake_ocr.max_active == 1
 
-    # Keep initial progress and every OCR milestone despite batching digital pages.
-    assert (1, 7) in observed_progress
+    # Embedded pages flush together first with total_pages known, followed by every OCR milestone.
+    assert (3, 7) in observed_progress
     assert all((page, 7) in observed_progress for page in range(4, 8))
 
     chunks = await store.list_source_chunks(UUID(ws_id), UUID(src_id), "user-pdf-tester")
@@ -379,3 +389,80 @@ async def test_scanned_body_answers_with_and_without_native_header() -> None:
             assert citation["page_start"] == citation["page_end"] == 1
             assert citation["extraction_method"] == "ocr"
             assert "oldest loaded page" in citation["excerpt"]
+
+
+async def test_nul_normalization_and_chunk_guard(offline_settings):
+    from dataclasses import replace
+
+    from app.documents.chunker import chunk_extracted_pages
+    from app.documents.pdf_extractor import _clean_text
+
+    formula = "∑ α² + β = 15 × 10¹²"
+    assert _clean_text("∑ α\x00² + β = 15 × 10¹²", 5, "embedded") == formula
+
+    class Ocr:
+        async def recognize(self, image_bytes: bytes, *, timeout_seconds: int) -> str:
+            return "\x00" + formula + "\x00"
+
+    result = await extract_pdf_pages(
+        _build_mixed_pdf(digital_pages=1, scanned_pages=1), settings=offline_settings,
+        ocr_engine=Ocr(), ocr_semaphore=asyncio.Semaphore(1),
+    )
+    assert result.pages[1].text == formula
+    chunk = chunk_extracted_pages(result.pages)[-1]
+    assert chunk.page_segments_json[-1] == {"text": formula, "page_number": 2, "extraction_method": "ocr"}
+    for change in ({"text": "x\0"}, {"section_heading": "\0"}, {"page_segments_json": [{"text": "\0"}]}):
+        with pytest.raises(ValueError, match="Invalid NUL"):
+            replace(chunk, **change)
+
+
+async def test_camel_pdf_regression(offline_settings):
+    import os
+    from pathlib import Path
+
+    from app.documents.chunker import chunk_extracted_pages
+
+    if not (path := os.getenv("AURA_CAMEL_PDF")):
+        pytest.skip("Set AURA_CAMEL_PDF to arXiv 2503.18813v2")
+    data = Path(path).read_bytes()
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        original = doc[4].get_text()
+    assert original.count("\0") == 3
+    result = await extract_pdf_pages(
+        data, settings=offline_settings, ocr_engine=_TrackingFakeOcrEngine(),
+        ocr_semaphore=asyncio.Semaphore(1),
+    )
+    assert len(result.pages) == 125
+    assert result.pages[4].text == original.replace("\0", "").strip()
+    chunks = chunk_extracted_pages(result.pages)
+    assert any(s["page_number"] == 5 and s["extraction_method"] == "embedded"
+               for chunk in chunks for s in chunk.page_segments_json)
+    assert all(c.page_start <= s["page_number"] <= c.page_end
+               for c in chunks for s in c.page_segments_json)
+
+    if url := os.getenv("AURA_TEST_CAMEL_POSTGRES_URL"):
+        import asyncpg
+
+        connection = await asyncpg.connect(url)
+        try:
+            async with connection.transaction():
+                await connection.execute("""
+                    CREATE TEMP TABLE camel_chunks (
+                        ordinal int, body text, heading text, segments jsonb,
+                        search tsvector GENERATED ALWAYS AS (to_tsvector('english', body)) STORED
+                    ) ON COMMIT DROP
+                """)
+                await connection.executemany(
+                    "INSERT INTO pg_temp.camel_chunks VALUES ($1,$2,$3,$4)",
+                    [(c.ordinal, c.text, c.section_heading, json.dumps(c.page_segments_json))
+                     for c in chunks],
+                )
+                rows = await connection.fetch(
+                    "SELECT body, heading, segments FROM pg_temp.camel_chunks ORDER BY ordinal"
+                )
+                for row, chunk in zip(rows, chunks, strict=True):
+                    assert row["body"] == chunk.text
+                    assert row["heading"] == chunk.section_heading
+                    assert json.loads(row["segments"]) == chunk.page_segments_json
+        finally:
+            await connection.close()
