@@ -18,7 +18,11 @@ from app.core.auth import NeonAuthVerifier
 from app.core.config import Settings
 from app.db.models import ExtractionMethod
 from app.documents.ocr import OcrEngine, TesseractOcrEngine
-from app.documents.pdf_extractor import OCR_PAGE_LIMIT_RECOVERY_MESSAGE, extract_pdf_pages
+from app.documents.pdf_extractor import (
+    OCR_PAGE_LIMIT_RECOVERY_MESSAGE,
+    _ocr_content,
+    extract_pdf_pages,
+)
 from app.main import create_app
 
 
@@ -462,10 +466,52 @@ async def test_camel_pdf_regression(offline_settings):
             await connection.close()
 
 
-@pytest.mark.parametrize("has_content", [False, True])
-async def test_blank_scan_pages_do_not_unlock_chat_or_count_as_indexed(has_content: bool) -> None:
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Page 2\nhttps://example.org/watermark", ""),
+        ("  www.example.org/scan\r\n\r\n PAGE 2 of 4 ", ""),
+        ("Page 2  https://example.org/scan", ""),
+        ("Page 2\nF = ma\nhttps://example.org/scan", "F = ma"),
+        ("Page 2 explains F = ma", "Page 2 explains F = ma"),
+        ("See https://example.org/notes", "See https://example.org/notes"),
+    ],
+)
+def test_ocr_filters_only_metadata_lines(text: str, expected: str) -> None:
+    assert _ocr_content(text) == expected
+
+
+async def test_ocr_fallback_does_not_restore_embedded_watermark(offline_settings) -> None:
+    class EmptyOcr:
+        async def recognize(self, image_bytes: bytes, *, timeout_seconds: int) -> str:
+            return ""
+
+    with pymupdf.open() as pdf:
+        for text in ("Page 1\nwww.example.org/scan", "Page 2\nF = ma"):
+            pdf.new_page().insert_text((30, 40), text)
+        data = pdf.tobytes()
+
+    result = await extract_pdf_pages(
+        data, settings=offline_settings, ocr_engine=EmptyOcr(), ocr_semaphore=asyncio.Semaphore(1),
+    )
+    assert result.ocr_pages == 2
+    assert [(page.page_number, page.text) for page in result.pages] == [(1, ""), (2, "F = ma")]
+
+
+@pytest.mark.parametrize(
+    ("page_three", "has_content"),
+    [
+        ("https://example.org/watermark", False),
+        ("F = ma", True),
+        ("Page 3\nhttps://example.org/watermark", False),
+        ("Page 3\nF = ma\nhttps://example.org/watermark", True),
+    ],
+)
+async def test_blank_scan_pages_do_not_unlock_chat_or_count_as_indexed(
+    page_three: str, has_content: bool,
+) -> None:
     class Ocr:
-        results = iter(["", "Page 2", "F = ma" if has_content else "https://example.org/watermark", ""])
+        results = iter(["", "Page 2", page_three, ""])
 
         async def recognize(self, image_bytes: bytes, *, timeout_seconds: int) -> str:
             return next(self.results)
@@ -503,4 +549,5 @@ async def test_blank_scan_pages_do_not_unlock_chat_or_count_as_indexed(has_conte
     else:
         assert body["status"] == "failed"
         assert body["error_code"] == "NO_READABLE_TEXT"
+        assert all(indexed == 0 for _, indexed in milestones)
         assert chunks == []

@@ -140,12 +140,16 @@ def _clean_text(text: str, page: int, method: str) -> str:
     return text
 
 
+_OCR_METADATA_ITEM = r"(?:(?:https?://|www\.)\S+|page\s+\d+(?:\s+of\s+\d+)?)"
+_OCR_METADATA_LINE = re.compile(rf"{_OCR_METADATA_ITEM}(?:\s+{_OCR_METADATA_ITEM})*", re.IGNORECASE)
+
+
 def _ocr_content(text: str) -> str:
-    """Keep short equations intact, but don't publish a scanner URL or page label alone."""
-    value = text.strip()
-    if re.fullmatch(r"(?:(?:https?://|www\.)\S+|page\s+\d+(?:\s+of\s+\d+)?)", value, re.IGNORECASE):
-        return ""
-    return value
+    """Drop metadata-only lines, keeping equations and inline references intact."""
+    return "".join(
+        line for line in text.splitlines(keepends=True)
+        if not _OCR_METADATA_LINE.fullmatch(line.strip())
+    ).strip()
 
 
 type EmbeddedPass = tuple[int, list[str], list[bool], int]
