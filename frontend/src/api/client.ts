@@ -125,7 +125,6 @@ export type AuthAttemptResult =
     };
 
 export interface GetWorkspaceOptions {
-  public?: boolean;
   signal?: AbortSignal;
 }
 
@@ -425,6 +424,7 @@ export class HttpAuraApiClient implements AuraApiClient {
   private readonly baseUrl: string;
   private readonly neonUrl?: string;
   private readonly authTimeoutMs: number;
+  private demoWorkspaceId: string | null = null;
   private accessToken: string | null = null;
   private authGeneration = 0;
   private refreshing: Promise<JwtAcquireOutcome> | null = null;
@@ -612,8 +612,16 @@ export class HttpAuraApiClient implements AuraApiClient {
     return this.requestJson('/health', { public: true });
   }
 
-  getDemoSession(signal?: AbortSignal): Promise<DemoSessionResponse> {
-    return this.requestJson('/demo/session', { public: true, signal });
+  async getDemoSession(signal?: AbortSignal): Promise<DemoSessionResponse> {
+    const session = await this.requestJson<DemoSessionResponse>('/demo/session', { public: true, signal });
+    signal?.throwIfAborted();
+    this.demoWorkspaceId = session.workspace.id;
+    return session;
+  }
+
+  // Only opt in at endpoints that support anonymous demo access, including ephemeral Q&A.
+  private demoRead(workspaceId: string) {
+    return { public: workspaceId === this.demoWorkspaceId };
   }
 
   private async acquireJwtFromCookie(signal?: AbortSignal): Promise<JwtAcquireOutcome> {
@@ -1463,7 +1471,7 @@ export class HttpAuraApiClient implements AuraApiClient {
 
   getWorkspace(workspaceId: string, options?: GetWorkspaceOptions): Promise<Workspace> {
     return this.requestJson(`/workspaces/${workspaceId}`, {
-      public: options?.public,
+      ...this.demoRead(workspaceId),
       signal: options?.signal,
     });
   }
@@ -1480,11 +1488,14 @@ export class HttpAuraApiClient implements AuraApiClient {
   }
 
   listSources(workspaceId: string, wait?: boolean): Promise<{ items: SourceDocument[] }> {
-    return this.requestJson(`/workspaces/${workspaceId}/sources${wait ? '?wait=true' : ''}`);
+    return this.requestJson(
+      `/workspaces/${workspaceId}/sources${wait ? '?wait=true' : ''}`,
+      this.demoRead(workspaceId),
+    );
   }
 
   getSource(workspaceId: string, sourceId: string): Promise<SourceDocument> {
-    return this.requestJson(`/workspaces/${workspaceId}/sources/${sourceId}`);
+    return this.requestJson(`/workspaces/${workspaceId}/sources/${sourceId}`, this.demoRead(workspaceId));
   }
 
   async uploadSource(
@@ -1739,7 +1750,10 @@ export class HttpAuraApiClient implements AuraApiClient {
   }
 
   async getSourceFileData(workspaceId: string, sourceId: string): Promise<Uint8Array> {
-    const res = await this.fetchApi(`/workspaces/${workspaceId}/sources/${sourceId}/file`);
+    const res = await this.fetchApi(
+      `/workspaces/${workspaceId}/sources/${sourceId}/file`,
+      this.demoRead(workspaceId),
+    );
     if (!res.ok) {
       throw new ApiClientError(res.status, {
         code: 'FILE_FETCH_FAILED',
@@ -1812,6 +1826,7 @@ export class HttpAuraApiClient implements AuraApiClient {
     signal?: AbortSignal,
   ): Promise<void> {
     const res = await this.fetchApi(`/workspaces/${workspaceId}/questions`, {
+      ...this.demoRead(workspaceId),
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
       body: JSON.stringify(body),
@@ -1860,7 +1875,7 @@ export class HttpAuraApiClient implements AuraApiClient {
   }
 
   listCurriculumAudits(workspaceId: string): Promise<{ items: AuditSummary[] }> {
-    return this.requestJson(`/workspaces/${workspaceId}/curriculum-audits`);
+    return this.requestJson(`/workspaces/${workspaceId}/curriculum-audits`, this.demoRead(workspaceId));
   }
 
   getCurriculumAudit(
@@ -1869,6 +1884,7 @@ export class HttpAuraApiClient implements AuraApiClient {
   ): Promise<CurriculumAudit> {
     return this.requestJson(
       `/workspaces/${workspaceId}/curriculum-audit/${auditId}`,
+      this.demoRead(workspaceId),
     );
   }
 

@@ -233,7 +233,6 @@ export class AuthCoordinator {
       if (myDemoId !== this.demoAttemptId || controller.signal.aborted) return;
 
       const demoWs = await this.client.getWorkspace(demoSession.workspace.id, {
-        public: true,
         signal: controller.signal,
       });
       if (myDemoId !== this.demoAttemptId || controller.signal.aborted) return;

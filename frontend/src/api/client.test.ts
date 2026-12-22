@@ -674,13 +674,93 @@ test('public bodyless GETs omit Authorization and Content-Type headers even when
   const client = new HttpAuraApiClient(API, NEON);
   client.setAccessToken(makeJwt('user-alice'));
   await client.getDemoSession();
-  await client.getWorkspace('demo', { public: true });
+  await client.getWorkspace('demo');
 
   assert.equal(captured.length, 2);
   for (const req of captured) {
     assert.equal(req.auth, null);
     assert.equal(req.contentType, null);
   }
+});
+
+test('a signed-in browser can use the whole demo during an auth-key outage', async (t) => {
+  const demoId = '93bc0f19-b473-4c39-95d3-4340edc0cd18';
+  const root = `${API}/workspaces/${demoId}`;
+  const jwt = makeJwt('owner');
+  const protectedCalls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url === `${NEON}/get-session`) {
+      return Response.json({}, { headers: { 'set-auth-jwt': jwt } });
+    }
+    if (new Headers(init.headers).has('Authorization')) {
+      protectedCalls.push(url);
+      return Response.json({ error: { code: 'AUTH_JWKS_UNAVAILABLE', retryable: true } }, { status: 503 });
+    }
+    switch (url) {
+      case `${API}/demo/session`:
+        return Response.json({ demo: true, read_only: true, persistent_chat: false, workspace: { id: demoId, name: 'Demo' } });
+      case root: return Response.json({ id: demoId, is_demo: true });
+      case `${root}/sources`:
+      case `${root}/sources?wait=true`: return Response.json({ items: [{ id: 'notes' }] });
+      case `${root}/sources/notes`: return Response.json({ id: 'notes' });
+      case `${root}/sources/notes/file`: return new Response('%PDF');
+      case `${root}/curriculum-audits`: return Response.json({ items: [{ id: 'audit' }] });
+      case `${root}/curriculum-audit/audit`: return Response.json({ status: 'ready' });
+      case `${root}/questions`:
+        assert.equal(init.method, 'POST');
+        assert.equal(JSON.parse(String(init.body)).conversation_id, null);
+        return new Response('event: token\ndata: {"request_id":"request","text":"Answer"}\n\n');
+      default: throw new Error(`Unexpected request: ${url}`);
+    }
+  });
+  const client = new HttpAuraApiClient(API, NEON);
+  const { workspace } = await client.getDemoSession();
+  const result = await client.authenticate({ kind: 'restore' });
+  assert.equal(result.status, 'error');
+  assert.equal(result.code, 'AUTH_JWKS_UNAVAILABLE');
+  const { id } = await client.getWorkspace(workspace.id);
+  const [source] = (await client.listSources(id)).items;
+  assert.equal((await client.listSources(id, true)).items[0].id, source.id);
+  assert.equal((await client.getSource(id, source.id)).id, 'notes');
+  assert.equal(new TextDecoder().decode(await client.getSourceFileData(id, source.id)), '%PDF');
+  const [audit] = (await client.listCurriculumAudits(id)).items;
+  assert.equal((await client.getCurriculumAudit(id, audit.id)).status, 'ready');
+  const events: string[] = [];
+  await client.streamQuestion(id, { question: 'What is this?', conversation_id: null }, event => events.push(event.event));
+  assert.deepEqual(events, ['token']);
+  assert.deepEqual(protectedCalls, [`${API}/auth/session`, `${API}/workspaces`]);
+});
+
+test('demo access skips refresh on 401 without changing private requests or protected operations', async (t) => {
+  const jwt = makeJwt('owner');
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url === `${API}/demo/session`) {
+      return Response.json({ demo: true, read_only: true, persistent_chat: false, workspace: { id: 'demo', name: 'Demo' } });
+    }
+    calls.push(url);
+    if (url === `${API}/workspaces/demo/sources`) {
+      assert.equal(new Headers(init.headers).has('Authorization'), false);
+      return new Response(null, { status: 401 });
+    }
+    assert.equal(new Headers(init.headers).get('Authorization'), `Bearer ${jwt}`);
+    return Response.json({ items: [] });
+  });
+  const client = new HttpAuraApiClient(API, NEON);
+  await client.getDemoSession();
+  client.setAccessToken(jwt);
+  await assert.rejects(client.listSources('demo'), { status: 401 });
+  assert.deepEqual(calls, [`${API}/workspaces/demo/sources`]);
+  await client.getWorkspace('private');
+  await client.listSources('demo-private');
+  await client.getSource('private', 'notes');
+  await client.getSourceFileData('private', 'notes');
+  await client.listCurriculumAudits('private');
+  await client.getCurriculumAudit('private', 'audit');
+  await client.streamQuestion('private', { question: 'Question?', conversation_id: null }, () => {});
+  await client.listConversations('demo');
+  await client.deleteSource('demo', 'notes');
+  await client.createCurriculumAudit('demo', { syllabus_source_id: 'syllabus', comparison_source_ids: ['notes'] });
 });
 
 test('OfflineDemoApiClient.authenticate works with zero external fetch calls', async (t) => {
