@@ -1,0 +1,498 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  ApiClientError,
+  type AuraApiClient,
+  type AuthAttemptResult,
+  type SpacesLoadResult,
+} from '../api/client';
+import type { Workspace } from '../types/contracts';
+import { AuthCoordinator } from './authCoordinator';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeWs(id: string, name: string, isDemo = false): Workspace {
+  return {
+    id,
+    name,
+    is_demo: isDemo,
+    source_count: 1,
+    storage_used_bytes: 100,
+    created_at: '2026-12-01T00:00:00.000Z',
+    updated_at: '2026-12-01T00:00:00.000Z',
+  };
+}
+
+function createFakeClient(overrides: Partial<AuraApiClient> = {}): AuraApiClient {
+  const noop = async () => {
+    throw new Error('Unexpected call');
+  };
+  return {
+    isOfflineDemo: false,
+    getHealth: noop,
+    getDemoSession: async () => ({
+      demo: true,
+      workspace: { id: 'demo-id', name: 'Demo' },
+      read_only: true,
+      persistent_chat: false,
+    }),
+    getWorkspace: async (id: string) => makeWs(id, 'Demo', true),
+    getAuthSession: async () => null,
+    authenticate: async () => ({ status: 'guest' }),
+    signInWithEmail: noop,
+    signUpWithEmail: noop,
+    signOut: async () => {},
+    listWorkspaces: async () => ({ items: [] }),
+    createWorkspace: async (name: string) => makeWs(`created-${name}`, name),
+    renameWorkspace: noop,
+    deleteWorkspace: async () => {},
+    listSources: noop,
+    getSource: noop,
+    uploadSource: noop,
+    retrySource: noop,
+    deleteSource: noop,
+    getSourceFileData: noop,
+    getUserQuotaUsage: async () => ({ sourceCount: 0, storageBytes: 0 }),
+    listConversations: noop,
+    createConversation: noop,
+    deleteConversation: noop,
+    listMessages: noop,
+    deleteUserMessage: noop,
+    streamQuestion: noop,
+    listCurriculumAudits: noop,
+    getCurriculumAudit: noop,
+    createCurriculumAudit: noop,
+    ...overrides,
+  };
+}
+
+test('delayed demo never blocks verified personal cards, and demo 503 stays isolated', async () => {
+  const demoGate = deferred<Workspace>();
+  const personal = makeWs('p1', 'Algorithms');
+  const client = createFakeClient({
+    getWorkspace: () => demoGate.promise,
+    authenticate: async () => ({
+      status: 'verified',
+      session: { user: { id: 'u1', email: 'u1@test.edu' } },
+      spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [personal] }),
+      attemptId: 1,
+    }),
+  });
+
+  const coord = new AuthCoordinator(client);
+  coord.startInitialLoad();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(coord.getSnapshot().auth.status, 'verified_ready');
+  assert.equal(coord.getSnapshot().demo.status, 'loading');
+
+  // Demo failing with 503 keeps personal cards completely ready
+  demoGate.reject(new Error('503'));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(coord.getSnapshot().demo.status, 'error');
+  assert.equal(coord.getSnapshot().auth.status, 'verified_ready');
+});
+
+test('stalled account check never blocks ready demo access', async () => {
+  const authGate = deferred<AuthAttemptResult>();
+  const client = createFakeClient({
+    authenticate: () => authGate.promise,
+  });
+
+  const coord = new AuthCoordinator(client);
+  coord.startInitialLoad();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(coord.getSnapshot().auth.status, 'checking');
+  assert.equal(coord.getSnapshot().demo.status, 'ready');
+  authGate.resolve({ status: 'guest' });
+});
+
+test('submitCredentials closes modal and shows user immediately before slow list settles', async () => {
+  const listGate = deferred<SpacesLoadResult>();
+  const client = createFakeClient({
+    authenticate: async () => ({
+      status: 'verified',
+      session: { user: { id: 'u1', email: 'alice@test.edu' }, web_search_available: true },
+      spaces: listGate.promise,
+      attemptId: 1,
+    }),
+  });
+
+  const coord = new AuthCoordinator(client);
+  coord.openAuthModal('signin', 'header');
+  const res = await coord.submitCredentials('signin', 'alice@test.edu', 'password123');
+
+  assert.equal(res.ok, true);
+  assert.equal(res.modalClosed, true);
+  assert.equal(coord.getSnapshot().authModalOpen, false);
+  assert.equal(coord.getSnapshot().auth.status, 'verified_list_pending');
+
+  // List fails with 500 -> user remains signed in with scoped list error
+  listGate.resolve({
+    status: 'error',
+    code: 'HTTP_500',
+    message: 'Service busy',
+    retryable: true,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(coord.getSnapshot().auth.status, 'verified_list_error');
+});
+
+test('template intent reuses existing space without creating duplicate', async () => {
+  const existing = makeWs('tpl-1', 'PHYS 401 · Quantum Mechanics');
+  let createCalls = 0;
+  let opened: { id: string; onboarding: boolean } | null = null;
+
+  const client = createFakeClient({
+    authenticate: async () => ({
+      status: 'verified',
+      session: { user: { id: 'u1', email: 'alice@test.edu' } },
+      spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [existing] }),
+      attemptId: 1,
+    }),
+    createWorkspace: async (name) => {
+      createCalls += 1;
+      return makeWs('dup', name);
+    },
+  });
+
+  const coord = new AuthCoordinator(client, {
+    onOpenWorkspace: (ws, opts) => {
+      opened = { id: ws.id, onboarding: opts.onboarding };
+    },
+  });
+  coord.openAuthModal('signup', 'space_intent', {
+    kind: 'template',
+    name: 'phys 401 · quantum mechanics',
+  });
+  await coord.submitCredentials('signup', 'alice@test.edu', 'password123');
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(createCalls, 0);
+  assert.deepEqual(opened, { id: 'tpl-1', onboarding: false });
+});
+
+test('signOut failure keeps account; signOut success clears private data and invalidates restore', async () => {
+  let clearedCount = 0;
+  let failSignOut = true;
+  const restoreGate = deferred<AuthAttemptResult>();
+
+  const client = createFakeClient({
+    authenticate: () => restoreGate.promise,
+    signOut: async () => {
+      if (failSignOut) throw new Error('Network error');
+    },
+  });
+
+  const coord = new AuthCoordinator(client, {
+    onAccountCleared: () => {
+      clearedCount += 1;
+    },
+  });
+
+  // Seed a verified session via immediate submit
+  client.authenticate = async () => ({
+    status: 'verified',
+    session: { user: { id: 'u1', email: 'alice@test.edu' } },
+    spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [makeWs('w1', 'One')] }),
+    attemptId: 1,
+  });
+  await coord.submitCredentials('signin', 'alice@test.edu', 'password123');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(coord.getSnapshot().auth.status, 'verified_ready');
+
+  // Failed signOut keeps account
+  const failed = await coord.signOut();
+  assert.equal(failed, false);
+  assert.equal(coord.getSnapshot().auth.status, 'verified_ready');
+  assert.ok(coord.getSnapshot().signOutError);
+  assert.equal(clearedCount, 0);
+
+  // Successful signOut clears account and invalidates any in-flight restore
+  failSignOut = false;
+  const ok = await coord.signOut();
+  assert.equal(ok, true);
+  assert.equal(coord.getSnapshot().auth.status, 'guest');
+  assert.equal(clearedCount, 1);
+
+  restoreGate.resolve({
+    status: 'verified',
+    session: { user: { id: 'u1', email: 'alice@test.edu' } },
+    spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [makeWs('w1', 'One')] }),
+    attemptId: 1,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(coord.getSnapshot().auth.status, 'guest');
+});
+
+test('account change calls onAccountChanged and discards prior pending intent', async () => {
+  let switchedTo: string | null = null;
+  let createCalls = 0;
+  let callNum = 0;
+  const client = createFakeClient({
+    authenticate: async () => {
+      callNum += 1;
+      const id = callNum === 1 ? 'alice' : 'bob';
+      return {
+        status: 'verified',
+        session: { user: { id, email: `${id}@test.edu` } },
+        spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [] }),
+        attemptId: callNum,
+      };
+    },
+    createWorkspace: async (name) => {
+      createCalls += 1;
+      return makeWs('new', name);
+    },
+  });
+
+  const coord = new AuthCoordinator(client, {
+    onAccountChanged: (u) => {
+      switchedTo = u.id;
+    },
+  });
+  await coord.submitCredentials('signin', 'alice@test.edu', 'password123');
+  await new Promise((r) => setTimeout(r, 10));
+  coord.openAuthModal('signin', 'space_intent', { kind: 'new_space', name: 'Alice Draft' });
+  await coord.submitCredentials('signin', 'bob@test.edu', 'password123');
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(switchedTo, 'bob');
+  assert.equal(createCalls, 0);
+});
+
+test('dismissing modal during in-flight POST cancels intent and rechecks session', async () => {
+  const submitGate = deferred<AuthAttemptResult>();
+  const intents: string[] = [];
+  let createCalls = 0;
+
+  const client = createFakeClient({
+    authenticate: (intent) => {
+      intents.push(intent.kind);
+      if (intent.kind === 'signin') return submitGate.promise;
+      return Promise.resolve<AuthAttemptResult>({ status: 'guest' });
+    },
+    createWorkspace: async (name) => {
+      createCalls += 1;
+      return makeWs('bad', name);
+    },
+  });
+
+  const coord = new AuthCoordinator(client);
+  coord.openAuthModal('signin', 'space_intent', { kind: 'new_space', name: 'Draft' });
+  const pendingSubmit = coord.submitCredentials('signin', 'alice@test.edu', 'password123');
+  coord.dismissAuthModal();
+
+  submitGate.resolve({
+    status: 'verified',
+    session: { user: { id: 'alice', email: 'alice@test.edu' } },
+    spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [] }),
+    attemptId: 1,
+  });
+  await pendingSubmit;
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepEqual(intents, ['signin', 'restore']);
+  assert.equal(createCalls, 0);
+  assert.equal(coord.getSnapshot().pendingIntent, null);
+});
+
+test('ambiguous create error marks uncertain and reconciles via list instead of blind retry', async () => {
+  let listCalls = 0;
+  const created = makeWs('ws-created', 'Bio 101');
+  const client = createFakeClient({
+    authenticate: async () => ({
+      status: 'verified',
+      session: { user: { id: 'u1', email: 'u1@test.edu' } },
+      spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [] }),
+      attemptId: 1,
+    }),
+    createWorkspace: async () => {
+      throw new ApiClientError(502, {
+        code: 'BAD_GATEWAY',
+        message: 'Gateway dropped',
+        retryable: true,
+        request_id: 'r1',
+      });
+    },
+    listWorkspaces: async () => {
+      listCalls += 1;
+      return { items: [created] };
+    },
+  });
+
+  const coord = new AuthCoordinator(client);
+  await coord.submitCredentials('signin', 'u1@test.edu', 'password123');
+  await new Promise((r) => setTimeout(r, 10));
+
+  await assert.rejects(() => coord.createSpace('Bio 101'));
+  assert.equal(coord.getSnapshot().createError?.uncertain, true);
+
+  await coord.reconcileAfterCreateError();
+  assert.equal(listCalls, 1);
+  assert.equal(coord.getSnapshot().createError, null);
+  const auth = coord.getSnapshot().auth;
+  assert.equal(auth.status, 'verified_ready');
+  if (auth.status === 'verified_ready') {
+    assert.equal(auth.spaces[0]?.id, 'ws-created');
+  }
+});
+
+test('stale list response after deleteSpace does not resurrect deleted workspace', async () => {
+  const ws1 = makeWs('w1', 'One');
+  const ws2 = makeWs('w2', 'Two');
+  const listGate = deferred<{ items: Workspace[] }>();
+
+  const client = createFakeClient({
+    authenticate: async () => ({
+      status: 'verified',
+      session: { user: { id: 'u1', email: 'u1@test.edu' } },
+      spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [ws1, ws2] }),
+      attemptId: 1,
+    }),
+    listWorkspaces: () => listGate.promise,
+  });
+
+  const coord = new AuthCoordinator(client);
+  await coord.submitCredentials('signin', 'u1@test.edu', 'password123');
+  await new Promise((r) => setTimeout(r, 10));
+
+  const quietRefresh = coord.refreshSpacesQuietly();
+  await coord.deleteSpace('w1');
+  listGate.resolve({ items: [ws1, ws2] });
+  await quietRefresh;
+
+  const auth = coord.getSnapshot().auth;
+  assert.equal(auth.status, 'verified_ready');
+  if (auth.status === 'verified_ready') {
+    assert.deepEqual(auth.spaces.map((w) => w.id), ['w2']);
+  }
+});
+
+test('explicit sign-in from demo navigates; background restore does not hijack navigation', async () => {
+  const firstSpace = makeWs('p1', 'Personal');
+  const navigated: string[] = [];
+  const client = createFakeClient({
+    authenticate: async () => ({
+      status: 'verified',
+      session: { user: { id: 'u1', email: 'u1@test.edu' } },
+      spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [firstSpace] }),
+      attemptId: 1,
+    }),
+  });
+
+  const coord = new AuthCoordinator(client, {
+    onAuthenticatedFromDemo: (ws) => navigated.push(ws.id),
+  });
+
+  // Background restore does not call onAuthenticatedFromDemo
+  await coord.restoreSession();
+  assert.deepEqual(navigated, []);
+
+  // Explicit sign-in from demo DOES navigate
+  coord.openAuthModal('signin', 'demo');
+  assert.deepEqual(navigated, ['p1']);
+});
+
+test('startInitialLoad is idempotent', async () => {
+  let demoCalls = 0;
+  let authCalls = 0;
+  const client = createFakeClient({
+    getDemoSession: async () => {
+      demoCalls += 1;
+      await new Promise((r) => setTimeout(r, 20));
+      return {
+        demo: true,
+        workspace: { id: 'demo-id', name: 'Demo' },
+        read_only: true,
+        persistent_chat: false,
+      };
+    },
+    authenticate: async () => {
+      authCalls += 1;
+      await new Promise((r) => setTimeout(r, 20));
+      return { status: 'guest' };
+    },
+  });
+
+  const coord = new AuthCoordinator(client);
+  coord.startInitialLoad();
+  coord.startInitialLoad();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(demoCalls, 1);
+  assert.equal(authCalls, 1);
+});
+
+test('a draft submitted during restoration waits for the full list and preserves existing spaces', async () => {
+  const list = deferred<SpacesLoadResult>();
+  const session = deferred<AuthAttemptResult>();
+  let creates = 0;
+  const coord = new AuthCoordinator(createFakeClient({
+    authenticate: () => session.promise,
+    createWorkspace: async name => { creates++; return makeWs('new', name); },
+  }));
+  const restore = coord.restoreSession();
+  await coord.createSpace('Compilers');
+  assert.equal(coord.getSnapshot().authModalOpen, false);
+  session.resolve({
+    status: 'verified', session: {user: {id: 'owner', email: null}},
+    spaces: list.promise, attemptId: 1,
+  });
+  await Promise.resolve();
+  assert.equal(coord.getSnapshot().auth.status, 'verified_list_pending');
+  assert.equal(creates, 0);
+  list.resolve({status: 'ok', items: [makeWs('old', 'Algorithms')]});
+  await restore;
+  const auth = coord.getSnapshot().auth;
+  assert.equal(auth.status, 'verified_ready');
+  assert.deepEqual(auth.spaces.map(w => w.id), ['new', 'old']);
+  assert.equal(creates, 1);
+});
+
+test('guest resolution prompts for a queued draft and a failed create is separate from sign-in', async () => {
+  const coord = new AuthCoordinator(createFakeClient({
+    authenticate: async intent => intent.kind === 'restore' ? {status: 'guest'} : {
+      status: 'verified', session: {user: {id: 'owner', email: null}},
+      spaces: Promise.resolve({status: 'ok', items: []}), attemptId: 2,
+    },
+    createWorkspace: async () => { throw new TypeError('disconnected'); },
+  }));
+  const restore = coord.restoreSession();
+  await coord.createSpace('Compilers');
+  await restore;
+  assert.equal(coord.getSnapshot().authModalMode, 'signup');
+  assert.equal(coord.getSnapshot().authModalOpen, true);
+  const result = await coord.submitCredentials('signup', 'owner@example.test', 'sample-pass');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(result.ok, true);
+  assert.equal(coord.getSnapshot().auth.status, 'verified_ready');
+  assert.equal(coord.getSnapshot().createError?.uncertain, true);
+});
+
+test('sign-out discards an outstanding list and a pending create intent', async () => {
+  const list = deferred<SpacesLoadResult>();
+  let opens = 0;
+  const coord = new AuthCoordinator(createFakeClient({
+    authenticate: async () => ({
+      status: 'verified', session: {user: {id: 'owner', email: null}},
+      spaces: list.promise, attemptId: 1,
+    }),
+  }), {onOpenWorkspace: () => { opens++; }});
+  await coord.submitCredentials('signin', 'owner@example.test', 'sample-pass');
+  await coord.createSpace('Compilers');
+  await coord.signOut();
+  list.resolve({status: 'ok', items: [makeWs('old', 'Algorithms')]});
+  await Promise.resolve();
+  assert.equal(coord.getSnapshot().auth.status, 'guest');
+  assert.equal(coord.getSnapshot().pendingIntent, null);
+  assert.equal(opens, 0);
+});

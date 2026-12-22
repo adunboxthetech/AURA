@@ -44,6 +44,7 @@ interface CurriculumAuditPanelProps {
     comparisonSourceIds: string[],
   ) => Promise<void>;
   onCitationClick: (target: ActiveCitationTarget) => void;
+  demoAccountAction: string;
   onPromptSignIn: () => void;
 }
 
@@ -82,6 +83,7 @@ export function CurriculumAuditPanel({
   auditError,
   onRunAudit,
   onCitationClick,
+  demoAccountAction,
   onPromptSignIn,
 }: CurriculumAuditPanelProps) {
   const readySyllabi = useMemo(
@@ -207,10 +209,9 @@ export function CurriculumAuditPanel({
               <button
                 type="button"
                 onClick={onPromptSignIn}
-                aria-label="Sign in to run curriculum audits"
                 className="text-xs font-medium text-[#A66A14] dark:text-[#E2A44D] hover:underline whitespace-nowrap"
               >
-                Sign in
+                {demoAccountAction}
               </button>
             </div>
           </Squircle>

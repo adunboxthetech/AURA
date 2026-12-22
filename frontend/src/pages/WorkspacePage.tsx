@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { AlertCircle, BookOpenCheck, FileText, FolderOpen, MessageSquare, X } from 'lucide-react';
 import {
@@ -16,10 +17,8 @@ import {
   type AuraApiClient,
   type UploadSourceOptions,
 } from '../api/client';
-import { DEMO_WORKSPACE_ID, getAuraApiClient } from '../api/mockAdapter';
 import type {
   ActiveCitationTarget,
-  AuthUser,
   ChatMessage,
   Conversation,
   CurriculumAudit,
@@ -28,23 +27,27 @@ import type {
   SourceDocument,
   Workspace,
 } from '../types/contracts';
+import { AuthModalFallback } from '../components/AuthModalFallback';
 import { DeleteDialog, type DeleteRequest } from '../components/DeleteDialog';
-import { ChatPanel } from '../components/ChatPanel';
 import {
   DraggableSegmentedControl,
   type SegmentedItem,
 } from '../components/DraggableSegmentedControl';
-import { PdfViewerPane } from '../components/PdfViewerPane';
 import { PrivacyBanner } from '../components/PrivacyBanner';
 import { SourcesPanel } from '../components/SourcesPanel';
 import { SpacesHome } from '../components/SpacesHome';
 import { Squircle } from '../components/Squircle';
 import { TopBar } from '../components/TopBar';
+import {
+  AuthCoordinator,
+  isVerifiedAuth,
+  type AuthModalSource,
+  type PendingSpaceIntent,
+} from '../utils/authCoordinator';
 import { isProcessing, startSourcePolling } from '../utils/sourcePolling';
 import { formatUploadProgressLabel } from '../utils/pdfScanInspect';
 import { isSourceSearchable } from '../utils/validation';
 import { warmAllStudioArtworks } from '../utils/subjectArtwork';
-import { getGeneratedDemoPdfs } from '../utils/samplePdfs';
 import {
   adoptLocalPreview,
   loadCachedPdfDocument,
@@ -73,10 +76,16 @@ const loadCurriculumAuditPanel = () =>
   import('../components/CurriculumAuditPanel').then((m) => ({
     default: m.CurriculumAuditPanel,
   }));
+const loadChatPanel = () =>
+  import('../components/ChatPanel').then((m) => ({ default: m.ChatPanel }));
+const loadPdfViewerPane = () =>
+  import('../components/PdfViewerPane').then((m) => ({ default: m.PdfViewerPane }));
 
 const AuthModal = lazy(loadAuthModal);
 const UploadModal = lazy(loadUploadModal);
 const CurriculumAuditPanel = lazy(loadCurriculumAuditPanel);
+const ChatPanel = lazy(loadChatPanel);
+const PdfViewerPane = lazy(loadPdfViewerPane);
 
 type AppView = 'home' | 'studio';
 type StudioTab = 'chat' | 'audit';
@@ -104,9 +113,7 @@ function isTerminalAuditPollError(error: unknown): boolean {
   );
 }
 
-export function WorkspacePage() {
-  const apiClient: AuraApiClient = useMemo(() => getAuraApiClient(), []);
-
+export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
   /* Theme (Defaults to Nocturne Obsidian Dark Mode with instant Alabaster Light Mode toggle) */
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
 
@@ -123,25 +130,15 @@ export function WorkspacePage() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
-  /* Session & Workspaces */
-  const [user, setUser] = useState<AuthUser | null>(null);
-  const [demoWorkspace, setDemoWorkspace] = useState<Workspace | null>(null);
-  const [ownedWorkspaces, setOwnedWorkspaces] = useState<Workspace[]>([]);
-  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
-  const quotaUsage = useMemo(() => workspaceUsage(ownedWorkspaces), [ownedWorkspaces]);
-  const [pendingDelete, setPendingDelete] = useState<DeleteRequest | null>(null);
-
   /* Navigation & UI Chrome */
   const [view, setView] = useState<AppView>('home');
   const [privacyDismissed, setPrivacyDismissed] = useState(false);
-  const [startupError, setStartupError] = useState(false);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<DeleteRequest | null>(null);
   const [uploadDraft, setUploadDraft] = useState<{ file: File; docType: DocType; range?: boolean; startPage?: number; previewId?: string; sourceId?: string }>();
-  const [webAvailable, setWebAvailable] = useState(false);
-  const [loadingSources, setLoadingSources] = useState(true);
+  const [loadingSources, setLoadingSources] = useState(false);
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [uploadOnboarding, setUploadOnboarding] = useState(false);
-  const [pendingSpaceName, setPendingSpaceName] = useState<string | null>(null);
   const [sourcesCollapsed, setSourcesCollapsed] = useState(false);
   const [studioTab, setStudioTab] = useState<StudioTab>('chat');
   const [mobilePane, setMobilePane] = useState<MobilePane>('studio');
@@ -202,8 +199,101 @@ export function WorkspacePage() {
   const [runningAudit, setRunningAudit] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
   const [auditPollDelayMs, setAuditPollDelayMs] = useState<number | null>(null);
-  const [signOutError, setSignOutError] = useState<string | null>(null);
   const auditRequestRef = useRef(0);
+  const accountEpoch = useRef(0);
+  const activeUserIdRef = useRef<string | null>(null);
+  const demoWorkspaceIdRef = useRef<string | null>(null);
+
+  const clearPrivateClientState = useCallback(() => {
+    accountEpoch.current++;
+    workspaceGeneration.current++;
+    sourceRevision.current++;
+    auditRequestRef.current++;
+    setPendingDelete(null);
+    const previousUserId = activeUserIdRef.current;
+    activeUserIdRef.current = null;
+    if (previousUserId) {
+      void pending(previousUserId, undefined, true).catch(() => {});
+    }
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsStreaming(false);
+    setStreamStatus(null);
+    setStreamError(null);
+    setUploadError('');
+    clearPdfCache();
+    readingPositions.current.clear();
+    setMessages([]);
+    setConversations([]);
+    setActiveConversationId(null);
+    setActiveAudit(null);
+    setAuditError(null);
+    setAuditPollDelayMs(null);
+    setRunningAudit(false);
+    setUploadDraft(undefined);
+    setPreviews([]);
+    setUploadModalOpen(false);
+    setUploadOnboarding(false);
+    setSelectedSourceIds(null);
+    setActiveCitation(null);
+    setViewerSourceId(null);
+    setViewerPage(1);
+    setSources([]);
+    setActiveWorkspaceId(null);
+    setView('home');
+  }, []);
+
+  const coordinatorRef = useRef<AuthCoordinator | null>(null);
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = new AuthCoordinator(apiClient, {
+      onAccountCleared: clearPrivateClientState,
+      onAccountChanged: clearPrivateClientState,
+      onOpenWorkspace: (workspace, { onboarding }) => {
+        setActiveWorkspaceId(workspace.id);
+        setStudioTab('chat');
+        setMobilePane('studio');
+        setView('studio');
+        setUploadOnboarding(onboarding);
+        setUploadModalOpen(onboarding);
+      },
+      onAuthenticatedFromDemo: (firstSpace) => {
+        setActiveWorkspaceId(firstSpace.id);
+        setStudioTab('chat');
+        setMobilePane('studio');
+        setView('studio');
+      },
+    });
+  }
+  const coordinator = coordinatorRef.current;
+
+  const authSnapshot = useSyncExternalStore(
+    useCallback((cb: () => void) => coordinator.subscribe(cb), [coordinator]),
+    useCallback(() => coordinator.getSnapshot(), [coordinator]),
+    useCallback(() => coordinator.getSnapshot(), [coordinator]),
+  );
+
+  const authState = authSnapshot.auth;
+  const demoState = authSnapshot.demo;
+  const authModalOpen = authSnapshot.authModalOpen;
+  const authModalMode = authSnapshot.authModalMode;
+  const signOutError = authSnapshot.signOutError;
+  const createSpaceError = authSnapshot.createError;
+
+  const demoAccountAction = authState.status === 'guest' || authState.status === 'verification_required'
+    ? 'Sign in' : 'My spaces';
+  const user = isVerifiedAuth(authState) ? authState.user : null;
+  const webAvailable = isVerifiedAuth(authState) ? authState.webSearchAvailable : false;
+  const demoWorkspace = demoState.status === 'ready' ? demoState.workspace : null;
+  const ownedWorkspaces = useMemo(
+    () => (authState.status === 'verified_ready' ? authState.spaces : []),
+    [authState],
+  );
+  const quotaUsage = useMemo(() => workspaceUsage(ownedWorkspaces), [ownedWorkspaces]);
+
+  useLayoutEffect(() => {
+    activeUserIdRef.current = user?.id ?? null;
+    demoWorkspaceIdRef.current = demoWorkspace?.id ?? null;
+  }, [user, demoWorkspace]);
 
   const activeWorkspace = useMemo(() => {
     if (!activeWorkspaceId) return demoWorkspace;
@@ -222,12 +312,20 @@ export function WorkspacePage() {
     }
   }, [isDemoWorkspace]);
 
-  /* Eagerly decode studio artworks & warm demo PDFs / secondary chunks while idle */
+  const accountLoading = authState.status === 'checking' || authState.status === 'verified_list_pending';
+  /* Eagerly decode studio artworks & warm secondary chunks while idle (sample PDFs strictly offline only) */
   useEffect(() => {
+    if (accountLoading && !apiClient.isOfflineDemo) return;
     warmAllStudioArtworks('computer_science');
 
     const warmSecondary = () => {
-      void getGeneratedDemoPdfs().catch(() => {});
+      if (apiClient.isOfflineDemo) {
+        void import('../utils/samplePdfs')
+          .then((m) => m.getGeneratedDemoPdfs())
+          .catch(() => {});
+      }
+      void loadChatPanel().catch(() => {});
+      void loadPdfViewerPane().catch(() => {});
       void loadCurriculumAuditPanel().catch(() => {});
       void loadAuthModal().catch(() => {});
       void loadUploadModal().catch(() => {});
@@ -245,52 +343,27 @@ export function WorkspacePage() {
     }
     const timer = globalThis.setTimeout(warmSecondary, 180);
     return () => globalThis.clearTimeout(timer);
-  }, []);
+  }, [apiClient.isOfflineDemo, accountLoading]);
 
-  /* Bootstrap Demo Workspace & existing auth session */
+  /* Start demo metadata/detail and account restoration independently and in parallel */
   useEffect(() => {
-    let active = true;
-    void (async () => {
-      try {
-        const [demoSession, authSession] = await Promise.all([
-          apiClient.getDemoSession(),
-          apiClient.getAuthSession().catch(() => null),
-        ]);
-        if (!active) return;
+    coordinator.startInitialLoad();
+    return () => coordinator.dispose();
+  }, [coordinator]);
 
-        const demoWs = await apiClient.getWorkspace(demoSession.workspace.id);
-        if (!active) return;
-        setDemoWorkspace(demoWs);
-        setActiveWorkspaceId(demoWs.id);
-
-        if (authSession?.user) {
-          setUser(authSession.user);
-          setWebAvailable(authSession.web_search_available === true);
-          const { items } = await apiClient.listWorkspaces();
-          if (active) {
-            setOwnedWorkspaces(items);
-          }
-        }
-      } catch {
-        if (active) setStartupError(true);
-      }
-    })();
-
-    return () => {
-      active = false;
-    };
-  }, [apiClient]);
-
-  /* Load workspace sources and conversations when active workspace changes */
+  /* Load workspace sources and conversations only when an active workspace is explicitly opened */
   useEffect(() => {
+    if (!activeWorkspaceId) {
+      setLoadingSources(false);
+      return;
+    }
     workspaceGeneration.current++;
     readingPositions.current.clear();
-    setPreviews([]);
+    setPreviews((prev) => prev.filter((p) => p.workspace === activeWorkspaceId));
     setUploadDraft(undefined);
     setLoadingSources(true);
     setUploadError('');
     const initialRevision = ++sourceRevision.current;
-    if (!activeWorkspaceId) return;
     let active = true;
 
     abortControllerRef.current?.abort();
@@ -343,7 +416,7 @@ export function WorkspacePage() {
           }, 260);
         }
 
-        if (activeWorkspaceId !== DEMO_WORKSPACE_ID) {
+        if (activeWorkspaceId !== demoWorkspaceIdRef.current) {
           const { items: convs } = await apiClient.listConversations(activeWorkspaceId);
           if (!active) return;
           setConversations(convs);
@@ -384,17 +457,12 @@ export function WorkspacePage() {
       publish(items, finished) {
         if (sourceRevision.current !== revision) return;
         setSources(items);
-        if (!finished || activeWorkspaceId === DEMO_WORKSPACE_ID) return;
+        if (!finished || activeWorkspaceId === demoWorkspaceIdRef.current) return;
         // Publish readiness before the secondary quota refresh, even if it fails.
-        void apiClient.listWorkspaces().then(({ items: spaces }) => {
-          if (sourceRevision.current !== revision) return;
-          const updated = spaces.find(space => space.id === activeWorkspaceId);
-          if (updated) setOwnedWorkspaces(prev =>
-            prev.map(space => space.id === updated.id ? updated : space));
-        }).catch(() => { /* A later refresh reconciles space totals. */ });
+        void coordinator.refreshSpacesQuietly().catch(() => { /* A later refresh reconciles space totals. */ });
       },
     });
-  }, [apiClient, activeWorkspaceId, hasTransientSource, pollRevision]);
+  }, [apiClient, activeWorkspaceId, coordinator, hasTransientSource, pollRevision]);
 
   useEffect(() => {
     const request = ++auditRequestRef.current;
@@ -494,6 +562,8 @@ export function WorkspacePage() {
 
   const handlePrefetchSpace = useCallback(
     (workspace: Workspace) => {
+      void loadChatPanel().catch(() => {});
+      void loadPdfViewerPane().catch(() => {});
       if (!apiClient.isOfflineDemo || workspace.source_count === 0) return;
       void apiClient
         .listSources(workspace.id)
@@ -522,99 +592,34 @@ export function WorkspacePage() {
 
   /* Workspace Handlers */
   const handleCreateWorkspace = useCallback(
-    async (name: string) => {
-      const created = await apiClient.createWorkspace(name);
-      setOwnedWorkspaces((prev) => [created, ...prev]);
-      setActiveWorkspaceId(created.id);
-      setStudioTab('chat');
-      setMobilePane('studio');
-      setView('studio');
-      setUploadOnboarding(true);
-      setUploadModalOpen(true);
+    async (name: string, kind: 'new_space' | 'template' = 'new_space') => {
+      await coordinator.createSpace(name, kind);
     },
-    [apiClient],
+    [coordinator],
   );
 
   /* Auth Handlers */
-  const handleSignIn = useCallback(
-    async (email: string, password: string, mode: 'signin' | 'signup') => {
-      const session =
-        mode === 'signin'
-          ? await apiClient.signInWithEmail(email, password)
-          : await apiClient.signUpWithEmail(email, password);
-      setSignOutError(null);
-      setUser(session.user);
-      setWebAvailable(session.web_search_available === true);
-      const { items } = await apiClient.listWorkspaces();
-      setOwnedWorkspaces(items);
-
-      if (pendingSpaceName) {
-        const nameToCreate = pendingSpaceName;
-        setPendingSpaceName(null);
-        await handleCreateWorkspace(nameToCreate);
-        return;
-      }
-
-      if (view === 'studio' && items.length > 0 && activeWorkspaceId === DEMO_WORKSPACE_ID) {
-        setActiveWorkspaceId(items[0].id);
-      }
-    },
-    [
-      activeWorkspaceId,
-      apiClient,
-      handleCreateWorkspace,
-      pendingSpaceName,
-      view,
-    ],
+  const handleAuthSubmit = useCallback(
+    (email: string, password: string, mode: 'signin' | 'signup') =>
+      coordinator.submitCredentials(mode, email, password),
+    [coordinator],
   );
 
-  const accountEpoch = useRef(0);
   const handleSignOut = useCallback(async () => {
-    setSignOutError(null);
-    try {
-      await apiClient.signOut();
-      accountEpoch.current++;
-      if (user) await pending(user.id, undefined, true).catch(() => {});
-      setUploadError('');
-      clearPdfCache();
-      readingPositions.current.clear();
-      setMessages([]);
-      if (activeWorkspaceId !== demoWorkspace?.id) setSources([]);
-      setUser(null);
-      setWebAvailable(false);
-      setUploadDraft(undefined);
-      setPreviews([]);
-      setOwnedWorkspaces([]);
-      setPendingSpaceName(null);
-      setUploadModalOpen(false);
-      setUploadOnboarding(false);
-      if (demoWorkspace) {
-        setActiveWorkspaceId(demoWorkspace.id);
-      }
-      setView('home');
-    } catch (err) {
-      setSignOutError(
-        err instanceof Error
-          ? err.message
-          : 'Could not complete sign-out with Neon Auth. Please try again.',
-      );
-    }
-  }, [activeWorkspaceId, apiClient, demoWorkspace, user]);
+    await coordinator.signOut();
+  }, [coordinator]);
 
   const handleDeleteWorkspace = useCallback(
     async (workspaceId: string) => {
-      await apiClient.deleteWorkspace(workspaceId);
+      await coordinator.deleteSpace(workspaceId);
       if (user) await pending(user.id, workspaceId, true).catch(() => {});
       invalidateWorkspacePdfs(workspaceId);
-      setOwnedWorkspaces((prev) => {
-        const nextOwned = prev.filter((w) => w.id !== workspaceId);
-        if (activeWorkspaceId === workspaceId) {
-          setActiveWorkspaceId(nextOwned[0]?.id ?? demoWorkspace?.id ?? null);
-        }
-        return nextOwned;
-      });
+      if (activeWorkspaceId === workspaceId) {
+        setActiveWorkspaceId(null);
+        setView('home');
+      }
     },
-    [activeWorkspaceId, apiClient, demoWorkspace, user],
+    [activeWorkspaceId, coordinator, user],
   );
 
   /* Source Handlers */
@@ -719,7 +724,7 @@ export function WorkspacePage() {
       if (localId && runningJobs.current.has(localId)) return;
       if (localId) runningJobs.current.add(localId);
       setUploadError('');
-      const job = localId && user && import.meta.env.VITE_RESUME_HOST && activeWorkspaceId !== DEMO_WORKSPACE_ID
+      const job = localId && user && import.meta.env.VITE_RESUME_HOST && activeWorkspaceId !== demoWorkspaceIdRef.current
         ? options?.resume ?? { key: localId, owner: user.id, workspace: activeWorkspaceId, file, docType, created: Date.now() }
         : undefined;
       let paused = false;
@@ -796,17 +801,13 @@ export function WorkspacePage() {
         setUploadOnboarding(false);
       }
       // The upload already succeeded. Reconcile totals when ingestion finishes.
-      setOwnedWorkspaces((previous) => previous.map((workspace) =>
-        workspace.id === activeWorkspaceId
-          ? {
-              ...workspace,
-              source_count: workspace.source_count + 1,
-              storage_used_bytes: workspace.storage_used_bytes + created.size_bytes,
-            }
-          : workspace,
-      ));
+      coordinator.patchSpace(activeWorkspaceId, (workspace) => ({
+        ...workspace,
+        source_count: workspace.source_count + 1,
+        storage_used_bytes: workspace.storage_used_bytes + created.size_bytes,
+      }));
     },
-    [activeWorkspaceId, apiClient, user],
+    [activeWorkspaceId, apiClient, coordinator, user],
   );
 
   useEffect(() => {
@@ -882,11 +883,46 @@ export function WorkspacePage() {
   }, []);
 
   /* Stable UI & Viewer Callbacks (keeps memoized TopBar, SourcesPanel & PdfViewerPane idle during chat streaming) */
-  const handleOpenAuthModal = useCallback(() => setAuthModalOpen(true), []);
-  const handleCloseAuthModal = useCallback(() => {
-    setAuthModalOpen(false);
-    setPendingSpaceName(null);
+  const handlePreloadAuthModal = useCallback(() => {
+    void loadAuthModal().catch(() => {});
   }, []);
+  const handleOpenAuthModal = useCallback(
+    (mode: 'signin' | 'signup' = 'signin', source: AuthModalSource = 'header') => {
+      coordinator.openAuthModal(mode, source);
+    },
+    [coordinator],
+  );
+  const handleOpenDemoAuthModal = useCallback(() => {
+    if (authState.status !== 'guest' && authState.status !== 'verification_required') {
+      handleGoHome();
+      return;
+    }
+    coordinator.openAuthModal('signin', 'demo');
+  }, [coordinator, authState.status, handleGoHome]);
+  const handleCloseAuthModal = useCallback(() => {
+    coordinator.dismissAuthModal();
+  }, [coordinator]);
+  const handleAuthModeChange = useCallback(
+    (mode: 'signin' | 'signup') => {
+      coordinator.setAuthModalMode(mode);
+    },
+    [coordinator],
+  );
+  const handleRetryAuthCheck = useCallback(() => {
+    void coordinator.restoreSession();
+  }, [coordinator]);
+  const handleRetrySpacesList = useCallback(() => {
+    void coordinator.retrySpacesList();
+  }, [coordinator]);
+  const handleRetryDemo = useCallback(() => {
+    void coordinator.loadDemo();
+  }, [coordinator]);
+  const handleReconcileCreateError = useCallback(() => {
+    void coordinator.reconcileAfterCreateError();
+  }, [coordinator]);
+  const handleDismissCreateError = useCallback(() => {
+    coordinator.clearCreateError();
+  }, [coordinator]);
   const handleCloseUploadModal = useCallback(() => {
     setUploadDraft(undefined);
     setUploadModalOpen(false);
@@ -918,10 +954,12 @@ export function WorkspacePage() {
     setViewerPage(page);
   }, []);
   const handleClearCitation = useCallback(() => setActiveCitation(null), []);
-  const handleRequestAuthForSpace = useCallback((pendingName: string) => {
-    setPendingSpaceName(pendingName);
-    setAuthModalOpen(true);
-  }, []);
+  const handleRequestAuthForSpace = useCallback(
+    (intent: PendingSpaceIntent) => {
+      void coordinator.createSpace(intent.name, intent.kind).catch(() => {});
+    },
+    [coordinator],
+  );
   const handleStopStreaming = useCallback(() => {
     abortControllerRef.current?.abort();
   }, []);
@@ -1306,6 +1344,7 @@ export function WorkspacePage() {
         isOfflineDemo={apiClient.isOfflineDemo}
         theme={theme}
         onToggleTheme={toggleTheme}
+        authStatus={authState.status}
         user={user}
         demoWorkspace={demoWorkspace}
         ownedWorkspaces={ownedWorkspaces}
@@ -1316,18 +1355,13 @@ export function WorkspacePage() {
         onCreateWorkspace={handleCreateWorkspace}
         onDeleteWorkspace={requestSpaceDeletion}
         onOpenAuthModal={handleOpenAuthModal}
+        onPreloadAuthModal={handlePreloadAuthModal}
         onSignOut={handleSignOut}
         onShowPrivacy={handleShowPrivacy}
       />
 
       {!privacyDismissed && (
         <PrivacyBanner offline={apiClient.isOfflineDemo} onDismiss={handleDismissPrivacy} />
-      )}
-      {startupError && (
-        <div role="alert" className="px-5 py-2 text-sm text-center">
-          AURA could not load the workspace. The service may still be starting.{' '}
-          <button className="underline" onClick={() => window.location.reload()}>Retry</button>
-        </div>
       )}
 
       {signOutError && (
@@ -1349,11 +1383,11 @@ export function WorkspacePage() {
                 onClick={() => void handleSignOut()}
                 className="px-2.5 py-1 rounded-lg bg-red-600 text-white hover:bg-red-700 font-medium transition-colors whitespace-nowrap"
               >
-                Retry Sign Out
+                Retry sign out
               </button>
               <button
                 type="button"
-                onClick={() => setSignOutError(null)}
+                onClick={() => void coordinator.restoreSession()}
                 aria-label="Dismiss sign-out error"
                 className="p-1 text-red-700/80 dark:text-red-300/80 hover:text-red-900 dark:hover:text-white rounded-lg transition-colors"
               >
@@ -1366,15 +1400,24 @@ export function WorkspacePage() {
 
       {view === 'home' ? (
         <SpacesHome
+          auth={authState}
+          demo={demoState}
           user={user}
           demoWorkspace={demoWorkspace}
           ownedWorkspaces={ownedWorkspaces}
+          createError={createSpaceError}
           onOpenSpace={handleOpenSpace}
           onPrefetchSpace={handlePrefetchSpace}
           onCreateSpace={handleCreateWorkspace}
           onDeleteSpace={requestSpaceDeletion}
           onRequestAuthForSpace={handleRequestAuthForSpace}
           onOpenAuthModal={handleOpenAuthModal}
+          onPreloadAuthModal={handlePreloadAuthModal}
+          onRetryAuthCheck={handleRetryAuthCheck}
+          onRetrySpacesList={handleRetrySpacesList}
+          onRetryDemo={handleRetryDemo}
+          onReconcileCreateError={handleReconcileCreateError}
+          onDismissCreateError={handleDismissCreateError}
         />
       ) : (
         <>
@@ -1479,7 +1522,8 @@ export function WorkspacePage() {
                 remove: () => handleDeleteSource(id),
               });
             }}
-            onPromptSignIn={handleOpenAuthModal}
+            demoAccountAction={demoAccountAction}
+            onPromptSignIn={handleOpenDemoAuthModal}
           />
         </div>
 
@@ -1544,6 +1588,7 @@ export function WorkspacePage() {
                   : 'hidden'
               }
             >
+              <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-[#71717A] dark:text-[#9CA3AF]">Loading chat…</div>}>
               <ChatPanel
                 webAvailable={webAvailable && !isDemoWorkspace}
                 pendingUpload={localPreviews.some(p => !p.localOnly)}
@@ -1585,6 +1630,7 @@ export function WorkspacePage() {
                 onStopStreaming={handleStopStreaming}
                 onCitationClick={handleCitationClick}
               />
+              </Suspense>
             </div>
 
             {studioTab === 'audit' && (
@@ -1598,7 +1644,8 @@ export function WorkspacePage() {
                   auditError={auditError}
                   onRunAudit={handleRunAudit}
                   onCitationClick={handleCitationClick}
-                  onPromptSignIn={handleOpenAuthModal}
+                  demoAccountAction={demoAccountAction}
+                  onPromptSignIn={handleOpenDemoAuthModal}
                 />
               </Suspense>
             )}
@@ -1630,6 +1677,7 @@ export function WorkspacePage() {
               mobilePane === 'pdf' ? 'flex' : 'hidden'
             } lg:flex flex-col flex-1 min-h-0 min-w-0`}
           >
+            <Suspense fallback={<div className="flex-1 flex items-center justify-center rounded-[22px] bg-white dark:bg-[#050505] text-xs text-[#71717A] dark:text-[#9CA3AF]">Loading PDF viewer…</div>}>
             <PdfViewerPane
               apiClient={apiClient}
               workspaceId={activeWorkspaceId}
@@ -1648,6 +1696,7 @@ export function WorkspacePage() {
               onPageChange={handleViewerPageChange}
               onClearCitation={handleClearCitation}
             />
+            </Suspense>
           </div>
         </div>
       </main>
@@ -1656,12 +1705,18 @@ export function WorkspacePage() {
 
       {/* Modals surfaced strictly on demand */}
       {authModalOpen && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<AuthModalFallback onClose={handleCloseAuthModal} />}>
           <AuthModal
             isOpen={authModalOpen}
+            mode={authModalMode}
+            onModeChange={handleAuthModeChange}
             isOfflineDemo={apiClient.isOfflineDemo}
+            verificationMessage={
+              authState.status === 'verification_required' ? authState.message : null
+            }
             onClose={handleCloseAuthModal}
-            onSignIn={handleSignIn}
+            onSubmit={handleAuthSubmit}
+            onRetryAccountCheck={handleRetryAuthCheck}
           />
         </Suspense>
       )}

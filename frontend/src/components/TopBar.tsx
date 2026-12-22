@@ -23,6 +23,7 @@ import {
   User,
 } from 'lucide-react';
 import type { AuthUser, Workspace } from '../types/contracts';
+import type { AuthModalSource, AuthUiState } from '../utils/authCoordinator';
 import { Squircle } from './Squircle';
 import brandAdLogoUrl from '../assets/images/brand_ad_logo.webp';
 
@@ -31,6 +32,7 @@ interface TopBarProps {
   isOfflineDemo: boolean;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
+  authStatus: AuthUiState['status'];
   user: AuthUser | null;
   demoWorkspace: Workspace | null;
   ownedWorkspaces: Workspace[];
@@ -40,7 +42,8 @@ interface TopBarProps {
   onSelectWorkspace: (workspaceId: string) => void;
   onCreateWorkspace: (name: string) => Promise<void>;
   onDeleteWorkspace: (workspaceId: string) => Promise<void>;
-  onOpenAuthModal: () => void;
+  onOpenAuthModal: (mode?: 'signin' | 'signup', source?: AuthModalSource) => void;
+  onPreloadAuthModal?: () => void;
   onSignOut: () => Promise<void>;
   onShowPrivacy: () => void;
 }
@@ -50,6 +53,7 @@ export const TopBar = memo(function TopBar({
   isOfflineDemo,
   theme,
   onToggleTheme,
+  authStatus,
   user,
   demoWorkspace,
   ownedWorkspaces,
@@ -60,6 +64,7 @@ export const TopBar = memo(function TopBar({
   onCreateWorkspace,
   onDeleteWorkspace,
   onOpenAuthModal,
+  onPreloadAuthModal,
   onSignOut,
   onShowPrivacy,
 }: TopBarProps) {
@@ -146,8 +151,12 @@ export const TopBar = memo(function TopBar({
     }
   };
 
+  const isCheckingAuth = authStatus === 'checking' && !user;
+  const showGuestActions = !user && !isCheckingAuth;
+
   return (
-    <header className="relative z-40 h-14 shrink-0 px-3 sm:px-4 flex items-center justify-between gap-2 sm:gap-4 select-none">
+    <header className="relative z-40 shrink-0 px-3 sm:px-4 select-none">
+      <div className="h-14 flex items-center justify-between gap-2 sm:gap-4">
       {/* Zone 1: Brand Emblem + Wordmark + Studio Workspace Switcher */}
       <div className="flex items-center gap-2 sm:gap-3 flex-1 md:flex-initial min-w-0">
         <button
@@ -303,22 +312,42 @@ export const TopBar = memo(function TopBar({
               </div>
 
               {!user ? (
-                <div className="px-3.5 py-2 text-xs text-[#71717A] dark:text-[#9CA3AF] space-y-2">
-                  <p className="leading-relaxed">
-                    Sign in with Neon Auth to create owned notebooks, upload PDFs, and
-                    run curriculum audits.
+                authStatus === 'checking' ? (
+                  <p className="px-3.5 py-2 text-xs text-[#71717A] dark:text-[#9CA3AF]">
+                    Checking your account…
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setWsOpen(false);
-                      onOpenAuthModal();
-                    }}
-                    className="text-xs font-medium text-[#A66A14] dark:text-[#E2A44D] hover:underline"
-                  >
-                    Sign in to unlock
-                  </button>
-                </div>
+                ) : (
+                  <div className="px-3.5 py-2 text-xs text-[#71717A] dark:text-[#9CA3AF] space-y-2.5">
+                    <p className="leading-relaxed">
+                      Sign in or create an account to save private study spaces, upload PDFs, and
+                      run curriculum audits.
+                    </p>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWsOpen(false);
+                          onOpenAuthModal('signin', 'header');
+                        }}
+                        onPointerEnter={onPreloadAuthModal}
+                        className="text-xs font-medium text-[#52525B] dark:text-[#D4D4D8] hover:underline"
+                      >
+                        Sign in
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWsOpen(false);
+                          onOpenAuthModal('signup', 'header');
+                        }}
+                        onPointerEnter={onPreloadAuthModal}
+                        className="text-xs font-semibold text-[#A66A14] dark:text-[#E2A44D] hover:underline"
+                      >
+                        Create account
+                      </button>
+                    </div>
+                  </div>
+                )
               ) : (
                 <>
                   {creating && (
@@ -470,7 +499,17 @@ export const TopBar = memo(function TopBar({
         {/* Precision Machined Hardware Dark / Light Toggle Switch (Click or Drag) */}
         <ThemeHardwareSwitch theme={theme} onToggleTheme={onToggleTheme} />
 
-        {user ? (
+        {isCheckingAuth ? (
+          <div className="flex items-center shrink-0" aria-busy="true">
+            <span role="status" aria-live="polite" className="sr-only">
+              Checking your account…
+            </span>
+            <div
+              aria-hidden="true"
+              className="h-8 w-[148px] sm:w-[196px] rounded-[11px] bg-black/[0.06] dark:bg-white/[0.08] animate-pulse"
+            />
+          </div>
+        ) : user ? (
           <div className="flex items-center gap-2">
             <span className="hidden sm:inline-flex items-center gap-1.5 text-xs text-[#52525B] dark:text-[#A1A1AA] max-w-[165px] truncate pl-1">
               <User className="w-3.5 h-3.5 text-[#E2A44D] shrink-0" aria-hidden="true" />
@@ -483,28 +522,71 @@ export const TopBar = memo(function TopBar({
                 surface="keycap"
                 type="button"
                 onClick={() => void onSignOut()}
-                className="h-8 inline-flex items-center gap-1.5 px-3 text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] bg-white/85 dark:bg-[#111114] hover:bg-white dark:hover:bg-[#1A1A1E] active:translate-y-[0.5px] transition-all whitespace-nowrap shrink-0"
+                className="h-8 inline-flex items-center gap-1.5 px-3 text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] bg-white/85 dark:bg-[#111114] hover:bg-white dark:hover:bg-[#1A1A1E] active:translate-y-[0.5px] transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
               >
                 <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                Sign Out
+                Sign out
               </Squircle>
             </div>
           </div>
         ) : (
-          <div className="relative">
+          <div className="hidden sm:flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onOpenAuthModal('signin', 'header')}
+              onPointerEnter={onPreloadAuthModal}
+              onFocus={onPreloadAuthModal}
+              className="h-8 inline-flex items-center px-3 rounded-[11px] text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] hover:bg-black/[0.05] dark:hover:bg-white/[0.07] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+            >
+              Sign in
+            </button>
+            <div className="relative">
+              <Squircle
+                as="button"
+                radius={11}
+                surface="solid"
+                type="button"
+                onClick={() => onOpenAuthModal('signup', 'header')}
+                onPointerEnter={onPreloadAuthModal}
+                onFocus={onPreloadAuthModal}
+                className="h-8 inline-flex items-center px-3.5 text-xs font-semibold text-white dark:text-[#111215] bg-[#141518] dark:bg-[#F3F4F6] hover:bg-[#27272A] dark:hover:bg-white active:translate-y-[0.5px] transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+              >
+                Create account
+              </Squircle>
+            </div>
+          </div>
+        )}
+      </div>
+      </div>
+
+      {/* Dedicated compact account row on narrow mobile screens (< sm) */}
+      {showGuestActions && (
+        <div className="flex sm:hidden items-center justify-end gap-2 pb-2">
+          <button
+            type="button"
+            onClick={() => onOpenAuthModal('signin', 'header')}
+            onPointerEnter={onPreloadAuthModal}
+            onFocus={onPreloadAuthModal}
+            className="h-8 flex-1 inline-flex items-center justify-center px-3 rounded-[11px] text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] bg-white/70 dark:bg-[#111114] border border-black/[0.08] dark:border-white/[0.1] whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+          >
+            Sign in
+          </button>
+          <div className="relative flex-1">
             <Squircle
               as="button"
               radius={11}
               surface="solid"
               type="button"
-              onClick={onOpenAuthModal}
-              className="h-8 inline-flex items-center px-4 text-xs font-semibold text-white dark:text-[#111215] bg-[#141518] dark:bg-[#F3F4F6] hover:bg-[#27272A] dark:hover:bg-white active:translate-y-[0.5px] transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+              onClick={() => onOpenAuthModal('signup', 'header')}
+              onPointerEnter={onPreloadAuthModal}
+              onFocus={onPreloadAuthModal}
+              className="w-full h-8 inline-flex items-center justify-center px-3 text-xs font-semibold text-white dark:text-[#111215] bg-[#141518] dark:bg-[#F3F4F6] whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
             >
-              Sign In
+              Create account
             </Squircle>
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </header>
   );
 });

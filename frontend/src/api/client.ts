@@ -1,4 +1,6 @@
+import { RESERVED_DEMO_OWNER_ID } from './constants';
 import { persist, reusable, type Job, type Plan } from './resume';
+import { markAuthTiming } from '../utils/authTiming';
 import { MAX_UPLOAD_PARTS, partConcurrency, partCount, transportBody } from './uploadTransport';
 import type {
   ApiErrorBody,
@@ -78,23 +80,76 @@ export interface UploadSourceOptions {
   simulateFailure?: boolean;
 }
 
+export type SpacesLoadResult =
+  | { status: 'ok'; items: Workspace[] }
+  | { status: 'unauthenticated'; code?: string; message?: string }
+  | {
+      status: 'error';
+      code: string;
+      message: string;
+      retryable: boolean;
+      retryAfterSeconds?: number;
+      httpStatus?: number;
+    };
+
+export type AuthIntent =
+  | { kind: 'restore' }
+  | { kind: 'signin'; email: string; password: string }
+  | { kind: 'signup'; email: string; password: string };
+
+export interface AuthenticateOptions {
+  signal?: AbortSignal;
+  attemptId?: number;
+}
+
+export type AuthAttemptResult =
+  | { status: 'guest' }
+  | { status: 'verification_required'; message: string }
+  | {
+      status: 'error';
+      code: string;
+      message: string;
+      retryable: boolean;
+      retryAfterSeconds?: number;
+      httpStatus?: number;
+      /** True when email/password submission succeeded, so recovery should only re-check session. */
+      credentialsAccepted?: boolean;
+      superseded?: boolean;
+    }
+  | {
+      status: 'verified';
+      session: AuthSessionResponse;
+      /** Already-dispatched workspace list promise, settled into SpacesLoadResult immediately. */
+      spaces: Promise<SpacesLoadResult>;
+      attemptId: number;
+    };
+
+export interface GetWorkspaceOptions {
+  signal?: AbortSignal;
+}
+
 export interface AuraApiClient {
   readonly isOfflineDemo: boolean;
 
+  onSessionEnded?: () => void;
+
   /* Health & Sessions */
   getHealth(): Promise<HealthResponse>;
-  getDemoSession(): Promise<DemoSessionResponse>;
+  getDemoSession(signal?: AbortSignal): Promise<DemoSessionResponse>;
   getAuthSession(): Promise<AuthSessionResponse | null>;
 
-  /* Neon Auth client boundary */
+  /* Unified parallel auth + spaces operation */
+  authenticate(intent: AuthIntent, options?: AuthenticateOptions): Promise<AuthAttemptResult>;
+
+  /* Account client boundary (retained for direct callers / tests) */
   signInWithEmail(email: string, password: string): Promise<AuthSessionResponse>;
   signUpWithEmail(email: string, password: string): Promise<AuthSessionResponse>;
   signOut(): Promise<void>;
 
   /* Workspaces */
-  listWorkspaces(): Promise<{ items: Workspace[] }>;
+  listWorkspaces(signal?: AbortSignal): Promise<{ items: Workspace[] }>;
   createWorkspace(name: string): Promise<Workspace>;
-  getWorkspace(workspaceId: string): Promise<Workspace>;
+  getWorkspace(workspaceId: string, options?: GetWorkspaceOptions): Promise<Workspace>;
   renameWorkspace(workspaceId: string, name: string): Promise<Workspace>;
   deleteWorkspace(workspaceId: string): Promise<void>;
 
@@ -177,10 +232,144 @@ export function extractJwtSub(token: string): string | null {
   }
 }
 
+const AUTH_FETCH_TIMEOUT_MS = 15_000;
+
+type JwtAcquireOutcome =
+  | { status: 'ok'; token: string }
+  | { status: 'unauthenticated' }
+  | {
+      status: 'error';
+      code: string;
+      message: string;
+      retryable: boolean;
+      httpStatus?: number;
+      retryAfterSeconds?: number;
+    };
+
 type FetchApiInit = RequestInit & {
   bodyFactory?: () => BodyInit;
   onUploadPhase?: UploadSourceOptions['onUploadPhase'];
+  /** Explicitly skip Authorization header and token refresh for public demo reads. */
+  public?: boolean;
+  /** Pin this request to a specific bearer + generation (used for parallel auth dispatch). */
+  expectedToken?: string;
+  expectedGeneration?: number;
+  /** Optional observer notified when 401 refresh fails transiently instead of unauthenticated. */
+  onRefreshError?: (outcome: Extract<JwtAcquireOutcome, { status: 'error' }>) => void;
 };
+
+function parseRetryAfterHeader(headers: Headers): number | undefined {
+  const raw = headers.get('Retry-After');
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, Math.ceil((dateMs - Date.now()) / 1000));
+  }
+  return undefined;
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError');
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'TimeoutError');
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = AUTH_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('Request timed out.', 'TimeoutError'));
+  }, timeoutMs);
+
+  const callerSignal = init.signal;
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      clearTimeout(timer);
+      throw callerSignal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new DOMException('Request timed out.', 'TimeoutError');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
+}
+
+function classifyHttpError(
+  status: number,
+  retryAfterSeconds?: number,
+): Extract<JwtAcquireOutcome, { status: 'error' }> {
+  if (status === 429) {
+    return {
+      status: 'error',
+      code: 'AUTH_RATE_LIMITED',
+      message: 'Too many requests right now. Please wait a moment and try again.',
+      retryable: true,
+      httpStatus: 429,
+      retryAfterSeconds,
+    };
+  }
+  if (status >= 500) {
+    return {
+      status: 'error',
+      code: 'AUTH_UNAVAILABLE',
+      message: 'The account service is temporarily unavailable. Please try again.',
+      retryable: true,
+      httpStatus: status,
+      retryAfterSeconds,
+    };
+  }
+  return {
+    status: 'error',
+    code: 'AUTH_REQUEST_FAILED',
+    message: 'Unable to check your account right now. Please try again.',
+    retryable: false,
+    httpStatus: status,
+  };
+}
 
 // Fetch only exposes response completion. XHR also reports when the request body is sent.
 function sendUpload(
@@ -234,14 +423,28 @@ export class HttpAuraApiClient implements AuraApiClient {
   readonly isOfflineDemo = false;
   private readonly baseUrl: string;
   private readonly neonUrl?: string;
+  private readonly authTimeoutMs: number;
+  private demoWorkspaceId: string | null = null;
   private accessToken: string | null = null;
   private authGeneration = 0;
-  private refreshing: Promise<string | null> | null = null;
+  private refreshing: Promise<JwtAcquireOutcome> | null = null;
   private signingOut = false;
+  onSessionEnded?: () => void;
 
-  constructor(baseUrl: string, neonUrl = import.meta.env?.VITE_NEON_AUTH_URL as string | undefined) {
+  private endSession(generation: number): void {
+    if (generation !== this.authGeneration) return;
+    this.setAccessToken(null);
+    this.onSessionEnded?.();
+  }
+
+  constructor(
+    baseUrl: string,
+    neonUrl = import.meta.env?.VITE_NEON_AUTH_URL as string | undefined,
+    options?: { authTimeoutMs?: number },
+  ) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.neonUrl = neonUrl?.trim().replace(/\/+$/, '');
+    this.authTimeoutMs = options?.authTimeoutMs ?? AUTH_FETCH_TIMEOUT_MS;
   }
 
   setAccessToken(token: string | null): void {
@@ -251,12 +454,21 @@ export class HttpAuraApiClient implements AuraApiClient {
   }
 
   private async fetchApi(path: string, init: FetchApiInit = {}): Promise<Response> {
-    const { bodyFactory, onUploadPhase, ...baseInit } = init;
-    const token = this.accessToken;
-    const generation = this.authGeneration;
+    const {
+      bodyFactory,
+      onUploadPhase,
+      public: isPublic,
+      expectedToken,
+      expectedGeneration,
+      onRefreshError,
+      ...baseInit
+    } = init;
+    const token = isPublic ? null : (expectedToken ?? this.accessToken);
+    const generation = expectedGeneration ?? this.authGeneration;
     const send = (bearer: string | null) => {
       const headers = new Headers(baseInit.headers);
-      if (bearer) headers.set('Authorization', `Bearer ${bearer}`);
+      if (bearer && !isPublic) headers.set('Authorization', `Bearer ${bearer}`);
+      else if (isPublic) headers.delete('Authorization');
       const body = bodyFactory ? bodyFactory() : baseInit.body;
       const url = this.baseUrl + path;
       if (onUploadPhase && body instanceof FormData) {
@@ -265,21 +477,71 @@ export class HttpAuraApiClient implements AuraApiClient {
       return fetch(url, { ...baseInit, headers, body });
     };
     const response = await send(token);
-    if (response.status !== 401 || !token || !this.neonUrl || generation !== this.authGeneration) {
+    if (
+      isPublic ||
+      response.status !== 401 ||
+      !token ||
+      !this.neonUrl ||
+      generation !== this.authGeneration
+    ) {
       return response;
     }
 
     const originalSub = extractJwtSub(token);
-    const renewed = this.accessToken && this.accessToken !== token
-      ? this.accessToken
-      : await this.refreshAccessToken(originalSub);
+    let renewed: string | null = null;
+    if (this.accessToken && this.accessToken !== token) {
+      renewed = this.accessToken;
+    } else {
+      const refreshOutcome = await raceWithSignal(
+        this.refreshAccessToken(originalSub),
+        baseInit.signal ?? undefined,
+      );
+      baseInit.signal?.throwIfAborted();
+      if (refreshOutcome.status === 'error') {
+        if (refreshOutcome.code === 'INVALID_AUTH_SUBJECT') {
+          void response.body?.cancel().catch(() => {});
+          this.endSession(generation);
+          throw new ApiClientError(401, {
+            code: 'INVALID_AUTH_SUBJECT',
+            message: refreshOutcome.message,
+            retryable: false,
+            request_id: crypto.randomUUID(),
+          });
+        }
+        if (onRefreshError) {
+          onRefreshError(refreshOutcome);
+        } else if (path === '/workspaces' && !baseInit.method) {
+          throw new ApiClientError(refreshOutcome.httpStatus ?? 503, {
+            code: refreshOutcome.code, message: refreshOutcome.message,
+            retryable: refreshOutcome.retryable, request_id: 'unknown',
+          }, refreshOutcome.retryAfterSeconds);
+        }
+        return response;
+      }
+      if (refreshOutcome.status === 'unauthenticated') {
+        if (!this.signingOut && expectedGeneration === undefined) this.endSession(generation);
+        return response;
+      }
+      renewed = refreshOutcome.token;
+    }
+
     baseInit.signal?.throwIfAborted();
     if (!renewed) return response;
 
     const refreshedSub = extractJwtSub(renewed);
+    if (refreshedSub === RESERVED_DEMO_OWNER_ID) {
+      void response.body?.cancel().catch(() => {});
+      this.endSession(generation);
+      throw new ApiClientError(401, {
+        code: 'INVALID_AUTH_SUBJECT',
+        message: 'This account cannot be used with AURA.',
+        retryable: false,
+        request_id: crypto.randomUUID(),
+      });
+    }
     if (originalSub !== refreshedSub) {
       void response.body?.cancel().catch(() => {});
-      this.setAccessToken(null);
+      this.endSession(generation);
       throw new ApiClientError(401, {
         code: 'ACCOUNT_CHANGED',
         message: 'Your session changed in another tab. Reload the page and sign in again.',
@@ -290,23 +552,34 @@ export class HttpAuraApiClient implements AuraApiClient {
     if (generation !== this.authGeneration) return response;
 
     void response.body?.cancel().catch(() => {});
-    return send(renewed);
+    const replay = await send(renewed);
+    if (replay.status === 401 && expectedGeneration === undefined) this.endSession(generation);
+    return replay;
   }
 
   private async requestJson<T>(path: string, init: FetchApiInit = {}): Promise<T> {
     const headers = new Headers(init.headers);
-    if (!(init.body instanceof FormData) && !init.bodyFactory) {
+    if (
+      init.body !== undefined &&
+      !(init.body instanceof FormData) &&
+      !init.bodyFactory &&
+      !headers.has('Content-Type')
+    ) {
       headers.set('Content-Type', 'application/json');
     }
-    const response = await this.fetchApi(path, { ...init, headers });
+    // Bound account reads independently, including a stalled response body.
+    const accountRead = !init.method && (path === '/auth/session' || path === '/workspaces' || init.public);
+    const signal = accountRead
+      ? AbortSignal.any([...(init.signal ? [init.signal] : []), AbortSignal.timeout(this.authTimeoutMs)])
+      : init.signal;
+    const response = await this.fetchApi(path, { ...init, headers, signal });
 
     if (response.status === 204) {
       return undefined as T;
     }
 
     if (!response.ok) {
-      const retryAfterRaw = response.headers.get('Retry-After');
-      const retryAfter = retryAfterRaw ? Number.parseInt(retryAfterRaw, 10) : undefined;
+      const retryAfter = parseRetryAfterHeader(response.headers);
       let errBody: ApiErrorBody = {
         code: `HTTP_${response.status}`,
         message: response.statusText || 'Request failed.',
@@ -321,85 +594,253 @@ export class HttpAuraApiClient implements AuraApiClient {
       } catch {
         // Use default envelope
       }
-      throw new ApiClientError(
-        response.status,
-        errBody,
-        Number.isFinite(retryAfter) ? retryAfter : undefined,
-      );
+      throw new ApiClientError(response.status, errBody, retryAfter);
     }
 
-    return (await response.json()) as T;
+    const data = await response.json();
+    if ((path === '/auth/session' && (typeof data?.user?.id !== 'string' || !data.user.id)) ||
+        (path === '/workspaces' && !init.method && !Array.isArray(data?.items))) {
+      throw new ApiClientError(502, {
+        code: 'MALFORMED_RESPONSE', message: 'Could not load your account. Please try again.',
+        retryable: true, request_id: 'unknown',
+      });
+    }
+    return data as T;
   }
 
   getHealth(): Promise<HealthResponse> {
-    return this.requestJson('/health');
+    return this.requestJson('/health', { public: true });
   }
 
-  getDemoSession(): Promise<DemoSessionResponse> {
-    return this.requestJson('/demo/session');
+  async getDemoSession(signal?: AbortSignal): Promise<DemoSessionResponse> {
+    const session = await this.requestJson<DemoSessionResponse>('/demo/session', { public: true, signal });
+    signal?.throwIfAborted();
+    this.demoWorkspaceId = session.workspace.id;
+    return session;
   }
 
-  private async fetchNeonAuthJwt(): Promise<
-    | { status: 'ok'; token: string }
-    | { status: 'unauthenticated' }
-    | { status: 'transient' }
-  > {
-    if (!this.neonUrl) return { status: 'unauthenticated' };
-    const options: RequestInit = { credentials: 'include', cache: 'no-store' };
+  // Only opt in at endpoints that support anonymous demo access, including ephemeral Q&A.
+  private demoRead(workspaceId: string) {
+    return { public: workspaceId === this.demoWorkspaceId };
+  }
+
+  private async acquireJwtFromCookie(signal?: AbortSignal): Promise<JwtAcquireOutcome> {
+    if (!this.neonUrl) {
+      return {
+        status: 'error',
+        code: 'AUTH_NOT_CONFIGURED',
+        message: 'Account sign-in is not configured in this environment.',
+        retryable: false,
+      };
+    }
+    const options: RequestInit = { credentials: 'include', cache: 'no-store', signal };
     let session: Response;
     try {
-      session = await fetch(`${this.neonUrl}/get-session`, options);
-    } catch {
-      return { status: 'transient' };
+      session = await fetchWithTimeout(`${this.neonUrl}/get-session`, options, this.authTimeoutMs);
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      if (isTimeoutError(err)) {
+        return {
+          status: 'error',
+          code: 'AUTH_TIMEOUT',
+          message: 'Checking your account timed out. Please try again.',
+          retryable: true,
+        };
+      }
+      return {
+        status: 'error',
+        code: 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Check your connection and try again.',
+        retryable: true,
+      };
     }
-    if (session.status >= 500 || session.status === 429) {
-      return { status: 'transient' };
-    }
-    if (!session.ok) return { status: 'unauthenticated' };
-    const headerJwt = session.headers.get('set-auth-jwt');
-    if (isJwt(headerJwt)) return { status: 'ok', token: headerJwt };
 
+    const sessionRetryAfter = parseRetryAfterHeader(session.headers);
+    if (session.status === 429 || session.status >= 500) {
+      return classifyHttpError(session.status, sessionRetryAfter);
+    }
+    if (session.status === 401 || session.status === 204) {
+      return { status: 'unauthenticated' };
+    }
+    if (session.status === 403) {
+      const body = await session.json().catch(() => null);
+      if (body?.code === 'INVALID_ORIGIN') {
+        return {
+          status: 'error',
+          code: 'INVALID_ORIGIN',
+          message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
+          retryable: false,
+          httpStatus: 403,
+        };
+      }
+      return classifyHttpError(session.status, sessionRetryAfter);
+    }
+    if (!session.ok) {
+      return classifyHttpError(session.status, sessionRetryAfter);
+    }
+
+    const headerJwt = session.headers.get('set-auth-jwt');
+    if (isJwt(headerJwt)) {
+      if (extractJwtSub(headerJwt) === RESERVED_DEMO_OWNER_ID) {
+        return {
+          status: 'error',
+          code: 'INVALID_AUTH_SUBJECT',
+          message: 'This account cannot be used with AURA.',
+          retryable: false,
+        };
+      }
+      return { status: 'ok', token: headerJwt };
+    }
+
+    // Read body once when no usable header JWT is present.
+    // Skip /token fallback on explicit JSON `null` or `{ session: null }`.
+    let rawText = '';
+    try {
+      rawText = await session.text();
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      return {
+        status: 'error',
+        code: 'MALFORMED_RESPONSE',
+        message: 'Received an unexpected response while checking your account.',
+        retryable: true,
+      };
+    }
+
+    const trimmed = rawText.trim();
+    if (trimmed.length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return {
+          status: 'error',
+          code: 'MALFORMED_RESPONSE',
+          message: 'Received an unexpected response while checking your account.',
+          retryable: true,
+        };
+      }
+      if (parsed === null) {
+        return { status: 'unauthenticated' };
+      }
+      if (typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        if ('session' in record && record.session === null) {
+          return { status: 'unauthenticated' };
+        }
+        if (isJwt(record.token)) {
+          if (extractJwtSub(record.token) === RESERVED_DEMO_OWNER_ID) {
+            return {
+              status: 'error',
+              code: 'INVALID_AUTH_SUBJECT',
+              message: 'This account cannot be used with AURA.',
+              retryable: false,
+            };
+          }
+          return { status: 'ok', token: record.token };
+        }
+      }
+    }
+
+    // Ambiguous success without a usable JWT header: fall back to /token.
     let tokenResponse: Response;
     try {
-      tokenResponse = await fetch(`${this.neonUrl}/token`, options);
-    } catch {
-      return { status: 'transient' };
+      tokenResponse = await fetchWithTimeout(`${this.neonUrl}/token`, options, this.authTimeoutMs);
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      if (isTimeoutError(err)) {
+        return {
+          status: 'error',
+          code: 'AUTH_TIMEOUT',
+          message: 'Checking your account timed out. Please try again.',
+          retryable: true,
+        };
+      }
+      return {
+        status: 'error',
+        code: 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Check your connection and try again.',
+        retryable: true,
+      };
     }
-    if (tokenResponse.status >= 500 || tokenResponse.status === 429) {
-      return { status: 'transient' };
+
+    const tokenRetryAfter = parseRetryAfterHeader(tokenResponse.headers);
+    if (tokenResponse.status === 429 || tokenResponse.status >= 500) {
+      return classifyHttpError(tokenResponse.status, tokenRetryAfter);
     }
-    if (!tokenResponse.ok) return { status: 'unauthenticated' };
+    if (tokenResponse.status === 401 || tokenResponse.status === 204) {
+      return { status: 'unauthenticated' };
+    }
+    if (!tokenResponse.ok) {
+      return classifyHttpError(tokenResponse.status, tokenRetryAfter);
+    }
+
     try {
-      const data = await tokenResponse.json();
-      return isJwt(data?.token)
-        ? { status: 'ok', token: data.token }
-        : { status: 'unauthenticated' };
-    } catch {
-      return { status: 'transient' };
+      const data: unknown = await tokenResponse.json();
+      if (data === null) return { status: 'unauthenticated' };
+      if (typeof data === 'object' && !Array.isArray(data)) {
+        const record = data as Record<string, unknown>;
+        if (isJwt(record.token)) {
+          if (extractJwtSub(record.token) === RESERVED_DEMO_OWNER_ID) {
+            return {
+              status: 'error',
+              code: 'INVALID_AUTH_SUBJECT',
+              message: 'This account cannot be used with AURA.',
+              retryable: false,
+            };
+          }
+          return { status: 'ok', token: record.token };
+        }
+        if (record.token === null) {
+          return { status: 'unauthenticated' };
+        }
+      }
+      return {
+        status: 'error',
+        code: 'MALFORMED_RESPONSE',
+        message: 'Received an unexpected response while checking your account.',
+        retryable: true,
+      };
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      return {
+        status: 'error',
+        code: 'MALFORMED_RESPONSE',
+        message: 'Received an unexpected response while checking your account.',
+        retryable: true,
+      };
     }
   }
 
-  private refreshAccessToken(expectedSub?: string | null): Promise<string | null> {
-    if (this.signingOut) return Promise.resolve(null);
+  private refreshAccessToken(expectedSub?: string | null): Promise<JwtAcquireOutcome> {
+    if (this.signingOut) return Promise.resolve({ status: 'unauthenticated' });
     if (!this.refreshing) {
       const generation = this.authGeneration;
-      this.refreshing = this.fetchNeonAuthJwt()
-        .then((outcome) => {
-          if (generation !== this.authGeneration) return null;
-          if (outcome.status === 'transient') {
-            return null;
+      this.refreshing = this.acquireJwtFromCookie()
+        .then((outcome): JwtAcquireOutcome => {
+          if (generation !== this.authGeneration) {
+            return { status: 'unauthenticated' };
+          }
+          if (outcome.status === 'error') {
+            return outcome;
           }
           if (outcome.status === 'unauthenticated') {
             this.accessToken = null;
-            return null;
+            return outcome;
           }
           const { token } = outcome;
           if (expectedSub !== undefined && extractJwtSub(token) !== expectedSub) {
-            return token;
+            return outcome;
           }
           this.accessToken = token;
-          return token;
+          return outcome;
         })
+        .catch((err): JwtAcquireOutcome => ({
+          status: 'error',
+          code: isTimeoutError(err) ? 'AUTH_TIMEOUT' : 'AUTH_NETWORK_ERROR',
+          message: 'Could not reach the account service. Check your connection and try again.',
+          retryable: true,
+        }))
         .finally(() => {
           if (generation === this.authGeneration) this.refreshing = null;
         });
@@ -407,8 +848,530 @@ export class HttpAuraApiClient implements AuraApiClient {
     return this.refreshing;
   }
 
+  private async submitCredentials(
+    operation: 'sign-in' | 'sign-up',
+    email: string,
+    password: string,
+    signal?: AbortSignal,
+  ): Promise<
+    | { status: 'jwt'; token: string }
+    | { status: 'exchange_needed' }
+    | { status: 'verification_required'; message: string }
+    | Extract<AuthAttemptResult, { status: 'error' }>
+  > {
+    if (!this.neonUrl) {
+      return {
+        status: 'error',
+        code: 'AUTH_NOT_CONFIGURED',
+        message: 'Account sign-in is not configured in this environment.',
+        retryable: false,
+      };
+    }
+    const signup = operation === 'sign-up';
+    let res: Response;
+    try {
+      res = await fetchWithTimeout(
+        `${this.neonUrl}/${operation}/email`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: email.trim(),
+            password,
+            ...(signup ? { name: email.trim().split('@')[0] || 'AURA user' } : {}),
+          }),
+        },
+        this.authTimeoutMs,
+      );
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      if (isTimeoutError(err)) {
+        return {
+          status: 'error',
+          code: 'AUTH_TIMEOUT',
+          message: 'The request timed out. Check your connection and try again.',
+          retryable: true,
+        };
+      }
+      return {
+        status: 'error',
+        code: 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Check your connection and try again.',
+        retryable: true,
+      };
+    }
+
+    if (!res.ok) {
+      const retryAfterSeconds = parseRetryAfterHeader(res.headers);
+      if (res.status === 403) {
+        const parsed = await res.json().catch(() => null);
+        if (parsed?.code === 'EMAIL_NOT_VERIFIED') {
+          return { status: 'verification_required', message: 'Check your email to confirm your account, then sign in.' };
+        }
+        if (parsed?.code === 'INVALID_ORIGIN') {
+          return {
+            status: 'error',
+            code: 'INVALID_ORIGIN',
+            message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
+            retryable: false,
+            httpStatus: 403,
+          };
+        }
+      }
+      if (res.status === 429) {
+        return {
+          status: 'error',
+          code: 'AUTH_RATE_LIMITED',
+          message: 'Too many attempts. Please wait a moment and try again.',
+          retryable: true,
+          httpStatus: 429,
+          retryAfterSeconds,
+        };
+      }
+      if (res.status >= 500) {
+        return {
+          status: 'error',
+          code: 'AUTH_UNAVAILABLE',
+          message: 'The account service is temporarily unavailable. Please try again.',
+          retryable: true,
+          httpStatus: res.status,
+          retryAfterSeconds,
+        };
+      }
+      if (signup) {
+        return {
+          status: 'error',
+          code: 'SIGNUP_FAILED',
+          message: 'Could not create your account. Check your details and try again.',
+          retryable: false,
+          httpStatus: res.status,
+        };
+      }
+      return {
+        status: 'error',
+        code: 'INVALID_CREDENTIALS',
+        message: 'Check your email and password, or create an account if you’re new.',
+        retryable: false,
+        httpStatus: res.status,
+      };
+    }
+
+    const headerJwt = res.headers.get('set-auth-jwt');
+    if (isJwt(headerJwt)) {
+      return { status: 'jwt', token: headerJwt };
+    }
+    const rawText = await res.text().catch(() => '');
+    const trimmed = rawText.trim();
+    if (trimmed.length > 0) {
+      try {
+        const body = JSON.parse(trimmed) as { token?: unknown } | null;
+        if (isJwt(body?.token)) {
+          return { status: 'jwt', token: body.token };
+        }
+      } catch {
+        // Treat unreadable success body as requiring cookie session exchange
+      }
+    }
+    return { status: 'exchange_needed' };
+  }
+
+  async authenticate(
+    intent: AuthIntent,
+    options?: AuthenticateOptions,
+  ): Promise<AuthAttemptResult> {
+    const signal = options?.signal;
+    const attemptId = options?.attemptId ?? this.authGeneration + 1;
+    markAuthTiming('aura:auth:start');
+
+    const isRestore = intent.kind === 'restore';
+    const isSignup = intent.kind === 'signup';
+    let attemptGen = this.authGeneration;
+    let credentialsAccepted = false;
+    let token: string | null = null;
+
+    if (isRestore) {
+      if (this.accessToken) {
+        token = this.accessToken;
+      } else {
+        markAuthTiming('aura:auth:provider_start');
+        let outcome: JwtAcquireOutcome;
+        try {
+          outcome = await raceWithSignal(this.refreshAccessToken(), signal);
+        } catch (err) {
+          if (isAbortError(err)) {
+            return {
+              status: 'error',
+              code: 'ABORTED',
+              message: 'Account check was cancelled.',
+              retryable: false,
+              superseded: true,
+            };
+          }
+          return {
+            status: 'error',
+            code: 'AUTH_NETWORK_ERROR',
+            message: 'Could not reach the account service. Check your connection and try again.',
+            retryable: true,
+          };
+        }
+        if (attemptGen !== this.authGeneration) {
+          return {
+            status: 'error',
+            code: 'SUPERSEDED',
+            message: 'Account check was replaced by a newer action.',
+            retryable: false,
+            superseded: true,
+          };
+        }
+        if (outcome.status === 'unauthenticated') return { status: 'guest' };
+        if (outcome.status === 'error') return outcome;
+        token = outcome.token;
+      }
+    } else {
+      // Invalidate any prior in-flight restore or auth attempt immediately
+      this.setAccessToken(null);
+      attemptGen = this.authGeneration;
+      markAuthTiming('aura:auth:provider_start');
+
+      let submitRes: Awaited<ReturnType<HttpAuraApiClient['submitCredentials']>>;
+      try {
+        submitRes = await this.submitCredentials(
+          isSignup ? 'sign-up' : 'sign-in',
+          intent.email,
+          intent.password,
+          signal,
+        );
+      } catch (err) {
+        if (isAbortError(err)) {
+          return {
+            status: 'error',
+            code: 'ABORTED',
+            message: 'Account request was cancelled.',
+            retryable: false,
+            superseded: true,
+          };
+        }
+        return {
+          status: 'error',
+          code: 'AUTH_NETWORK_ERROR',
+          message: 'Could not reach the account service. Check your connection and try again.',
+          retryable: true,
+        };
+      }
+
+      if (attemptGen !== this.authGeneration) {
+        return {
+          status: 'error',
+          code: 'SUPERSEDED',
+          message: 'Account request was replaced by a newer action.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+
+      if (submitRes.status === 'error' || submitRes.status === 'verification_required') {
+        return submitRes;
+      }
+
+      credentialsAccepted = true;
+      if (submitRes.status === 'jwt') {
+        token = submitRes.token;
+      } else {
+        let exchange: JwtAcquireOutcome;
+        try {
+          exchange = await this.acquireJwtFromCookie(signal);
+        } catch (err) {
+          if (isAbortError(err)) {
+            return {
+              status: 'error',
+              code: 'ABORTED',
+              message: 'Account check was cancelled.',
+              retryable: false,
+              credentialsAccepted: true,
+              superseded: true,
+            };
+          }
+          return {
+            status: 'error',
+            code: 'AUTH_NETWORK_ERROR',
+            message: 'Could not finish signing you in. Please retry the account check.',
+            retryable: true,
+            credentialsAccepted: true,
+          };
+        }
+        if (attemptGen !== this.authGeneration) {
+          return {
+            status: 'error',
+            code: 'SUPERSEDED',
+            message: 'Account request was replaced by a newer action.',
+            retryable: false,
+            superseded: true,
+          };
+        }
+        if (exchange.status === 'error') {
+          return { ...exchange, credentialsAccepted: true };
+        }
+        if (exchange.status === 'unauthenticated') {
+          return {
+            status: 'error',
+            code: 'SESSION_UNAVAILABLE',
+            message: 'We couldn’t start a session. Check that cookies are allowed, then retry the account check.',
+            retryable: true,
+            credentialsAccepted: true,
+          };
+        }
+        token = exchange.token;
+      }
+    }
+
+    if (!token || extractJwtSub(token) === RESERVED_DEMO_OWNER_ID) {
+      if (attemptGen === this.authGeneration) this.setAccessToken(null);
+      return {
+        status: 'error',
+        code: 'INVALID_AUTH_SUBJECT',
+        message: 'This account cannot be used with AURA.',
+        retryable: false,
+      };
+    }
+
+    if (signal?.aborted) {
+      return {
+        status: 'error',
+        code: 'ABORTED',
+        message: 'Account check was cancelled.',
+        retryable: false,
+        credentialsAccepted,
+        superseded: true,
+      };
+    }
+
+    this.accessToken = token;
+    markAuthTiming('aura:auth:bearer_ready');
+
+    const parallelState: {
+      sessionRefreshError: Extract<JwtAcquireOutcome, { status: 'error' }> | null;
+      listRefreshError: Extract<JwtAcquireOutcome, { status: 'error' }> | null;
+      listTerminalAuth:
+        | { kind: 'guest' }
+        | { kind: 'error'; code: string; message: string; retryable: boolean }
+        | null;
+    } = {
+      sessionRefreshError: null,
+      listRefreshError: null,
+      listTerminalAuth: null,
+    };
+
+    markAuthTiming('aura:auth:session_start');
+    const sessionPromise = this.requestJson<AuthSessionResponse>('/auth/session', {
+      signal,
+      expectedToken: token,
+      expectedGeneration: attemptGen,
+      onRefreshError: (outcome) => {
+        parallelState.sessionRefreshError = outcome;
+      },
+    });
+
+    markAuthTiming('aura:auth:workspaces_start');
+    const spaces: Promise<SpacesLoadResult> = this.requestJson<{ items: Workspace[] }>(
+      '/workspaces',
+      {
+        signal,
+        expectedToken: token,
+        expectedGeneration: attemptGen,
+        onRefreshError: (outcome) => {
+          parallelState.listRefreshError = outcome;
+        },
+      },
+    ).then(
+      (res): SpacesLoadResult => {
+        markAuthTiming('aura:auth:workspaces_end');
+        return { status: 'ok', items: res.items };
+      },
+      (err): SpacesLoadResult => {
+        markAuthTiming('aura:auth:workspaces_end');
+        if (err instanceof ApiClientError) {
+          if (err.code === 'ACCOUNT_CHANGED' || err.code === 'INVALID_AUTH_SUBJECT') {
+            parallelState.listTerminalAuth = {
+              kind: 'error',
+              code: err.code,
+              message: err.message,
+              retryable: false,
+            };
+            return {
+              status: 'unauthenticated',
+              code: err.code,
+              message: err.message,
+            };
+          }
+          if (err.status === 401 && !parallelState.listRefreshError) {
+            if (attemptGen === this.authGeneration) this.accessToken = null;
+            parallelState.listTerminalAuth = { kind: 'guest' };
+            return {
+              status: 'unauthenticated',
+              code: err.code,
+              message: err.message,
+            };
+          }
+          if (parallelState.listRefreshError) {
+            const refreshErr = parallelState.listRefreshError;
+            return {
+              status: 'error',
+              code: refreshErr.code,
+              message: refreshErr.message,
+              retryable: refreshErr.retryable,
+              retryAfterSeconds: refreshErr.retryAfterSeconds,
+              httpStatus: refreshErr.httpStatus,
+            };
+          }
+          return {
+            status: 'error',
+            code: err.code,
+            message: err.message,
+            retryable: err.retryable,
+            retryAfterSeconds: err.retryAfterSeconds,
+            httpStatus: err.status,
+          };
+        }
+        return {
+          status: 'error',
+          code: isTimeoutError(err) ? 'TIMEOUT' : isAbortError(err) ? 'ABORTED' : 'NETWORK_ERROR',
+          message: 'Could not load your spaces right now. Please try again.',
+          retryable: !isAbortError(err),
+        };
+      },
+    );
+
+    try {
+      const session = await sessionPromise;
+      markAuthTiming('aura:auth:session_end');
+
+      if (attemptGen !== this.authGeneration) {
+        if (parallelState.listTerminalAuth?.kind === 'error') {
+          return { status: 'error', ...parallelState.listTerminalAuth };
+        }
+        return {
+          status: 'error',
+          code: 'SUPERSEDED',
+          message: 'Account check was replaced by a newer action.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+
+      if (parallelState.listTerminalAuth) {
+        const failure = parallelState.listTerminalAuth;
+        if (attemptGen === this.authGeneration) this.setAccessToken(null);
+        if (failure.kind === 'error') {
+          return {
+            status: 'error',
+            code: failure.code,
+            message: failure.message,
+            retryable: failure.retryable,
+          };
+        }
+        if (isRestore) return { status: 'guest' };
+        return {
+          status: 'error',
+          code: 'SESSION_INVALID',
+          message: 'Could not verify your session. Please sign in again.',
+          retryable: false,
+        };
+      }
+
+      return {
+        status: 'verified',
+        session,
+        spaces,
+        attemptId,
+      };
+    } catch (err) {
+      markAuthTiming('aura:auth:session_end');
+      if (attemptGen !== this.authGeneration) {
+        if (parallelState.listTerminalAuth?.kind === 'error') {
+          return { status: 'error', ...parallelState.listTerminalAuth };
+        }
+        return {
+          status: 'error',
+          code: 'SUPERSEDED',
+          message: 'Account check was replaced by a newer action.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (isAbortError(err)) {
+        return {
+          status: 'error',
+          code: 'ABORTED',
+          message: 'Account check was cancelled.',
+          retryable: false,
+          credentialsAccepted,
+          superseded: true,
+        };
+      }
+      if (parallelState.sessionRefreshError) {
+        const refreshErr = parallelState.sessionRefreshError;
+        return {
+          status: 'error',
+          code: refreshErr.code,
+          message: refreshErr.message,
+          retryable: refreshErr.retryable,
+          retryAfterSeconds: refreshErr.retryAfterSeconds,
+          httpStatus: refreshErr.httpStatus,
+          ...(credentialsAccepted ? { credentialsAccepted: true } : {}),
+        };
+      }
+      if (err instanceof ApiClientError) {
+        if (err.code === 'ACCOUNT_CHANGED' || err.code === 'INVALID_AUTH_SUBJECT') {
+          if (attemptGen === this.authGeneration) this.setAccessToken(null);
+          return {
+            status: 'error',
+            code: err.code,
+            message: err.message,
+            retryable: false,
+          };
+        }
+        if (err.status === 401) {
+          if (attemptGen === this.authGeneration) this.setAccessToken(null);
+          if (isRestore) return { status: 'guest' };
+          return {
+            status: 'error',
+            code: 'SESSION_INVALID',
+            message: 'Unable to validate your session. Please try again.',
+            retryable: false,
+            httpStatus: 401,
+          };
+        }
+        return {
+          status: 'error',
+          code: err.code,
+          message: err.status === 429
+            ? 'Too many requests right now. Please wait a moment and try again.'
+            : err.status >= 500
+              ? 'The account service is temporarily unavailable. Please try again.'
+              : err.message,
+          retryable: err.retryable || err.status >= 500 || err.status === 429,
+          retryAfterSeconds: err.retryAfterSeconds,
+          httpStatus: err.status,
+          ...(credentialsAccepted ? { credentialsAccepted: true } : {}),
+        };
+      }
+      return {
+        status: 'error',
+        code: isTimeoutError(err) ? 'AUTH_TIMEOUT' : 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Check your connection and try again.',
+        retryable: true,
+        ...(credentialsAccepted ? { credentialsAccepted: true } : {}),
+      };
+    }
+  }
+
   async getAuthSession(): Promise<AuthSessionResponse | null> {
-    if (!this.accessToken && !(await this.refreshAccessToken())) return null;
+    if (!this.accessToken) {
+      const outcome = await this.refreshAccessToken();
+      if (outcome.status !== 'ok') return null;
+    }
     try {
       return await this.requestJson<AuthSessionResponse>('/auth/session');
     } catch (err) {
@@ -418,56 +1381,34 @@ export class HttpAuraApiClient implements AuraApiClient {
   }
 
   private async authenticateEmail(
-    operation: 'sign-in' | 'sign-up', email: string, password: string,
+    operation: 'sign-in' | 'sign-up',
+    email: string,
+    password: string,
   ): Promise<AuthSessionResponse> {
-    if (!this.neonUrl) {
-      throw new ApiClientError(503, {
-        code: 'NEON_AUTH_NOT_CONFIGURED',
-        message: 'VITE_NEON_AUTH_URL is not configured for live authentication.',
-        retryable: false,
-        request_id: crypto.randomUUID(),
+    const res = await this.submitCredentials(operation, email, password);
+    if (res.status === 'verification_required') {
+      throw new ApiClientError(403, {
+        code: 'EMAIL_NOT_VERIFIED', message: res.message, retryable: false, request_id: 'unknown',
       });
     }
-    const signup = operation === 'sign-up';
-    const res = await fetch(`${this.neonUrl}/${operation}/email`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email,
-        password,
-        ...(signup ? { name: email.split('@')[0] || 'AURA user' } : {}),
-      }),
-    });
-    if (!res.ok) {
-      if (res.status === 403 && (await res.json().catch(() => null))?.code === 'INVALID_ORIGIN') {
-        throw new ApiClientError(403, {
-          code: 'INVALID_ORIGIN',
-          message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
-          retryable: false,
+    if (res.status === 'error') {
+      throw new ApiClientError(
+        res.httpStatus ?? 503,
+        {
+          code: res.code,
+          message: res.message,
+          retryable: res.retryable,
           request_id: crypto.randomUUID(),
-        });
-      }
-      throw new ApiClientError(res.status, {
-        code: signup ? 'SIGNUP_FAILED' : 'AUTH_FAILED',
-        message: signup
-          ? 'Account creation failed. Check your details and try again.'
-          : 'Sign in failed. Verify your email and password.',
-        retryable: false,
-        request_id: crypto.randomUUID(),
-      });
+        },
+        res.retryAfterSeconds,
+      );
     }
-    const headerJwt = res.headers.get('set-auth-jwt');
-    const body = isJwt(headerJwt) ? null : await res.json();
-    const jwt = isJwt(headerJwt) ? headerJwt : isJwt(body?.token) ? body.token : null;
-    this.setAccessToken(jwt);
+    this.setAccessToken(res.status === 'jwt' ? res.token : null);
     const session = await this.getAuthSession();
     if (!session) {
       throw new ApiClientError(401, {
         code: 'SESSION_INVALID',
-        message: signup
-          ? 'No active session was created. Check your email for a verification link, then sign in.'
-          : 'Unable to validate Neon Auth session.',
+        message: 'Unable to validate your session. Please try again.',
         retryable: false,
         request_id: crypto.randomUUID(),
       });
@@ -489,11 +1430,15 @@ export class HttpAuraApiClient implements AuraApiClient {
       if (this.neonUrl) {
         let res: Response;
         try {
-          res = await fetch(`${this.neonUrl}/sign-out`, { method: 'POST', credentials: 'include' });
+          res = await fetchWithTimeout(
+            `${this.neonUrl}/sign-out`,
+            { method: 'POST', credentials: 'include' },
+            this.authTimeoutMs,
+          );
         } catch {
           throw new ApiClientError(502, {
             code: 'SIGNOUT_FAILED',
-            message: 'Could not complete sign-out with Neon Auth. Please try again.',
+            message: 'Could not complete sign-out right now. Please try again.',
             retryable: true,
             request_id: crypto.randomUUID(),
           });
@@ -501,7 +1446,7 @@ export class HttpAuraApiClient implements AuraApiClient {
         if (!res.ok) {
           throw new ApiClientError(res.status, {
             code: 'SIGNOUT_FAILED',
-            message: 'Could not complete sign-out with Neon Auth. Please try again.',
+            message: 'Could not complete sign-out right now. Please try again.',
             retryable: true,
             request_id: crypto.randomUUID(),
           });
@@ -513,8 +1458,8 @@ export class HttpAuraApiClient implements AuraApiClient {
     }
   }
 
-  listWorkspaces(): Promise<{ items: Workspace[] }> {
-    return this.requestJson('/workspaces');
+  listWorkspaces(signal?: AbortSignal): Promise<{ items: Workspace[] }> {
+    return this.requestJson('/workspaces', { signal });
   }
 
   createWorkspace(name: string): Promise<Workspace> {
@@ -524,8 +1469,11 @@ export class HttpAuraApiClient implements AuraApiClient {
     });
   }
 
-  getWorkspace(workspaceId: string): Promise<Workspace> {
-    return this.requestJson(`/workspaces/${workspaceId}`);
+  getWorkspace(workspaceId: string, options?: GetWorkspaceOptions): Promise<Workspace> {
+    return this.requestJson(`/workspaces/${workspaceId}`, {
+      ...this.demoRead(workspaceId),
+      signal: options?.signal,
+    });
   }
 
   renameWorkspace(workspaceId: string, name: string): Promise<Workspace> {
@@ -540,11 +1488,14 @@ export class HttpAuraApiClient implements AuraApiClient {
   }
 
   listSources(workspaceId: string, wait?: boolean): Promise<{ items: SourceDocument[] }> {
-    return this.requestJson(`/workspaces/${workspaceId}/sources${wait ? '?wait=true' : ''}`);
+    return this.requestJson(
+      `/workspaces/${workspaceId}/sources${wait ? '?wait=true' : ''}`,
+      this.demoRead(workspaceId),
+    );
   }
 
   getSource(workspaceId: string, sourceId: string): Promise<SourceDocument> {
-    return this.requestJson(`/workspaces/${workspaceId}/sources/${sourceId}`);
+    return this.requestJson(`/workspaces/${workspaceId}/sources/${sourceId}`, this.demoRead(workspaceId));
   }
 
   async uploadSource(
@@ -799,7 +1750,10 @@ export class HttpAuraApiClient implements AuraApiClient {
   }
 
   async getSourceFileData(workspaceId: string, sourceId: string): Promise<Uint8Array> {
-    const res = await this.fetchApi(`/workspaces/${workspaceId}/sources/${sourceId}/file`);
+    const res = await this.fetchApi(
+      `/workspaces/${workspaceId}/sources/${sourceId}/file`,
+      this.demoRead(workspaceId),
+    );
     if (!res.ok) {
       throw new ApiClientError(res.status, {
         code: 'FILE_FETCH_FAILED',
@@ -872,6 +1826,7 @@ export class HttpAuraApiClient implements AuraApiClient {
     signal?: AbortSignal,
   ): Promise<void> {
     const res = await this.fetchApi(`/workspaces/${workspaceId}/questions`, {
+      ...this.demoRead(workspaceId),
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
       body: JSON.stringify(body),
@@ -920,7 +1875,7 @@ export class HttpAuraApiClient implements AuraApiClient {
   }
 
   listCurriculumAudits(workspaceId: string): Promise<{ items: AuditSummary[] }> {
-    return this.requestJson(`/workspaces/${workspaceId}/curriculum-audits`);
+    return this.requestJson(`/workspaces/${workspaceId}/curriculum-audits`, this.demoRead(workspaceId));
   }
 
   getCurriculumAudit(
@@ -929,6 +1884,7 @@ export class HttpAuraApiClient implements AuraApiClient {
   ): Promise<CurriculumAudit> {
     return this.requestJson(
       `/workspaces/${workspaceId}/curriculum-audit/${auditId}`,
+      this.demoRead(workspaceId),
     );
   }
 

@@ -1,15 +1,25 @@
+import { useRetryDelay } from '../utils/useRetryDelay';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertCircle,
   ArrowUpRight,
   Lock,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import type { AuthUser, Workspace } from '../types/contracts';
+import type {
+  AuthModalSource,
+  AuthUiState,
+  CreateSpaceErrorState,
+  DemoUiState,
+  PendingSpaceIntent,
+} from '../utils/authCoordinator';
 import { detectSubjectArtwork } from '../utils/subjectArtwork';
 import { Squircle } from './Squircle';
 import {
@@ -18,15 +28,24 @@ import {
 } from './DraggableSegmentedControl';
 
 interface SpacesHomeProps {
+  auth: AuthUiState;
+  demo: DemoUiState;
   user: AuthUser | null;
   demoWorkspace: Workspace | null;
   ownedWorkspaces: Workspace[];
+  createError?: CreateSpaceErrorState | null;
   onOpenSpace: (workspace: Workspace) => void;
   onPrefetchSpace?: (workspace: Workspace) => void;
-  onCreateSpace: (name: string) => Promise<void>;
+  onCreateSpace: (name: string, kind?: 'new_space' | 'template') => Promise<unknown>;
   onDeleteSpace: (workspaceId: string) => Promise<void>;
-  onRequestAuthForSpace: (pendingName: string) => void;
-  onOpenAuthModal: () => void;
+  onRequestAuthForSpace: (intent: PendingSpaceIntent) => void;
+  onOpenAuthModal: (mode?: 'signin' | 'signup', source?: AuthModalSource) => void;
+  onPreloadAuthModal?: () => void;
+  onRetryAuthCheck?: () => void;
+  onRetrySpacesList?: () => void;
+  onRetryDemo?: () => void;
+  onReconcileCreateError?: () => void;
+  onDismissCreateError?: () => void;
 }
 
 type HomeFilter = 'all' | 'personal' | 'demo';
@@ -60,15 +79,24 @@ function formatShortDate(iso: string): string {
 }
 
 export const SpacesHome = memo(function SpacesHome({
+  auth,
+  demo,
   user,
   demoWorkspace,
   ownedWorkspaces,
+  createError: externalCreateError,
   onOpenSpace,
   onPrefetchSpace,
   onCreateSpace,
   onDeleteSpace,
   onRequestAuthForSpace,
   onOpenAuthModal,
+  onPreloadAuthModal,
+  onRetryAuthCheck,
+  onRetrySpacesList,
+  onRetryDemo,
+  onReconcileCreateError,
+  onDismissCreateError,
 }: SpacesHomeProps) {
   const [filter, setFilter] = useState<HomeFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -77,13 +105,27 @@ export const SpacesHome = memo(function SpacesHome({
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
+  const isCheckingAuth = auth.status === 'checking';
+  const isListPending = auth.status === 'verified_list_pending';
+  const isListError = auth.status === 'verified_list_error';
+  const isListReady = auth.status === 'verified_ready';
+  const isGuestConfirmed = auth.status === 'guest';
+  const isAuthUnavailable = auth.status === 'auth_error';
+  const isVerificationRequired = auth.status === 'verification_required';
+  const retryDelayed = useRetryDelay(isAuthUnavailable || isListError ? auth.error : null);
+  const showPersonalLoading = isCheckingAuth || isListPending;
+
+  // Never show a false zero count while checking or loading personal spaces.
   const filterOptions = useMemo<readonly SegmentedItem<HomeFilter>[]>(
     () => [
       { value: 'all', label: 'All Spaces' },
-      { value: 'personal', label: `My Spaces (${ownedWorkspaces.length})` },
+      {
+        value: 'personal',
+        label: isListReady ? `My Spaces (${ownedWorkspaces.length})` : 'My Spaces',
+      },
       { value: 'demo', label: 'Demo' },
     ],
-    [ownedWorkspaces.length],
+    [isListReady, ownedWorkspaces.length],
   );
 
   useEffect(() => {
@@ -127,14 +169,14 @@ export const SpacesHome = memo(function SpacesHome({
     if (!user) {
       setCreateOpen(false);
       setDraftName('');
-      onRequestAuthForSpace(trimmed);
+      onRequestAuthForSpace({ kind: 'new_space', name: trimmed });
       return;
     }
 
     setCreating(true);
     setCreateError(null);
     try {
-      await onCreateSpace(trimmed);
+      await onCreateSpace(trimmed, 'new_space');
       setDraftName('');
       setCreateOpen(false);
     } catch (err) {
@@ -148,7 +190,7 @@ export const SpacesHome = memo(function SpacesHome({
 
   const handleTemplateClick = async (templateName: string) => {
     if (!user) {
-      onRequestAuthForSpace(templateName);
+      onRequestAuthForSpace({ kind: 'template', name: templateName });
       return;
     }
     const existing = ownedWorkspaces.find(
@@ -158,7 +200,7 @@ export const SpacesHome = memo(function SpacesHome({
       onOpenSpace(existing);
       return;
     }
-    await onCreateSpace(templateName);
+    await onCreateSpace(templateName, 'template').catch(() => {});
   };
 
   return (
@@ -249,6 +291,111 @@ export const SpacesHome = memo(function SpacesHome({
           </div>
         </section>
 
+        {/* Scoped account / create recovery alerts */}
+        {(isAuthUnavailable || isVerificationRequired || externalCreateError) && (
+          <section className="space-y-2.5">
+            {isAuthUnavailable && (
+              <div className="relative">
+                <Squircle
+                  radius={16}
+                  surface="card"
+                  role="alert"
+                  className="px-4 py-3 bg-white dark:bg-[#09090B] flex flex-wrap items-center justify-between gap-3 text-xs text-[#3F3F46] dark:text-[#D4D4D8]"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <AlertCircle className="w-4 h-4 text-[#A66A14] dark:text-[#E2A44D] shrink-0" aria-hidden="true" />
+                    <span>{auth.error.message}</span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {onRetryAuthCheck && (
+                      <button
+                        type="button"
+                        disabled={retryDelayed} onClick={onRetryAuthCheck}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                        {retryDelayed ? 'Please wait before retrying…' : 'Retry account check'}
+                      </button>
+                    )}
+                    {demoWorkspace && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenSpace(demoWorkspace)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#52525B] dark:text-[#D4D4D8] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors"
+                      >
+                        Open demo
+                      </button>
+                    )}
+                  </div>
+                </Squircle>
+              </div>
+            )}
+
+            {isVerificationRequired && (
+              <div className="relative">
+                <Squircle
+                  radius={16}
+                  surface="accent"
+                  role="status"
+                  className="px-4 py-3 bg-[#E2A44D]/10 flex flex-wrap items-center justify-between gap-3 text-xs text-[#7C4D0E] dark:text-[#F6C87E]"
+                >
+                  <span>{auth.message}</span>
+                  <button
+                    type="button"
+                    onClick={() => onOpenAuthModal('signin', 'header')}
+                    onPointerEnter={onPreloadAuthModal}
+                    className="font-semibold underline underline-offset-2 hover:opacity-80"
+                  >
+                    Sign in
+                  </button>
+                </Squircle>
+              </div>
+            )}
+
+            {externalCreateError && (
+              <div className="relative">
+                <Squircle
+                  radius={16}
+                  surface="danger"
+                  role="alert"
+                  className="px-4 py-3 bg-red-500/10 flex flex-wrap items-center justify-between gap-3 text-xs text-red-700 dark:text-red-300"
+                >
+                  <span>{externalCreateError.message}</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {externalCreateError.uncertain && onReconcileCreateError ? (
+                      <button
+                        type="button"
+                        onClick={onReconcileCreateError}
+                        className="px-3 py-1.5 rounded-lg bg-red-600 text-white font-semibold hover:bg-red-700 transition-colors"
+                      >
+                        Refresh spaces
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void onCreateSpace(externalCreateError.intent.name, externalCreateError.intent.kind).catch(() => {})}
+                        className="px-3 py-1.5 rounded-lg bg-red-600 text-white font-semibold hover:bg-red-700 transition-colors"
+                      >
+                        Try again
+                      </button>
+                    )}
+                    {onDismissCreateError && (
+                      <button
+                        type="button"
+                        onClick={onDismissCreateError}
+                        aria-label="Dismiss space creation error"
+                        className="p-1 rounded-lg hover:bg-red-500/15"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </Squircle>
+              </div>
+            )}
+          </section>
+        )}
+
         {/* Bird's-Eye Spaces Gallery Grid */}
         <section aria-label="Study spaces gallery">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -282,6 +429,76 @@ export const SpacesHome = memo(function SpacesHome({
                       Name a course or subject, upload your PDFs, and start grounded Q&amp;A.
                     </p>
                   </div>
+                </Squircle>
+              </div>
+            )}
+
+            {/* Loading skeleton cards while account or spaces list is pending */}
+            {filter !== 'demo' && showPersonalLoading && !searchQuery.trim() && (
+              <>
+                {[0, 1].map((idx) => (
+                  <div key={`skeleton-${idx}`} className="relative flex" aria-hidden="true">
+                    <Squircle
+                      radius={20}
+                      surface="panel"
+                      className="flex-1 min-h-[268px] overflow-hidden bg-white dark:bg-[#070709] flex flex-col animate-pulse"
+                    >
+                      <div className="h-36 w-full bg-black/[0.06] dark:bg-white/[0.06]" />
+                      <div className="flex-1 p-5 space-y-3">
+                        <div className="h-5 w-3/4 rounded bg-black/[0.07] dark:bg-white/[0.08]" />
+                        <div className="h-3.5 w-full rounded bg-black/[0.05] dark:bg-white/[0.06]" />
+                        <div className="pt-4 mt-auto border-t border-black/[0.05] dark:border-white/[0.07]">
+                          <div className="h-3 w-20 rounded bg-black/[0.05] dark:bg-white/[0.06]" />
+                        </div>
+                      </div>
+                    </Squircle>
+                  </div>
+                ))}
+              </>
+            )}
+
+            {/* Scoped demo loading or error card (never blocks personal spaces) */}
+            {filter !== 'personal' && !searchQuery.trim() && demo.status === 'loading' && (
+              <div className="relative flex" aria-label="Loading sample space">
+                <Squircle
+                  radius={20}
+                  surface="panel"
+                  className="flex-1 min-h-[268px] overflow-hidden bg-white dark:bg-[#070709] flex flex-col animate-pulse"
+                >
+                  <div className="h-36 w-full bg-black/[0.06] dark:bg-white/[0.06]" />
+                  <div className="flex-1 p-5 space-y-3">
+                    <div className="h-5 w-2/3 rounded bg-black/[0.07] dark:bg-white/[0.08]" />
+                    <div className="h-3.5 w-5/6 rounded bg-black/[0.05] dark:bg-white/[0.06]" />
+                  </div>
+                </Squircle>
+              </div>
+            )}
+
+            {filter !== 'personal' && demo.status === 'error' && (
+              <div className="relative flex">
+                <Squircle
+                  radius={20}
+                  surface="card"
+                  role="alert"
+                  className="flex-1 min-h-[268px] p-6 bg-white dark:bg-[#070709] flex flex-col items-center justify-center text-center gap-3"
+                >
+                  <AlertCircle className="w-5 h-5 text-[#A66A14] dark:text-[#E2A44D]" aria-hidden="true" />
+                  <p className="font-serif text-lg font-medium text-[#141518] dark:text-[#FAFAFA]">
+                    Sample space unavailable
+                  </p>
+                  <p className="text-xs text-[#71717A] dark:text-[#8E92A4] max-w-[230px]">
+                    {demo.message}
+                  </p>
+                  {onRetryDemo && (
+                    <button
+                      type="button"
+                      onClick={onRetryDemo}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      Retry sample space
+                    </button>
+                  )}
                 </Squircle>
               </div>
             )}
@@ -393,7 +610,35 @@ export const SpacesHome = memo(function SpacesHome({
             })}
           </div>
 
-          {allSpaces.length === 0 && filter === 'personal' && !user && (
+          {filter !== 'demo' && isListError && (
+            <div className="relative mt-6">
+              <Squircle
+                radius={20}
+                surface="card"
+                role="alert"
+                className="bg-white dark:bg-[#070709] p-6 text-center space-y-3"
+              >
+                <p className="font-serif text-lg font-medium text-[#141518] dark:text-[#FAFAFA]">
+                  Could not load your spaces
+                </p>
+                <p className="text-xs text-[#71717A] dark:text-[#8E92A4] max-w-md mx-auto">
+                  {auth.error.message} You’re still signed in.
+                </p>
+                {onRetrySpacesList && (
+                  <button
+                    type="button"
+                    disabled={retryDelayed} onClick={onRetrySpacesList}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white dark:text-black bg-[#141518] dark:bg-[#F4F4F5] hover:opacity-90 transition-opacity"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                    {retryDelayed ? 'Please wait before retrying…' : 'Retry loading spaces'}
+                  </button>
+                )}
+              </Squircle>
+            </div>
+          )}
+
+          {filter === 'personal' && isListReady && ownedWorkspaces.length === 0 && (
             <div className="relative mt-6">
               <Squircle
                 radius={20}
@@ -401,11 +646,10 @@ export const SpacesHome = memo(function SpacesHome({
                 className="bg-white dark:bg-[#070709] p-8 text-center space-y-3"
               >
                 <p className="font-serif text-lg font-medium text-[#141518] dark:text-[#FAFAFA]">
-                  Sign in to manage personal study spaces
+                  Create your first study space
                 </p>
                 <p className="text-xs text-[#71717A] dark:text-[#8E92A4] max-w-md mx-auto">
-                  Your personal spaces store private PDFs, persistent conversations, and
-                  custom curriculum audits across sessions.
+                  Add a course or project space, upload your PDFs, and start grounded Q&amp;A.
                 </p>
                 <div className="relative inline-block">
                   <Squircle
@@ -413,11 +657,58 @@ export const SpacesHome = memo(function SpacesHome({
                     radius={12}
                     surface="solid"
                     type="button"
-                    onClick={onOpenAuthModal}
+                    onClick={() => {
+                      setCreateError(null);
+                      setCreateOpen(true);
+                    }}
                     className="px-4 py-2 text-xs font-semibold text-white dark:text-black bg-[#141518] dark:bg-[#F4F4F5] hover:opacity-90 transition-opacity"
                   >
-                    Sign In with Neon Auth
+                    Create new space
                   </Squircle>
+                </div>
+              </Squircle>
+            </div>
+          )}
+
+          {allSpaces.length === 0 && filter === 'personal' && isGuestConfirmed && (
+            <div className="relative mt-6">
+              <Squircle
+                radius={20}
+                surface="card"
+                className="bg-white dark:bg-[#070709] p-8 text-center space-y-4"
+              >
+                <div className="space-y-1.5">
+                  <p className="font-serif text-lg font-medium text-[#141518] dark:text-[#FAFAFA]">
+                    Save your personal study spaces
+                  </p>
+                  <p className="text-xs text-[#71717A] dark:text-[#8E92A4] max-w-md mx-auto">
+                    Store private PDFs, saved conversations, and curriculum audits across sessions.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onOpenAuthModal('signin', 'guest_prompt')}
+                    onPointerEnter={onPreloadAuthModal}
+                    onFocus={onPreloadAuthModal}
+                    className="px-4 py-2 rounded-xl text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] transition-colors"
+                  >
+                    Sign in
+                  </button>
+                  <div className="relative inline-block">
+                    <Squircle
+                      as="button"
+                      radius={12}
+                      surface="solid"
+                      type="button"
+                      onClick={() => onOpenAuthModal('signup', 'guest_prompt')}
+                      onPointerEnter={onPreloadAuthModal}
+                      onFocus={onPreloadAuthModal}
+                      className="px-4 py-2 text-xs font-semibold text-white dark:text-black bg-[#141518] dark:bg-[#F4F4F5] hover:opacity-90 transition-opacity"
+                    >
+                      Create account
+                    </Squircle>
+                  </div>
                 </div>
               </Squircle>
             </div>
@@ -558,7 +849,11 @@ export const SpacesHome = memo(function SpacesHome({
                     className="w-full px-3.5 py-2.5 text-sm bg-[#F8F7F4] dark:bg-black text-[#141518] dark:text-[#F4F4F5] placeholder:text-[#8E92A4] border border-black/10 dark:border-white/14 rounded-xl focus:outline-none focus:border-[#D4943A] focus:ring-2 focus:ring-[#D4943A]/20 transition-all"
                   />
                   <p className="text-[11px] text-[#71717A] dark:text-[#8E92A4]">
-                    AURA detects the discipline automatically and opens source upload next.
+                    {showPersonalLoading
+                      ? 'Your space will open once your account and spaces are ready.'
+                      : user
+                        ? 'Add your PDFs after creating the space.'
+                        : 'Sign in or create an account to save this space.'}
                   </p>
                 </div>
 
@@ -589,7 +884,7 @@ export const SpacesHome = memo(function SpacesHome({
                         ? 'Creating…'
                         : user
                           ? 'Create & Add Sources'
-                          : 'Sign In & Create Space'}
+                          : 'Continue'}
                     </Squircle>
                   </div>
                 </div>

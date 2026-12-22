@@ -324,7 +324,7 @@ function StudioSettings({
             {isDemoWorkspace && (
               <p className="flex items-center gap-1.5 text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
                 <Lock className="size-3 shrink-0" aria-hidden="true" />
-                Sign in to choose an answer engine
+                Choose an answer engine in a personal space
               </p>
             )}
           </Squircle>
