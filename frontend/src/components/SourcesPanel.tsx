@@ -43,6 +43,7 @@ interface SourcesPanelProps {
   onQuickDropUpload: (file: File, docType: DocType) => Promise<void>;
   onRetrySource: (sourceId: string) => Promise<void>;
   onDeleteSource: (sourceId: string) => Promise<void>;
+  demoAccountAction: string;
   onPromptSignIn: () => void;
 }
 
@@ -207,6 +208,7 @@ export const SourcesPanel = memo(function SourcesPanel({
   onQuickDropUpload,
   onRetrySource,
   onDeleteSource,
+  demoAccountAction,
   onPromptSignIn,
 }: SourcesPanelProps) {
   const [dropDocType, setDropDocType] = useState<DocType>('notes');
@@ -401,7 +403,7 @@ export const SourcesPanel = memo(function SourcesPanel({
                 <span>Read-only demo notebook</span>
               </div>
               <p className="text-[11px] text-[#71717A] dark:text-[#8E92A4] leading-relaxed">
-                Sign in to upload your own PDFs (up to 40 MB · 500p · 40 OCR pages).
+                Use a personal space to upload PDFs (up to 40 MB · 500p · 40 OCR pages).
               </p>
               <div className="relative pt-0.5">
                 <Squircle
@@ -410,10 +412,9 @@ export const SourcesPanel = memo(function SourcesPanel({
                   surface="keycap"
                   type="button"
                   onClick={onPromptSignIn}
-                  aria-label="Sign in to upload PDFs"
                   className="w-full py-1.5 px-3 text-xs font-medium text-[#141518] dark:text-[#F4F4F5] bg-white dark:bg-[#141417] hover:bg-black/[0.03] dark:hover:bg-[#1B1B1F] active:translate-y-[0.5px] transition-all"
                 >
-                  Sign in to add sources
+                  {demoAccountAction}
                 </Squircle>
               </div>
             </Squircle>

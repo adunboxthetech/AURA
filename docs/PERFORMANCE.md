@@ -50,3 +50,51 @@ python -m benchmarks.upload --pages 300 --runs 3 --sql-ms 10
 The JSON rows include acceptance, ready and list timings. Read parse_ms in the adjacent job logs. The independent read-only command `python -m benchmarks.database` uses DATABASE_URL from application settings, not the disposable test variable. It times checkout, SELECT 1 and release without printing the URL.
 
 Before claiming a production speedup, repeat uploads in a staging account from the application region with hosted storage and embeddings, representative lecture notes and scans. Include browser file preparation, transfer, server acceptance, backend readiness and the delay until readiness is visible separately. Compare warm and cold runs, failed jobs, throttling and memory use.
+
+## Account startup and sign-in (22 December 2026)
+
+The [authentication plan](AUTHENTICATION_PLAN.md) separates personal spaces from demo loading. AURA starts session validation and the private list together as soon as the provider supplies a bearer. It displays the list only after the account is verified. The credential dialog closes at verification. Opening the demo starts its source and audit reads.
+
+### Chrome with simulated network delays
+
+Five local runs per case on the baseline (`966439f`) and the updated Vite build used fresh 1280×800 Chrome contexts with Playwright route interception, one synthetic personal space, and no live services. Each provider request, demo session and protected session took an injected 120 ms, the list took 220 ms and the demo detail took 300 ms. Other origins were blocked. Times end at the first animation frame where the personal card text is present and the dialog is absent. This approximates visibility and excludes real internet latency.
+
+| Median elapsed time | Baseline | Updated |
+| --- | ---: | ---: |
+| Navigation to signed-in controls | 691 ms | 325 ms |
+| Navigation to personal space | 903 ms | 432 ms |
+| Sign-in submission to personal space | 483 ms | 364 ms |
+
+All 20 timed flows reached the card. With demo detail delayed by five seconds in an additional run, personal space appeared at 440 ms. The original guest prompt appeared during restoration in the baseline check and was absent in the updated check. The test used the provider header path. A separate automated check at 360 and 1280 px in both themes exercised mode selection, password clearing, email retention, generic credential errors, Tab containment, Escape and focus return. The existing scan studio check passed for desktop and mobile emulation.
+
+The live-mode Vite entry script went from 2,142.86 kB (802.46 kB gzip) to 768.18 kB (337.26 kB gzip). The split moves fixture generation, PDF.js, chat, viewer and account dialog code outside the entry script. These sizes exclude CSS and deferred requests. Vite still warns about the entry chunk exceeding 500 kB.
+
+### Repeatable Node benchmark
+
+The [offline timing script](../frontend/scripts/benchmarkAuth.ts) simulates the old sequential flow in before mode and uses the current coordinator in after mode. Each scenario uses its own fixed delays. These medians cover five runs per cell. They measure application state transitions before browser rendering.
+
+| Scenario | Metric | Before | After | Requests | Failures |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Warm reload | Verified / spaces | 161.4 / 208.3 ms | 77.9 / 87.5 ms | 7 → 5 | 0 → 0 |
+| 400 ms demo detail | Verified / spaces | 480.1 / 526.4 ms | 76.8 / 87.1 ms | 7 → 5 | 0 → 0 |
+| Demo detail 503 | Verified / spaces | Unavailable | 77.7 / 87.8 ms | 4 → 5 | 5 → 0 |
+| Sign-in with JWT header | Dialog closed / spaces | 178.4 / 178.4 ms | 97.5 / 142.4 ms | 3 → 3 | 0 → 0 |
+| Sign-in with opaque token | Dialog closed / spaces | 205.7 / 205.7 ms | 160.5 / 169.9 ms | 5 → 5 | 0 → 0 |
+| Signup with JWT header | Dialog closed / empty list | 178.4 / 178.4 ms | 97.5 / 141.8 ms | 3 → 3 | 0 → 0 |
+| Slow guest check | Demo ready | 532.9 ms | 62.5 ms | 6 → 3 | 0 → 0 |
+
+Run from `frontend/` with local dependencies installed.
+
+```sh
+node --import tsx scripts/benchmarkAuth.ts --mode before --runs 5
+node --import tsx scripts/benchmarkAuth.ts --mode after --runs 5
+node --import tsx --test src/api/*.test.ts src/utils/*.test.ts src/components/*.test.ts
+npm run lint
+npm run build
+```
+
+The frontend tests passed 98/98. Type checking and both default and live-mode builds passed. From `backend/`, `pytest` reported 278 passed, 11 skipped and five deprecation warnings. [Local User Timing marks](../frontend/src/utils/authTiming.ts) identify account and demo stages without recording personal data.
+
+### Limits
+
+These are controlled local results. Production latency, real cross-origin preflights, blocked cookies, provider header visibility, verification settings, cold starts and real password-manager behavior remain unmeasured. Check the configured origin with an approved synthetic account before drawing production conclusions. No first-time human usability study was performed.

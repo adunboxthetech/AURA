@@ -1,12 +1,9 @@
 import { cacheBitmap } from './pdfRenderBudget';
 import { PendingLoads } from './pendingLoads';
 import { DeviceSearch, deviceIndexes } from './deviceSearch';
-import * as pdfjsLib from 'pdfjs-dist';
+import type * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { AuraApiClient } from '../api/client';
-
-// Configure PDF.js worker once globally for both eager pre-warming and live viewing
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export interface CachedPageBitmap {
   canvas: HTMLCanvasElement;
@@ -230,14 +227,17 @@ export async function loadCachedPdfDocument(
     const localOnly = sourceId.startsWith('local-');
     const file = options?.uploadedFile;
     if (localOnly && !file) throw new Error('Preview closed.');
-    const bytes = file
-      ? await file.arrayBuffer().then(data => new Uint8Array(data), error => {
+    const bytesPromise = file
+      ? file.arrayBuffer().then(data => new Uint8Array(data), error => {
           if (localOnly) throw error;
           return readRemote();
         })
-      : await readRemote();
+      : readRemote();
+    // Fetch the parser alongside the first PDF, outside the account startup path.
+    const [bytes, pdf] = await Promise.all([bytesPromise, import('pdfjs-dist')]);
     signal.throwIfAborted();
-    const loadingTask = pdfjsLib.getDocument({ data: bytes });
+    pdf.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+    const loadingTask = pdf.getDocument({ data: bytes });
     const cancel = () => { void loadingTask.destroy().catch(() => {}); };
     signal.addEventListener('abort', cancel, { once: true });
     try {

@@ -21,6 +21,8 @@ Build one demonstrable phase at a time. `CONTRACTS.md` is the API/schema/config 
 
 **Exit:** tests cover digital textbook up to configured page limit, mixed/scanned PDF within OCR cap, clean over-OCR-cap failure/recovery advice, upload/user quota, duplicate object refs, concurrent upload race, progress, stale jobs, and cross-user authorization.
 
+See the [authentication implementation plan](AUTHENTICATION_PLAN.md) and [local measurements](PERFORMANCE.md) for session restoration, personal spaces and sign-up.
+
 ## Phase 2 — Embeddings and hybrid RRF retrieval
 
 - Add hosted embedding provider abstraction and config-validated dimensions (default 768); batch 64, bounded backoff/retry for rate limits.

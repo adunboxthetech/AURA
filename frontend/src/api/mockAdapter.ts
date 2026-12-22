@@ -31,12 +31,17 @@ import {
 } from '../utils/validation';
 import {
   ApiClientError,
-  HttpAuraApiClient,
   type AuraApiClient,
+  type AuthAttemptResult,
+  type AuthIntent,
+  type AuthenticateOptions,
+  type GetWorkspaceOptions,
+  type SpacesLoadResult,
   type UploadSourceOptions,
 } from './client';
+import { DEMO_WORKSPACE_ID } from './constants';
 
-export const DEMO_WORKSPACE_ID = '00000000-0000-4000-8000-000000000001';
+export { DEMO_WORKSPACE_ID };
 export const DEMO_SYLLABUS_SOURCE_ID = '00000000-0000-4000-8000-000000000101';
 export const DEMO_NOTES_SOURCE_ID = '00000000-0000-4000-8000-000000000102';
 export const DEMO_AUDIT_ID = '00000000-0000-4000-8000-000000000201';
@@ -360,7 +365,7 @@ export class OfflineDemoApiClient implements AuraApiClient {
     if (!this.authUser) {
       throw new ApiClientError(401, {
         code: 'UNAUTHORIZED',
-        message: 'Sign in with Neon Auth to modify workspaces or upload PDFs.',
+        message: 'Sign in to modify spaces or upload PDFs.',
         retryable: false,
         request_id: makeUuid(),
       });
@@ -408,6 +413,77 @@ export class OfflineDemoApiClient implements AuraApiClient {
   async getAuthSession(): Promise<AuthSessionResponse | null> {
     if (!this.authUser) return null;
     return { user: { ...this.authUser } };
+  }
+
+  async authenticate(
+    intent: AuthIntent,
+    options?: AuthenticateOptions,
+  ): Promise<AuthAttemptResult> {
+    const attemptId = options?.attemptId ?? 1;
+    if (options?.signal?.aborted) {
+      return {
+        status: 'error',
+        code: 'ABORTED',
+        message: 'Account check was cancelled.',
+        retryable: false,
+        superseded: true,
+      };
+    }
+    if (intent.kind === 'restore') {
+      if (!this.authUser) return { status: 'guest' };
+      const spaces: Promise<SpacesLoadResult> = this.listWorkspaces().then(
+        (res): SpacesLoadResult => ({ status: 'ok', items: res.items }),
+        (): SpacesLoadResult => ({
+          status: 'error',
+          code: 'LIST_FAILED',
+          message: 'Could not load your spaces right now. Please try again.',
+          retryable: true,
+        }),
+      );
+      return {
+        status: 'verified',
+        session: { user: { ...this.authUser } },
+        spaces,
+        attemptId,
+      };
+    }
+    try {
+      const session =
+        intent.kind === 'signin'
+          ? await this.signInWithEmail(intent.email, intent.password)
+          : await this.signUpWithEmail(intent.email, intent.password);
+      const spaces: Promise<SpacesLoadResult> = this.listWorkspaces().then(
+        (res): SpacesLoadResult => ({ status: 'ok', items: res.items }),
+        (): SpacesLoadResult => ({
+          status: 'error',
+          code: 'LIST_FAILED',
+          message: 'Could not load your spaces right now. Please try again.',
+          retryable: true,
+        }),
+      );
+      return {
+        status: 'verified',
+        session,
+        spaces,
+        attemptId,
+      };
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        return {
+          status: 'error',
+          code: err.code,
+          message: err.message,
+          retryable: err.retryable,
+          httpStatus: err.status,
+        };
+      }
+      return {
+        status: 'error',
+        code: 'AUTH_FAILED',
+        message: 'Unable to continue right now. Please try again.',
+        retryable: true,
+      };
+    }
   }
 
   async signInWithEmail(email: string, _password: string): Promise<AuthSessionResponse> {
@@ -558,7 +634,7 @@ export class OfflineDemoApiClient implements AuraApiClient {
     return { ...ws };
   }
 
-  async getWorkspace(workspaceId: string): Promise<Workspace> {
+  async getWorkspace(workspaceId: string, _options?: GetWorkspaceOptions): Promise<Workspace> {
     const ws = this.workspaces.find((w) => w.id === workspaceId);
     if (!ws) {
       throw new ApiClientError(404, {
@@ -1919,22 +1995,4 @@ Based on **${primary.filename}**, the selected coursework covers:
 
     return { audit_id: auditId, status: 'processing' };
   }
-}
-
-let singletonClient: AuraApiClient | null = null;
-
-/**
- * Factory selecting OfflineDemoApiClient when VITE_OFFLINE_DEMO_MODE !== 'false'
- * or when VITE_API_BASE_URL is not configured, and HttpAuraApiClient otherwise.
- */
-export function getAuraApiClient(): AuraApiClient {
-  if (!singletonClient) {
-    const offlineFlag = import.meta.env.VITE_OFFLINE_DEMO_MODE;
-    const apiBaseUrl = import.meta.env.VITE_API_BASE_URL as string | undefined;
-    const useLiveHttp = offlineFlag === 'false' && Boolean(apiBaseUrl?.trim());
-    singletonClient = useLiveHttp
-      ? new HttpAuraApiClient(apiBaseUrl!.trim())
-      : new OfflineDemoApiClient();
-  }
-  return singletonClient;
 }
