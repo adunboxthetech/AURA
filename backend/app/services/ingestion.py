@@ -23,6 +23,7 @@ from app.documents.ocr import OcrEngine
 from app.documents.pdf_extractor import (
     OCR_PAGE_LIMIT_RECOVERY_MESSAGE,
     EmbeddedPass,
+    ExtractedPage,
     InvalidPdfError,
     OcrPageLimitExceededError,
     PdfPageLimitExceededError,
@@ -408,18 +409,20 @@ class IngestionService:
             last_page = last_ocr = 0
             known_total: int | None = None
             last_flush = perf_counter()
+            heartbeat_interval = self._settings.ingestion_stale_timeout_seconds / 3
             indexed_pages = 0
             progressive_batches = 0
-            prog_embedded = 0
-            prog_ocr = 0
-            chunk_count = 0
+            # Each batch is followed by a progress callback. Publish the indexed
+            # count in that heartbeat before waking waiters, avoiding a second write.
+            publish_pending = False
 
             async def _on_page_done(
                 processed: int, total: int, embedded: int, ocr: int
             ) -> None:
-                nonlocal last_page, last_ocr, known_total, last_flush
+                nonlocal last_page, last_ocr, known_total, last_flush, publish_pending
                 if (
                     known_total is not None
+                    and not publish_pending
                     and processed not in (1, total)
                     and ocr == last_ocr
                     and processed - last_page < 50
@@ -430,6 +433,7 @@ class IngestionService:
                 if progressive_batches > 0:
                     summary["indexed_pages"] = indexed_pages
                     summary["progressive"] = True
+                    summary["indexed_pages_verified"] = True
                 await self._store.update_source_progress(
                     source_id,
                     expected_attempt=expected_attempt,
@@ -440,8 +444,21 @@ class IngestionService:
                 )
                 last_page, last_ocr, known_total, last_flush = processed, ocr, total, perf_counter()
 
-            async def _on_pages_ready(batch) -> None:
-                nonlocal indexed_pages, progressive_batches, prog_embedded, prog_ocr, chunk_count
+                if publish_pending:
+                    self._pulse_jobs(source.owner_id, source.workspace_id)
+                    publish_pending = False
+
+            async def _on_pages_ready(batch: list[ExtractedPage]) -> None:
+                nonlocal indexed_pages, progressive_batches, publish_pending, last_flush
+                if known_total is None or perf_counter() - last_flush >= heartbeat_interval:
+                    # Preserve liveness before chunking or inline vector work without
+                    # publishing indexed_pages until the batch is persisted and embedded.
+                    await self._store.update_source_progress(
+                        source_id,
+                        expected_attempt=expected_attempt,
+                        expected_status=stage,
+                    )
+                    last_flush = perf_counter()
                 batch_drafts = await asyncio.to_thread(chunk_extracted_pages, batch)
                 if batch_drafts:
                     can_inline = isinstance(
@@ -473,27 +490,9 @@ class IngestionService:
                         await self._chunk_indexer.index_chunks(
                             source, written_chunks, expected_status=stage
                         )
-                    chunk_count += len(written_chunks)
-                for p in batch:
-                    if p.extraction_method.value == "ocr":
-                        prog_ocr += 1
-                    else:
-                        prog_embedded += 1
-                indexed_pages += len(batch)
-                progressive_batches += 1
-                await self._store.update_source_progress(
-                    source_id,
-                    expected_attempt=expected_attempt,
-                    expected_status=SourceStatus.PARSING,
-                    processed_pages=indexed_pages,
-                    extraction_summary={
-                        "embedded_pages": prog_embedded,
-                        "ocr_pages": prog_ocr,
-                        "indexed_pages": indexed_pages,
-                        "progressive": True,
-                    },
-                )
-                self._pulse_jobs(source.owner_id, source.workspace_id)
+                    indexed_pages += sum(bool(page.text.strip()) for page in batch)
+                    progressive_batches += 1
+                    publish_pending = True
 
             parsing = perf_counter()
             extracted = await extract_pdf_pages(
@@ -512,6 +511,11 @@ class IngestionService:
             parsed = perf_counter()
             logger.info("parse_ms=%.1f pages=%d ocr=%d", (parsed - parsing) * 1000,
                         extracted.total_pages, extracted.ocr_pages)
+            if extracted.ocr_pages and not indexed_pages:
+                raise AppError(
+                    status_code=422, code="NO_READABLE_TEXT",
+                    message="No readable text was found. Try a clearer scan or a different page range.",
+                )
             if progressive_batches > 0:
                 split = embedded = written = parsed
                 fused = True
@@ -525,8 +529,9 @@ class IngestionService:
                     extraction_summary={
                         "embedded_pages": extracted.embedded_pages,
                         "ocr_pages": extracted.ocr_pages,
-                        "indexed_pages": extracted.total_pages,
+                        "indexed_pages": indexed_pages,
                         "progressive": True,
+                        "indexed_pages_verified": True,
                     },
                 )
                 stage = SourceStatus.INDEXING
@@ -558,6 +563,7 @@ class IngestionService:
                         "ocr_pages": extracted.ocr_pages,
                         "indexed_pages": extracted.total_pages,
                         "progressive": False,
+                        "indexed_pages_verified": False,
                     },
                 )
                 stage = SourceStatus.INDEXING
@@ -575,8 +581,9 @@ class IngestionService:
                 extraction_summary={
                     "embedded_pages": extracted.embedded_pages,
                     "ocr_pages": extracted.ocr_pages,
-                    "indexed_pages": extracted.total_pages,
+                    "indexed_pages": indexed_pages if progressive_batches else extracted.total_pages,
                     "progressive": progressive_batches > 0,
+                    "indexed_pages_verified": progressive_batches > 0,
                     "timings_ms": {
                         "parse": round((parsed-parsing)*1000,1),
                         "chunk": round((split-parsed)*1000,1),

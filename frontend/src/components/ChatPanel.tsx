@@ -434,19 +434,22 @@ export const ChatPanel = memo(function ChatPanel({
   const canUseWebOnly = webAvailable && allowWebSearch && readySources.length === 0;
   const pending = pendingUpload || sources.some(s => ['pending', 'parsing', 'indexing'].includes(s.status));
   const failedScan = sources.find(s => s.status === 'failed' && s.error_code === 'OCR_PAGE_LIMIT_EXCEEDED');
+  const unreadable = sources.some(s => s.status === 'failed' && s.error_code === 'NO_READABLE_TEXT');
   const partial = readySources.find(s => s.status !== 'ready' && (!selectedSourceIds || selectedSourceIds.includes(s.id)));
   const rangeId = previewId ?? failedScan?.id;
   const emptyTitle = loadingSources ? 'Opening your space…'
     : readySources.length ? 'Select a PDF to chat'
     : pending ? 'Preparing your PDF for chat'
     : rangeId ? (previewOnly ? 'Reading on this device' : 'Choose pages to study')
-    : canUseWebOnly ? 'Ask the web' : 'Add a PDF to start';
+    : canUseWebOnly ? 'Ask the web' : unreadable ? 'No readable text found' : 'Add a PDF to start';
   const emptyHint = loadingSources ? 'Checking your sources…'
     : readySources.length ? 'Select a source in the Sources panel.'
     : pending ? canUseWebOnly ? 'Web is on. Until pages are available, answers will use web sources.'
       : 'Read now or draft a question. You can send it as soon as the first pages are searchable.'
     : rangeId ? 'Choose a section for chat with citations. Each upload supports up to 40 scanned pages.'
-    : canUseWebOnly ? 'Answers will use web sources.' : 'Chat uses your selected documents and links answers to their pages.';
+    : canUseWebOnly ? 'Answers will use web sources.'
+    : unreadable ? 'Try a clearer scan or choose different pages from the original PDF.'
+    : 'Chat uses your selected documents and links answers to their pages.';
   const canChat = activeSourceCount > 0 || canUseWebOnly;
 
   useEffect(() => {

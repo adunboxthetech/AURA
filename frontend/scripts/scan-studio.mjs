@@ -77,11 +77,20 @@ async function exercise(browser, mobile) {
     await page.getByText('Upload pages 1–40', { exact: true }).waitFor();
     await page.getByText('Read without uploading').click();
     await page.locator('[data-testid=device-find][data-indexed="0"][data-done=true]').waitFor();
-    if (mobile) await page.getByTestId('device-find').getByText('Choose pages').click();
-    else await page.getByText('Upload pages', { exact: true }).click();
-    await page.getByText('Upload pages 1–40', { exact: true }).waitFor();
+    const jump = page.getByLabel('Go to PDF page');
+    await jump.fill('45');
+    await jump.press('Enter');
+    const choose = mobile ? page.getByTestId('device-find').getByText('Choose pages')
+      : page.getByText('Upload pages', { exact: true });
+    await choose.click();
+    await page.getByText('Upload page 45', { exact: true }).waitFor();
+    await page.getByText('Back to PDF').click();
+    assert.equal(await jump.inputValue(), '45');
+    await choose.click();
+    await page.getByText('10 pages', { exact: true }).click();
+    await page.getByText('Upload pages 45–54', { exact: true }).waitFor();
+    await page.getByLabel('Preview of page 54').waitFor();
     assert.deepEqual(requests, []);
-    await page.getByLabel('From page').fill('45');
     await page.getByLabel('To page', { exact: true }).fill('48');
     await page.getByText('Upload pages 45–48', { exact: true }).click();
     if (mobile) await page.getByRole('tab', { name: /Studio/ }).click();
@@ -91,6 +100,10 @@ async function exercise(browser, mobile) {
     await page.getByText(/Searching 1 of 4 pages/).waitFor();
     assert.equal(await page.getByPlaceholder('Ask your sources…').inputValue(), draft);
     assert.equal(await page.getByRole('switch', { name: /Search web sources/ }).count(), 0);
+    if (mobile) await page.getByRole('tab', { name: /PDF Viewer/ }).click();
+    await page.getByLabel('Active PDF document').selectOption({ label: 'book.pdf' });
+    await page.locator('[aria-label="Go to PDF page"]').waitFor();
+    await page.waitForFunction(() => document.querySelector('[aria-label="Go to PDF page"]')?.value === '45');
     assert.deepEqual(requests, [sources]);
     assert.ok(chapter.size_bytes < file.buffer.length);
     assert.deepEqual(errors, []);

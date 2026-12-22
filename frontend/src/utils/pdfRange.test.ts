@@ -16,7 +16,8 @@ test('a chapter preserves page order, omits links into unselected pages and leav
   pages[1].node.set(PDFName.of('Annots'), doc.context.obj([{ Dest: [pages[3].ref] }]));
   const file = new File([new Uint8Array(await doc.save())], 'book.pdf');
   const result = await extractRange(file, 2, 3);
-  assert.equal(result.name, 'book (pp. 2–3).pdf');
+  assert.equal(result.name, 'pp. 2–3 · book.pdf');
+  assert.equal((await extractRange(file, 2, 2)).name, 'p. 2 · book.pdf');
   const copy = await PDFDocument.load(await result.arrayBuffer());
   assert.deepEqual(copy.getPages().map(p => p.getWidth()), [302, 303]);
   assert.equal(copy.getPage(0).node.Annots(), undefined);

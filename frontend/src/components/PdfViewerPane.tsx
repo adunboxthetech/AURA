@@ -1,3 +1,4 @@
+import { nearbyPages } from '../utils/pdfRenderBudget';
 import { isAdopted } from '../utils/pdfDocumentCache';
 import { DeviceFind } from './DeviceFind';
 import { deviceIndexes } from '../utils/deviceSearch';
@@ -40,6 +41,7 @@ interface PdfViewerPaneProps {
   workspaceId: string | null;
   sources: (Pick<SourceDocument, 'id' | 'filename'> & {
     status?: string;
+    error_code?: string | null;
     progress?: string;
     localOnly?: boolean;
     percent?: number;
@@ -64,7 +66,6 @@ const FIT_ZOOM = 1.0;
 const MIN_ZOOM = 0.65;
 const MAX_ZOOM = 3.25;
 const DOUBLE_TAP_ZOOM = 1.6;
-const MAX_CACHED_PAGES = 14;
 
 const INITIAL_CLIP_STATE: GemClipMotionState = {
   tiltX: 0,
@@ -219,6 +220,8 @@ export const PdfViewerPane = memo(function PdfViewerPane({
   const deviceSearch = pdfDoc && deviceIndexes.get(pdfDoc);
   const syncSource = sources.find(s => s.id === activeSourceId);
   const indexedPages = syncSource?.extraction_summary?.indexed_pages ?? 0;
+  const chooseSection = syncSource && (syncSource.localOnly || syncSource.error_code === 'OCR_PAGE_LIMIT_EXCEEDED')
+    ? () => onChoosePages(syncSource.id) : undefined;
   const canChat = syncSource?.status === 'ready' ||
     ((syncSource?.status === 'parsing' || syncSource?.status === 'indexing') && indexedPages > 0);
   const numPages = pdfDoc ? pdfDoc.numPages : 0;
@@ -593,6 +596,7 @@ export const PdfViewerPane = memo(function PdfViewerPane({
       !pdfDoc ||
       loadingDoc ||
       loadError ||
+      stageSize.width <= 0 || stageSize.height <= 0 ||
       !canvasRef.current ||
       !textLayerRef.current
     ) {
@@ -600,6 +604,7 @@ export const PdfViewerPane = memo(function PdfViewerPane({
     }
 
     let cancelled = false;
+    let backgroundRender: pdfjsLib.RenderTask | undefined;
     setHighlightCount(0);
 
     if (renderTaskRef.current) {
@@ -770,24 +775,11 @@ export const PdfViewerPane = memo(function PdfViewerPane({
           }
         }
 
-        // Silently pre-warm immediate neighbors at all zooms (and remaining pages up to
-        // MAX_CACHED_PAGES at Fit zoom), yielding between pages so UI transitions
-        // (scrubber fade, zoom HUD, zoomed page turns) stay smooth at 60fps.
-        const isFitZoom = zoom <= 1.05;
-        await new Promise((resolve) => window.setTimeout(resolve, 260));
-        if (cancelled) return;
-
-        const candidateOrder: number[] = isFitZoom
-          ? [safePage + 1, safePage - 1, safePage + 2, safePage - 2]
-          : [safePage + 1, safePage - 1];
-        if (isFitZoom) {
-          for (let p = 1; p <= Math.min(pdfDoc.numPages, MAX_CACHED_PAGES); p += 1) {
-            if (p !== safePage && !candidateOrder.includes(p)) candidateOrder.push(p);
-          }
-        }
-        const neighbors = candidateOrder.filter((p) => p >= 1 && p <= pdfDoc.numPages);
+        const neighbors = nearbyPages(safePage, pdfDoc.numPages, zoom, window.innerWidth < 1024);
+        if (!neighbors.length) return;
+        await new Promise(resolve => window.setTimeout(resolve, 260));
         for (const neighborPage of neighbors) {
-          if (cancelled) break;
+          if (cancelled || document.hidden || isScrubbingRef.current) break;
           const nKey = makeKey(neighborPage);
           if (
             getCachedPageBitmap(nKey) ||
@@ -808,11 +800,13 @@ export const PdfViewerPane = memo(function PdfViewerPane({
             const nCtx = nCanvas.getContext('2d');
             if (nCtx) {
               nCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-              await nPage.render({
+              backgroundRender = nPage.render({
                 canvas: nCanvas,
                 canvasContext: nCtx,
                 viewport: nVp,
-              }).promise;
+              });
+              await backgroundRender.promise;
+              backgroundRender = undefined;
               if (!cancelled) {
                 putPageCache(nKey, {
                   canvas: nCanvas,
@@ -844,6 +838,7 @@ export const PdfViewerPane = memo(function PdfViewerPane({
 
     return () => {
       cancelled = true;
+      backgroundRender?.cancel();
       if (renderTaskRef.current) {
         try {
           renderTaskRef.current.cancel();
@@ -1429,12 +1424,35 @@ export const PdfViewerPane = memo(function PdfViewerPane({
             <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
 
-          <span
-            data-testid="pdf-page-indicator"
-            className="px-2 text-[11px] font-mono font-medium text-[#27272A] dark:text-[#E4E4E7] tabular-nums whitespace-nowrap"
-          >
-            {numPages > 0 ? `Page ${safePage} / ${numPages}` : '— / —'}
-          </span>
+          {numPages > 0 ? (
+            <form className="inline-flex items-center gap-1 font-mono text-xs tabular-nums"
+              data-testid="pdf-page-indicator" onSubmit={event => {
+                event.preventDefault();
+                event.currentTarget.querySelector('input')?.blur();
+              }}>
+              <input key={activeSourceId + ':' + safePage} aria-label="Go to PDF page"
+                title="Type a page number and press Enter" inputMode="numeric" enterKeyHint="go"
+                defaultValue={safePage} onFocus={e => e.currentTarget.select()}
+                onKeyDown={event => {
+                  if (event.key === 'Escape') {
+                    event.currentTarget.value = String(safePage);
+                    event.currentTarget.blur();
+                  }
+                }}
+                onBlur={event => {
+                  const page = Number(event.currentTarget.value);
+                  if (!Number.isInteger(page) || page < 1 || page > numPages) {
+                    event.currentTarget.value = String(safePage);
+                  } else if (page !== safePage) {
+                    skipNextPeelRef.current = true;
+                    onClearCitation();
+                    onPageChange(page);
+                  }
+                }}
+                className="w-10 h-6 text-center rounded-md bg-black/5 dark:bg-white/10 focus:ring-2 focus:ring-amber-500 focus:outline-none" />
+              <span className="pr-1 text-zinc-600 dark:text-zinc-300">/ {numPages}</span>
+            </form>
+          ) : <span className="px-2 text-xs">— / —</span>}
 
           <button
             type="button"
@@ -1448,10 +1466,16 @@ export const PdfViewerPane = memo(function PdfViewerPane({
         </div>
       </div>
 
+      {!deviceSearch && chooseSection && (
+        <div className="px-4 py-2 text-xs flex items-center justify-between border-b border-current/10">
+          <span>{syncSource?.localOnly ? 'On this device' : 'Too many scanned pages'}</span>
+          <button className="py-2 text-amber-800 dark:text-amber-300 font-semibold" onClick={chooseSection}>Choose pages</button>
+        </div>
+      )}
       {deviceSearch && <DeviceFind key={deviceSearch.id + ':' + conversationId} search={deviceSearch}
         failed={syncSource?.status === 'failed'}
         localOnly={!!syncSource?.localOnly}
-        onChoosePages={syncSource?.localOnly ? () => onChoosePages(syncSource.id) : undefined}
+        onChoosePages={chooseSection}
         onOpenChat={canChat ? onOpenChat : undefined}
         cloud={syncSource && canChat && onCloudQuestion
           ? question => onCloudQuestion(question, syncSource.id) : undefined} total={numPages}
@@ -1459,9 +1483,10 @@ export const PdfViewerPane = memo(function PdfViewerPane({
           : syncSource?.progress ? (syncSource.progress.startsWith('Uploading')
               ? syncSource.percent == null ? 'Uploading' : `Uploading ${syncSource.percent}%`
               : syncSource.progress)
-          : syncSource?.status === 'ready' ? 'Chat ready'
+          : syncSource?.error_code === 'NO_READABLE_TEXT' ? 'No readable text found'
           : syncSource?.status === 'failed' ? 'Preview only'
-          : canChat ? `${indexedPages}/${syncSource?.total_pages ?? numPages} pages in chat` : 'Processing'}
+          : canChat && indexedPages > 0 && indexedPages < numPages ? `${indexedPages} of ${numPages} pages ready for chat`
+          : canChat ? 'Chat ready' : 'Preparing for chat'}
         jump={page => { onClearCitation(); onPageChange(page); }} />}
 
       {/* OCR Citation Callout Banner (when extraction_method === 'ocr') */}

@@ -21,6 +21,8 @@ export async function extractRange(file: File, first: number, last: number) {
   }
   for (const page of await output.copyPages(original, indices)) output.addPage(page);
   const bytes = await output.save();
-  return new File([new Uint8Array(bytes)], file.name.replace(/\.pdf$/i, '') + ' (pp. ' + first + '–' + last + ').pdf',
-    { type: 'application/pdf' });
+  // Keep the page reference visible even when a long title is truncated in the rail.
+  const range = first === last ? `p. ${first}` : `pp. ${first}–${last}`;
+  const title = file.name.replace(/\.pdf$/i, '');
+  return new File([new Uint8Array(bytes)], `${range} · ${title}.pdf`, { type: 'application/pdf' });
 }

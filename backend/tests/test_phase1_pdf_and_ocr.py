@@ -18,7 +18,11 @@ from app.core.auth import NeonAuthVerifier
 from app.core.config import Settings
 from app.db.models import ExtractionMethod
 from app.documents.ocr import OcrEngine, TesseractOcrEngine
-from app.documents.pdf_extractor import OCR_PAGE_LIMIT_RECOVERY_MESSAGE, extract_pdf_pages
+from app.documents.pdf_extractor import (
+    OCR_PAGE_LIMIT_RECOVERY_MESSAGE,
+    _ocr_content,
+    extract_pdf_pages,
+)
 from app.main import create_app
 
 
@@ -165,6 +169,7 @@ async def test_500_page_digital_pdf_succeeds_and_501_page_rejected() -> None:
             "ocr_pages": 0,
             "indexed_pages": 500,
             "progressive": False,
+            "indexed_pages_verified": False,
         }
         assert fake_ocr.calls == 0
 
@@ -191,16 +196,34 @@ async def test_mixed_pdf_within_ocr_cap_records_provenance_progress_and_semaphor
     store = app.state.phase1_store
 
     # Spy on update_source_progress to verify incremental processed_pages progression
+    # and a liveness heartbeat before the first progressive batch runs.
     observed_progress: list[tuple[int, int | None]] = []
+    heartbeat_before_first_batch = False
+    seen_first_replace = False
     orig_update = store.update_source_progress
+    orig_replace = store.replace_source_chunks
 
     async def _spy_update(source_id: UUID, **kwargs: Any) -> Any:
+        nonlocal heartbeat_before_first_batch
+        if (
+            not seen_first_replace
+            and kwargs.get("processed_pages") is None
+            and kwargs.get("extraction_summary") is None
+            and kwargs.get("status") is None
+        ):
+            heartbeat_before_first_batch = True
         res = await orig_update(source_id, **kwargs)
         if res is not None and kwargs.get("processed_pages") is not None:
             observed_progress.append((res.processed_pages, res.total_pages))
         return res
 
+    async def _spy_replace(*args: Any, **kwargs: Any) -> Any:
+        nonlocal seen_first_replace
+        seen_first_replace = True
+        return await orig_replace(*args, **kwargs)
+
     store.update_source_progress = _spy_update
+    store.replace_source_chunks = _spy_replace
 
     mixed_pdf = _build_mixed_pdf(digital_pages=3, scanned_pages=4)
     transport = ASGITransport(app=app)
@@ -229,12 +252,15 @@ async def test_mixed_pdf_within_ocr_cap_records_provenance_progress_and_semaphor
             "ocr_pages": 4,
             "indexed_pages": 7,
             "progressive": True,
+            "indexed_pages_verified": True,
         }
         assert fake_ocr.calls == 4
         assert fake_ocr.max_active == 1
 
     # Embedded pages flush together first with total_pages known, followed by every OCR milestone.
-    assert (3, 7) in observed_progress
+    assert heartbeat_before_first_batch is True
+    assert observed_progress.count((3, 7)) == 1
+    assert observed_progress.count((4, 7)) == 1
     assert all((page, 7) in observed_progress for page in range(4, 8))
 
     chunks = await store.list_source_chunks(UUID(ws_id), UUID(src_id), "user-pdf-tester")
@@ -459,3 +485,98 @@ async def test_camel_pdf_regression(offline_settings):
                     assert json.loads(row["segments"]) == chunk.page_segments_json
         finally:
             await connection.close()
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Page 2\nhttps://example.org/watermark", ""),
+        ("  www.example.org/scan\r\n\r\n PAGE 2 of 4 ", ""),
+        ("Page 2  https://example.org/scan", ""),
+        ("https://www.camscanner.com/share/123", ""),
+        ("Page 2\nF = ma\nhttps://example.org/scan", "F = ma"),
+        ("Page 2 explains F = ma", "Page 2 explains F = ma"),
+        ("See https://example.org/notes", "See https://example.org/notes"),
+        (
+            "Read the course notes:\nhttps://example.edu/notes",
+            "Read the course notes:\nhttps://example.edu/notes",
+        ),
+        ("https://example.edu/notes", "https://example.edu/notes"),
+        ("https://example.edu/scan-guide", "https://example.edu/scan-guide"),
+        ("http://[invalid", "http://[invalid"),
+    ],
+)
+def test_ocr_filters_only_metadata_lines(text: str, expected: str) -> None:
+    assert _ocr_content(text) == expected
+
+
+async def test_ocr_fallback_does_not_restore_embedded_watermark(offline_settings) -> None:
+    class EmptyOcr:
+        async def recognize(self, image_bytes: bytes, *, timeout_seconds: int) -> str:
+            return ""
+
+    with pymupdf.open() as pdf:
+        for text in ("Page 1\nwww.example.org/scan", "Page 2\nF = ma"):
+            pdf.new_page().insert_text((30, 40), text)
+        data = pdf.tobytes()
+
+    result = await extract_pdf_pages(
+        data, settings=offline_settings, ocr_engine=EmptyOcr(), ocr_semaphore=asyncio.Semaphore(1),
+    )
+    assert result.ocr_pages == 2
+    assert [(page.page_number, page.text) for page in result.pages] == [(1, ""), (2, "F = ma")]
+
+
+@pytest.mark.parametrize(
+    ("page_three", "has_content"),
+    [
+        ("https://example.org/watermark", False),
+        ("F = ma", True),
+        ("Page 3\nhttps://example.org/watermark", False),
+        ("Page 3\nF = ma\nhttps://example.org/watermark", True),
+    ],
+)
+async def test_blank_scan_pages_do_not_unlock_chat_or_count_as_indexed(
+    page_three: str, has_content: bool,
+) -> None:
+    class Ocr:
+        results = iter(["", "Page 2", page_three, ""])
+
+        async def recognize(self, image_bytes: bytes, *, timeout_seconds: int) -> str:
+            return next(self.results)
+
+    app, headers, _ = _make_test_app(ocr_engine=Ocr())
+    store = app.state.phase1_store
+    milestones = []
+    update = store.update_source_progress
+
+    async def observe(source_id: UUID, **kwargs: Any) -> Any:
+        result = await update(source_id, **kwargs)
+        if kwargs.get("processed_pages") is not None:
+            milestones.append((result.processed_pages, result.extraction_summary.get("indexed_pages", 0)))
+        return result
+
+    store.update_source_progress = observe
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        workspace = await client.post("/api/workspaces", json={"name": "Blank covers"}, headers=headers)
+        ws = workspace.json()["id"]
+        pdf = _build_mixed_pdf(digital_pages=0, scanned_pages=4)
+        response = await client.post(
+            f"/api/workspaces/{ws}/sources", headers=headers,
+            files={"file": ("scan.pdf", pdf, "application/pdf")},
+        )
+        source_id = response.json()["id"]
+        body = (await client.get(f"/api/workspaces/{ws}/sources/{source_id}", headers=headers)).json()
+    assert (1, 0) in milestones and (2, 0) in milestones
+    chunks = await store.list_source_chunks(UUID(ws), UUID(source_id), "user-pdf-tester")
+    if has_content:
+        assert (3, 1) in milestones
+        assert body["status"] == "ready"
+        assert body["processed_pages"] == 4
+        assert body["extraction_summary"]["indexed_pages"] == 1
+        assert [(chunk.page_start, chunk.text) for chunk in chunks] == [(3, "F = ma")]
+    else:
+        assert body["status"] == "failed"
+        assert body["error_code"] == "NO_READABLE_TEXT"
+        assert all(indexed == 0 for _, indexed in milestones)
+        assert chunks == []

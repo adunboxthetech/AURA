@@ -1,3 +1,4 @@
+import { cacheBitmap } from './pdfRenderBudget';
 import { PendingLoads } from './pendingLoads';
 import { DeviceSearch, deviceIndexes } from './deviceSearch';
 import * as pdfjsLib from 'pdfjs-dist';
@@ -26,7 +27,6 @@ interface CachedDocEntry {
 }
 
 const MAX_CACHED_DOCS = 8;
-const MAX_CACHED_PAGE_BITMAPS = 24;
 
 const docCache = new Map<string, CachedDocEntry>();
 const docInFlight = new PendingLoads<pdfjsLib.PDFDocumentProxy>();
@@ -100,13 +100,7 @@ export function getCachedPageBitmap(key: string): CachedPageBitmap | undefined {
 }
 
 export function putCachedPageBitmap(key: string, entry: CachedPageBitmap): void {
-  if (pageBitmapCache.has(key)) pageBitmapCache.delete(key);
-  pageBitmapCache.set(key, entry);
-  while (pageBitmapCache.size > MAX_CACHED_PAGE_BITMAPS) {
-    const oldestKey = pageBitmapCache.keys().next().value;
-    if (oldestKey) pageBitmapCache.delete(oldestKey);
-    else break;
-  }
+  cacheBitmap(pageBitmapCache, key, entry, window.innerWidth < 1024);
 }
 
 export function invalidateWorkspacePdfs(workspaceId: string): void {
