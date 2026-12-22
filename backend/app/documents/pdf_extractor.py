@@ -26,8 +26,7 @@ async def run_in_pymupdf_thread[**P, T](fn: Callable[P, T], *args: P.args, **kwa
 
 
 OCR_PAGE_LIMIT_RECOVERY_MESSAGE = (
-    "This PDF has more scanned pages than this free demo can process. "
-    "Upload chapters separately or provide a searchable PDF."
+    "This PDF needs more text recognition than one upload allows. Choose a smaller page range or a searchable PDF."
 )
 
 
@@ -140,12 +139,16 @@ def _clean_text(text: str, page: int, method: str) -> str:
     return text
 
 
+type EmbeddedPass = tuple[int, list[str], list[bool], int]
+
+
 def _extract_embedded_pass(
     data: bytes,
     *,
     max_pages: int,
     ocr_min_text_chars: int,
-) -> tuple[int, list[str], list[bool], int]:
+    max_ocr_pages: int | None = None,
+) -> EmbeddedPass:
     """Thread-confined PyMuPDF pass extracting embedded text and counting OCR pages."""
     if not data or not data.startswith(b"%PDF-"):
         raise InvalidPdfError("Uploaded file is not a valid PDF document.")
@@ -178,6 +181,8 @@ def _extract_embedded_pass(
             needs_ocr.append(page_needs_ocr)
             if page_needs_ocr:
                 ocr_required_count += 1
+                if max_ocr_pages is not None and ocr_required_count > max_ocr_pages:
+                    raise OcrPageLimitExceededError(ocr_required_count, max_ocr_pages)
 
         return total_pages, embedded_texts, needs_ocr, ocr_required_count
     finally:
@@ -239,27 +244,27 @@ class _PdfRenderSession:
             self._doc = None
 
 
+async def inspect_pdf_text(data: bytes, settings: Settings) -> EmbeddedPass:
+    return await run_in_pymupdf_thread(
+        _extract_embedded_pass, data, max_pages=settings.max_pdf_pages,
+        ocr_min_text_chars=settings.ocr_min_text_chars, max_ocr_pages=settings.max_ocr_pages,
+    )
+
+
 async def extract_pdf_pages(
     data: bytes,
     *,
     settings: Settings,
     ocr_engine: OcrEngine,
     ocr_semaphore: asyncio.Semaphore,
+    inspection: EmbeddedPass | None = None,
     on_page_done: Callable[[int, int, int, int], Awaitable[None]] | None = None,
     on_pages_ready: Callable[[list[ExtractedPage]], Awaitable[None]] | None = None,
 ) -> ExtractedDocument:
     """Extract per-page text with PyMuPDF and bounded sequential grayscale Tesseract OCR."""
-    total_pages, embedded_texts, needs_ocr, ocr_required_count = await run_in_pymupdf_thread(
-        _extract_embedded_pass,
-        data,
-        max_pages=settings.max_pdf_pages,
-        ocr_min_text_chars=settings.ocr_min_text_chars,
+    total_pages, embedded_texts, needs_ocr, ocr_required_count = (
+        inspection or await inspect_pdf_text(data, settings)
     )
-
-    if ocr_required_count > settings.max_ocr_pages:
-        raise OcrPageLimitExceededError(
-            ocr_pages=ocr_required_count, max_ocr_pages=settings.max_ocr_pages
-        )
 
     pages: list[ExtractedPage | None] = [None] * total_pages
     embedded_done = 0

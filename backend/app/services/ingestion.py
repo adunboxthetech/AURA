@@ -22,10 +22,12 @@ from app.documents.chunker import chunk_extracted_pages
 from app.documents.ocr import OcrEngine
 from app.documents.pdf_extractor import (
     OCR_PAGE_LIMIT_RECOVERY_MESSAGE,
+    EmbeddedPass,
     InvalidPdfError,
     OcrPageLimitExceededError,
     PdfPageLimitExceededError,
     extract_pdf_pages,
+    inspect_pdf_text,
     preflight_pdf_bytes,
     run_in_pymupdf_thread,
 )
@@ -45,6 +47,7 @@ _ALLOWED_PDF_MIME_TYPES = frozenset({"", "application/pdf", "application/x-pdf",
 @dataclass
 class _Upload:
     data: bytes | None
+    inspection: EmbeddedPass | None = None
 
 
 class ChunkIndexer(Protocol):
@@ -212,11 +215,21 @@ class IngestionService:
             sha256 = hasher.hexdigest()
 
         try:
-            await run_in_pymupdf_thread(
+            page_count = await run_in_pymupdf_thread(
                 preflight_pdf_bytes,
                 pdf_bytes,
                 max_pages=self._settings.max_pdf_pages,
             )
+            # A shorter file cannot breach the OCR cap. For longer files, reject
+            # before creating a source and reuse this pass in the bounded handoff.
+            inspection = None
+            if page_count > self._settings.max_ocr_pages:
+                inspection = await inspect_pdf_text(pdf_bytes, self._settings)
+        except OcrPageLimitExceededError as exc:
+            raise AppError(
+                status_code=413, code="OCR_PAGE_LIMIT_EXCEEDED",
+                message=OCR_PAGE_LIMIT_RECOVERY_MESSAGE,
+            ) from exc
         except InvalidPdfError as exc:
             raise AppError(
                 status_code=422,
@@ -339,7 +352,7 @@ class IngestionService:
         # the stale-job watchdog, and startup reconciliation.
         upload = None
         if self._handoff is None or self._handoff() is None:
-            upload = _Upload(pdf_bytes)
+            upload = _Upload(pdf_bytes, inspection)
             self._handoff = weakref.ref(upload)
         background_tasks.add_task(
             self._tracked_job, source, upload,
@@ -488,11 +501,13 @@ class IngestionService:
                 settings=self._settings,
                 ocr_engine=self._ocr_engine,
                 ocr_semaphore=self._ocr_semaphore,
+                inspection=upload.inspection if upload else None,
                 on_page_done=_on_page_done,
                 on_pages_ready=_on_pages_ready,
             )
             del pdf_bytes
             if upload is not None:
+                upload.inspection = None
                 self._handoff = None
             parsed = perf_counter()
             logger.info("parse_ms=%.1f pages=%d ocr=%d", (parsed - parsing) * 1000,

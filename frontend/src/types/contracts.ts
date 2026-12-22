@@ -47,6 +47,7 @@ export interface AuthUser {
 }
 
 export interface AuthSessionResponse {
+  web_search_available?: boolean;
   user: AuthUser;
 }
 

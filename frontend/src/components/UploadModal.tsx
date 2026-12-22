@@ -10,15 +10,14 @@ import {
   validatePdfUpload,
 } from '../utils/validation';
 import {
-  estimateUploadSeconds,
-  formatEta,
   formatUploadProgressLabel,
   inspectPdfScanEstimate,
   type PdfScanEstimate,
 } from '../utils/pdfScanInspect';
 
 import { compressPdfLossless } from '../utils/pdfCompress';
-import { detectSubjectArtwork } from '../utils/subjectArtwork';
+import { validRange } from '../utils/pdfRange';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { Squircle } from './Squircle';
 
 interface UploadModalProps {
@@ -27,7 +26,9 @@ interface UploadModalProps {
   workspaceName?: string | null;
   isOnboarding?: boolean;
   quotaUsage: { sourceCount: number; storageBytes: number };
-  prepare?: (file: File) => () => void;
+  prepare: (file: File) => { document: Promise<PDFDocumentProxy>; dispose: () => void };
+  initial?: { file: File; docType: DocType; range?: boolean; sourceId?: string };
+  onPreview: (file: File, docType: DocType) => void;
   onClose: () => void;
   onUpload: (
     file: File,
@@ -49,15 +50,17 @@ export function UploadModal({
   workspaceName = null,
   isOnboarding = false,
   quotaUsage,
-  prepare,
+  prepare, initial, onPreview,
   onClose,
   onUpload,
 }: UploadModalProps) {
-  const [docType, setDocType] = useState<DocType>('notes');
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  useEffect(() => {
-    if (isOpen && selectedFile && !isOfflineDemo) return prepare?.(selectedFile);
-  }, [selectedFile, prepare, isOpen, isOfflineDemo]);
+  const [docType, setDocType] = useState<DocType>(initial?.docType ?? 'notes');
+  const [selectedFile, setSelectedFile] = useState<File | null>(initial?.file ?? null);
+  const [first, setFirst] = useState('1');
+  const [last, setLast] = useState('40');
+  const [range, setRange] = useState(initial?.range ?? false);
+  const [splitting, setSplitting] = useState(false);
+  const worker = useRef<Worker | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [oversizedFile, setOversizedFile] = useState<File | null>(null);
   const [readingFile, setReadingFile] = useState(false);
@@ -70,12 +73,49 @@ export function UploadModal({
   const [percent, setPercent] = useState<number>();
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | undefined>();
   const [scanEstimate, setScanEstimate] = useState<PdfScanEstimate | null>(null);
+  const [readableFile, setReadableFile] = useState<File | null>(null);
   const [scanningFile, setScanningFile] = useState(false);
-  const uploading = uploadPhase !== null;
+  const uploading = uploadPhase !== null || splitting;
+  const overSize = !!selectedFile && selectedFile.size > UPLOAD_LIMITS.MAX_UPLOAD_BYTES;
+  const mustSplit = !!scanEstimate && (overSize || scanEstimate.exceedsOcrLimit || scanEstimate.totalPages > UPLOAD_LIMITS.MAX_PDF_PAGES);
+  const useRange = range || mustSplit;
+  const rangeValid = validRange(Number(first), Number(last), scanEstimate?.totalPages ?? 0);
+  const checking = !isOfflineDemo && !!selectedFile && (scanningFile || (!scanEstimate && !error));
+  useEffect(() => {
+    if (!isOpen || !selectedFile || isOfflineDemo) return;
+    const controller = new AbortController();
+    const preview = prepare(selectedFile);
+    setScanningFile(true);
+    const timeout = window.setTimeout(() => {
+      controller.abort();
+      setError('Could not check these pages in time. Choose another PDF or try again.');
+      setScanningFile(false);
+    }, 20000);
+    void preview.document.then(doc => {
+      controller.signal.throwIfAborted();
+      setReadableFile(selectedFile);
+      return inspectPdfScanEstimate(doc, controller.signal);
+    }).then(estimate => {
+      if (controller.signal.aborted) return;
+      setScanEstimate(estimate);
+      setLast(String(Math.min(estimate.totalPages, UPLOAD_LIMITS.MAX_OCR_PAGES)));
+    }).catch(() => {
+      if (!controller.signal.aborted) setError('Unable to read this PDF. Check that it is unlocked and try again.');
+    }).finally(() => {
+      clearTimeout(timeout);
+      if (!controller.signal.aborted) setScanningFile(false);
+    });
+    return () => {
+      clearTimeout(timeout);
+      controller.abort();
+      preview.dispose();
+      worker.current?.terminate();
+      worker.current = null;
+    };
+  }, [isOpen, selectedFile, isOfflineDemo, prepare]);
   const [showSimOptions, setShowSimOptions] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const artwork = detectSubjectArtwork({ workspaceName });
   const simExpanded = isOnboarding ? true : showSimOptions;
 
   useEffect(() => {
@@ -110,8 +150,16 @@ export function UploadModal({
     currentUserStorageBytes: quotaUsage.storageBytes,
   });
 
+  const selectionError = selectedFile && validateFile(selectedFile);
+  // The original can exceed remaining storage even when the selected pages fit.
+  const quotaError = selectionError?.code === 'USER_SOURCE_QUOTA_EXCEEDED' ||
+    (!useRange && selectionError?.code === 'USER_STORAGE_QUOTA_EXCEEDED') ? selectionError.message : null;
+
   const pickFile = async (file: File | null) => {
-    if (!file) return;
+    if (!file || uploading) return;
+    setReadableFile(null);
+    setFirst('1');
+    setRange(false);
     const seq = ++selectionSeqRef.current;
     compressionAttempt.current += 1;
     setReadingFile(false);
@@ -127,7 +175,7 @@ export function UploadModal({
     const canOfferCompression =
       preErr?.code === 'FILE_TOO_LARGE' &&
       file.size <= UPLOAD_LIMITS.MAX_USER_STORAGE_BYTES;
-    if (preErr && !canOfferCompression) {
+    if (preErr && !canOfferCompression && !preErr.code.startsWith('USER_')) {
       setError(preErr.message);
       return;
     }
@@ -156,18 +204,10 @@ export function UploadModal({
       buffered.size <= UPLOAD_LIMITS.MAX_USER_STORAGE_BYTES
     ) {
       setOversizedFile(buffered);
-    } else if (clientErr) {
+    } else if (clientErr && !clientErr.code.startsWith('USER_')) {
       setError(clientErr.message);
     } else {
       setSelectedFile(buffered);
-      if (!isOfflineDemo) {
-        setScanningFile(true);
-        void inspectPdfScanEstimate(buffered).then((estimate) => {
-          if (seq !== selectionSeqRef.current) return;
-          setScanEstimate(estimate);
-          setScanningFile(false);
-        });
-      }
     }
   };
 
@@ -179,7 +219,6 @@ export function UploadModal({
     try {
       const result = await compressPdfLossless(oversizedFile);
       if (attempt !== compressionAttempt.current) return;
-      setOversizedFile(null);
       if (result.compressedBytes > UPLOAD_LIMITS.MAX_UPLOAD_BYTES) {
         setError(`Optimized PDF is ${formatBytes(result.compressedBytes)}, above the 40 MB limit. Split the PDF into chapters and try again.`);
         return;
@@ -189,11 +228,11 @@ export function UploadModal({
         setError(clientErr.message);
         return;
       }
+      setOversizedFile(null);
       setSelectedFile(result.file);
       setCompressionNote(`${formatBytes(result.originalBytes)} → ${formatBytes(result.compressedBytes)} — ready to upload`);
     } catch (err) {
       if (attempt === compressionAttempt.current) {
-        setOversizedFile(null);
         setError(err instanceof Error ? err.message : 'Could not optimize this PDF. Split it into chapters and try again.');
       }
     } finally {
@@ -203,13 +242,35 @@ export function UploadModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (readingFile) return;
+    if (quotaError || readingFile || checking || uploading || (!isOfflineDemo && !scanEstimate)) return;
     if (!selectedFile) {
       setError('Select a PDF document to upload.');
       return;
     }
 
-    const clientErr = validateFile(selectedFile);
+    let uploadFile = selectedFile;
+    if (useRange) {
+      if (!rangeValid) return;
+      setSplitting(true);
+      setError(null);
+      try {
+        uploadFile = await new Promise<File>((resolve, reject) => {
+          const task = new Worker(new URL('../utils/pdfRange.worker.ts', import.meta.url), { type: 'module' });
+          worker.current = task;
+          task.onmessage = ({ data }) => data.file ? resolve(data.file) : reject(Error(data.error));
+          task.onerror = () => reject(Error('Could not prepare these pages. Try a smaller range.'));
+          task.postMessage({ file: selectedFile, first: Number(first), last: Number(last) });
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not prepare the selected pages.');
+        return;
+      } finally {
+        worker.current?.terminate();
+        worker.current = null;
+        setSplitting(false);
+      }
+    }
+    const clientErr = validateFile(uploadFile);
     if (clientErr) {
       setError(clientErr.message);
       return;
@@ -220,7 +281,7 @@ export function UploadModal({
     setUploadPhase('uploading');
     setError(null);
     try {
-      await onUpload(selectedFile, docType, {
+      await onUpload(uploadFile, docType, {
         onUploadPhase: (phase, progress, detail) => {
           setUploadPhase(phase);
           setPercent(progress);
@@ -301,57 +362,28 @@ export function UploadModal({
         initial={{ opacity: 0, scale: 0.97, y: 8 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-        className="relative w-full max-w-lg"
+        className="relative w-full max-w-lg max-h-[92dvh] overflow-y-auto overscroll-contain rounded-[22px]"
       >
         <Squircle
           radius={22}
           surface="modal"
           className="w-full bg-white dark:bg-[#09090B] overflow-hidden"
         >
-        {isOnboarding && (
-          <div className="relative h-24 w-full bg-black overflow-hidden border-b border-white/[0.08]">
-            <img
-              src={artwork.imagePath}
-              alt=""
-              aria-hidden="true"
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover object-[50%_26%] opacity-85"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent" />
-            <div className="absolute bottom-3 left-6 right-12">
-              <div className="text-[11px] font-medium text-[#F3CA84] truncate">
-                {workspaceName ?? artwork.label}
-              </div>
-              <div className="text-xs text-white/75">
-                Step 1 · Add your PDFs to ground this study space
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close upload dialog"
-              className="absolute top-3 right-3 p-1.5 text-white/75 hover:text-white bg-black/45 rounded-lg transition-colors"
-            >
-              <X className="w-4 h-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
         <div className="px-6 pt-5 pb-4 border-b border-black/[0.06] dark:border-white/[0.06] flex items-start justify-between gap-4">
           <div>
             <h2
               id="upload-modal-title"
               className="font-serif text-2xl font-medium tracking-tight text-[#141518] dark:text-[#FAFAFA]"
             >
-              {isOnboarding ? 'Add sources to begin' : 'Add PDF source'}
+              Add a PDF
             </h2>
             <p className="text-xs text-[#71717A] dark:text-[#9CA3AF] mt-1 tabular-nums">
-              Quota: {quotaUsage.sourceCount}/{UPLOAD_LIMITS.MAX_USER_SOURCES} sources ·{' '}
+              Account · {quotaUsage.sourceCount}/{UPLOAD_LIMITS.MAX_USER_SOURCES} sources ·{' '}
               {formatBytes(quotaUsage.storageBytes)} /{' '}
               {UPLOAD_LIMITS.MAX_USER_STORAGE_MB} MB ({storagePct}%)
             </p>
           </div>
-          {!isOnboarding && (
-            <button
+          <button
               type="button"
               onClick={onClose}
               aria-label="Close upload dialog"
@@ -359,16 +391,13 @@ export function UploadModal({
             >
               <X className="w-4 h-4" aria-hidden="true" />
             </button>
-          )}
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4">
-          {!isOfflineDemo && import.meta.env.VITE_RESUME_HOST && (
-            <p className="text-xs opacity-80">Pending uploads are saved on this device. Reopen this space to resume. Sign out to clear pending files.</p>
-          )}
-          <fieldset className="space-y-2">
+        <form onSubmit={handleSubmit} className="px-5 py-4 space-y-4 text-zinc-900 dark:text-zinc-100">
+          {workspaceName && <p className="truncate text-sm font-medium">Adding to {workspaceName}</p>}
+          <fieldset disabled={uploading} className="space-y-2">
             <legend className="text-xs font-medium text-[#3F3F46] dark:text-[#D4D4D8]">
-              Document classification
+              Source type
             </legend>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {DOC_TYPES.map((item) => {
@@ -416,16 +445,16 @@ export function UploadModal({
                 const file = e.dataTransfer.files?.[0] ?? null;
                 void pickFile(file);
               }}
-              className={`p-7 text-center transition-colors ${
+              className={`${selectedFile ? 'p-3' : 'p-6'} text-center transition-colors ${
                 isDragging
                   ? 'bg-[#E2A44D]/10'
                   : 'bg-[#F8F7F4] dark:bg-black'
               }`}
             >
-            <FileUp
+            {!selectedFile && <FileUp
               className="w-6 h-6 text-[#A66A14] dark:text-[#E2A44D] mx-auto mb-2.5"
               aria-hidden="true"
-            />
+            />}
             {readingFile ? (
               <div className="space-y-1">
                 <p
@@ -451,7 +480,7 @@ export function UploadModal({
                   onClick={() => fileInputRef.current?.click()}
                   className="text-xs font-medium text-[#A66A14] dark:text-[#E2A44D] hover:underline mt-1"
                 >
-                  Choose another PDF
+                  Replace PDF
                 </button>
               </div>
             ) : (
@@ -468,7 +497,7 @@ export function UploadModal({
                 </p>
                 <p className="text-xs text-[#71717A] dark:text-[#8E92A4] tabular-nums">
                   Up to {UPLOAD_LIMITS.MAX_UPLOAD_MB} MB · {UPLOAD_LIMITS.MAX_PDF_PAGES}{' '}
-                  pages · {UPLOAD_LIMITS.MAX_OCR_PAGES} OCR-required pages
+                  pages · {UPLOAD_LIMITS.MAX_OCR_PAGES} scanned pages
                 </p>
               </div>
             )}
@@ -491,6 +520,13 @@ export function UploadModal({
                 <p className="break-words text-[#52525B] dark:text-[#A1A1AA]">
                   {oversizedFile.name} is {formatBytes(oversizedFile.size)}. The upload limit is 40 MB.
                 </p>
+                {!isOfflineDemo && !compressing && (
+                  <button type="button" className="mr-4 font-medium underline" onClick={() => {
+                    setError(null);
+                    setSelectedFile(oversizedFile);
+                    setOversizedFile(null);
+                  }}>Choose pages</button>
+                )}
                 {compressing ? (
                   <p role="status" className="font-medium text-[#52525B] dark:text-[#D4D4D8]">
                     Optimizing PDF while preserving searchable text…
@@ -516,61 +552,41 @@ export function UploadModal({
             </p>
           )}
 
-          {selectedFile && !isOfflineDemo && (scanningFile || scanEstimate) && (
-            <div className="relative">
-              <Squircle
-                radius={13}
-                surface="card"
-                role="status"
-                className={`px-3.5 py-2.5 text-xs leading-relaxed ${
-                  scanEstimate?.exceedsOcrLimit
-                    ? 'bg-amber-500/12 text-amber-900 dark:text-amber-200'
-                    : 'bg-[#F8F7F4] text-[#52525B] dark:bg-black dark:text-[#A1A1AA]'
-                }`}
-              >
-                {scanningFile ? (
-                  <span>Checking whether this PDF is scanned…</span>
-                ) : scanEstimate ? (
-                  <div className="space-y-1">
-                    {scanEstimate.isLikelyScanned ? (
-                      <p>
-                        <strong>Scanned PDF detected</strong> · ~{scanEstimate.estimatedOcrPages} of{' '}
-                        {scanEstimate.totalPages} pages look image-based (sample of{' '}
-                        {scanEstimate.sampledPages}).
-                        {scanEstimate.exceedsOcrLimit
-                          ? ` Exceeds the ${UPLOAD_LIMITS.MAX_OCR_PAGES}-page cloud OCR cap — split into chapters before uploading to save mobile data.`
-                          : ' Embedded pages become searchable first; OCR pages unlock progressively in chat.'}
-                      </p>
-                    ) : (
-                      <p>
-                        Searchable PDF · {scanEstimate.totalPages} pages detected
-                        {scanEstimate.estimatedOcrPages > 0
-                          ? ` (~${scanEstimate.estimatedOcrPages} may need OCR)`
-                          : ''}.
-                      </p>
-                    )}
-                    {(() => {
-                      const conn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
-                      const estSec = estimateUploadSeconds(selectedFile.size, conn?.downlink);
-                      if (estSec && estSec >= 10) {
-                        return (
-                          <p className="opacity-80 tabular-nums">
-                            Estimated upload on this connection: {formatEta(estSec).replace(' left', '')}.
-                            {selectedFile.size >= 2 * 1024 ** 2
-                              ? ' Large uploads split into retryable chunks.'
-                              : ''}
-                          </p>
-                        );
-                      }
-                      return null;
-                    })()}
+          {selectedFile && !isOfflineDemo && (
+            <section className="space-y-3 text-sm" aria-live="polite">
+              {checking ? <p role="status">Checking pages on this device…</p> : scanEstimate && <>
+                <div className={mustSplit ? 'rounded-xl p-3 bg-amber-500/10 text-amber-900 dark:text-amber-200' : ''}>
+                  <p className="font-medium">{scanEstimate.totalPages} pages · {mustSplit
+                    ? 'Choose a section to upload'
+                    : scanEstimate.isLikelyScanned ? 'Some pages may need text recognition' : 'Text detected in the pages checked'}</p>
+                  {mustSplit && <p className="mt-1 text-xs leading-relaxed">
+                    {scanEstimate.exceedsOcrLimit
+                      ? 'This PDF appears to contain more than 40 scanned pages. Upload up to 40 at a time.'
+                      : overSize ? 'The full PDF exceeds the 40 MB upload limit.' : 'This file exceeds 500 pages.'} You can still read the full PDF on this device.
+                  </p>}
+                </div>
+                {!mustSplit && scanEstimate.totalPages > 1 && <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" disabled={splitting} className="accent-[#D4943A]" checked={range} onChange={e => setRange(e.target.checked)} />
+                  Upload a page range
+                </label>}
+                {useRange && <fieldset disabled={uploading} className="space-y-2">
+                  <div className="flex gap-3 items-end">
+                    {([['From page', first, setFirst], ['To page', last, setLast]] as const).map(([label, value, set]) =>
+                      <label key={label} className="flex-1 min-w-0 text-xs font-medium">{label}
+                        <input type="number" min={1} max={scanEstimate.totalPages} required value={value}
+                          onChange={event => set(event.target.value)} disabled={splitting}
+                          className="block w-full rounded-lg bg-transparent border border-current/25 px-3 py-2 text-base mt-1" />
+                      </label>)}
                   </div>
-                ) : null}
-              </Squircle>
-            </div>
+                  <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
+                    {rangeValid ? `Only the selected pages will upload. Citations start at page 1 of the new PDF. Links and annotations are omitted.`
+                      : 'Choose 1–40 consecutive pages within this PDF.'}
+                  </p>
+                </fieldset>}
+              </>}
+            </section>
           )}
-
-          {error && (
+          {(error || quotaError) && (
             <div className="relative">
               <Squircle
                 radius={13}
@@ -579,7 +595,7 @@ export function UploadModal({
                 className="px-3.5 py-2.5 bg-red-500/10 flex items-start gap-2 text-xs text-red-700 dark:text-red-300 leading-relaxed"
               >
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>{error}</span>
+                <span>{error || quotaError}</span>
               </Squircle>
             </div>
           )}
@@ -640,13 +656,16 @@ export function UploadModal({
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-2 pt-2">
+          {!isOfflineDemo && import.meta.env.VITE_RESUME_HOST &&
+            <p className="text-xs text-zinc-600 dark:text-zinc-400">Reopen this space to resume pending uploads on this device. Signing out clears them.</p>}
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
             <button
               type="button"
-              onClick={onClose}
+              disabled={uploading}
+              onClick={() => selectedFile && selectedFile === readableFile ? onPreview(selectedFile, docType) : onClose()}
               className="px-3.5 py-2 text-xs font-medium text-[#71717A] dark:text-[#9CA3AF] hover:text-[#141518] dark:hover:text-white rounded-xl"
             >
-              {isOnboarding ? 'Skip to empty studio' : 'Cancel'}
+              {selectedFile && selectedFile === readableFile ? (initial?.sourceId && initial.file === selectedFile ? 'Back to PDF' : 'Read without uploading') : isOnboarding ? 'Maybe later' : 'Cancel'}
             </button>
             <div className="relative">
               <Squircle
@@ -654,17 +673,17 @@ export function UploadModal({
                 radius={12}
                 surface="solid"
                 type="submit"
-                disabled={!selectedFile || readingFile || uploading}
+                disabled={!!quotaError || !selectedFile || readingFile || checking || uploading || (!isOfflineDemo && !scanEstimate) || (useRange && !rangeValid)}
                 className="px-4 py-2 text-xs font-semibold text-white dark:text-[#111215] bg-[#141518] dark:bg-[#E2A44D] hover:bg-[#27272A] dark:hover:bg-[#EBB364] transition-colors disabled:opacity-40"
               >
                 <span aria-live="polite">
-                  {uploadPhase === 'processing'
+                  {splitting ? 'Preparing pages…' : uploadPhase === 'processing'
                     ? 'PDF uploaded. Processing…'
                     : uploading
                       ? percent == null
                         ? 'Connecting…'
                         : formatUploadProgressLabel(percent, uploadProgress)
-                      : 'Upload & Enter Studio'}
+                      : useRange && rangeValid ? `Upload pages ${first}–${last}` : 'Upload PDF'}
                 </span>
               </Squircle>
             </div>
