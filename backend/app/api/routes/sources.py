@@ -49,6 +49,7 @@ class ExtractionSummaryResponse(BaseModel):
     ocr_pages: int = 0
     indexed_pages: int = 0
     progressive: bool = False
+    indexed_pages_verified: bool = False
 
 
 class SourceResponse(BaseModel):
@@ -84,6 +85,7 @@ class SourceResponse(BaseModel):
                 ocr_pages=int(summary.get("ocr_pages", 0)),
                 indexed_pages=int(summary.get("indexed_pages", 0)),
                 progressive=bool(summary.get("progressive", False)),
+                indexed_pages_verified=bool(summary.get("indexed_pages_verified", False)),
             ),
             error_code=rec.error_code,
             error_message=rec.error_message,

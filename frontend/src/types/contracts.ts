@@ -76,6 +76,7 @@ export interface ExtractionSummary {
   ocr_pages?: number;
   indexed_pages?: number;
   progressive?: boolean;
+  indexed_pages_verified?: boolean;
 }
 
 export interface SourceDocument {

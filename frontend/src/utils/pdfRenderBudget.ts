@@ -12,8 +12,7 @@ export function cacheBitmap<T extends { canvas: { width: number; height: number 
   const maxPixels = (compact ? 8 : 16) * 1024 ** 2;
   const pixels = (entry: T) => entry.canvas.width * entry.canvas.height;
   cache.delete(key);
-  if (pixels(bitmap) > maxPixels) return;
-  cache.set(key, bitmap);
+  if (pixels(bitmap) <= maxPixels) cache.set(key, bitmap);
   let total = 0;
   for (const entry of cache.values()) total += pixels(entry);
   for (const [oldest, entry] of cache) {

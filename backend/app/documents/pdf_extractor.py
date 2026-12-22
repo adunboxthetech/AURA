@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from time import perf_counter
+from urllib.parse import urlsplit
 
 import pymupdf
 from PIL import Image
@@ -140,15 +141,65 @@ def _clean_text(text: str, page: int, method: str) -> str:
     return text
 
 
-_OCR_METADATA_ITEM = r"(?:(?:https?://|www\.)\S+|page\s+\d+(?:\s+of\s+\d+)?)"
-_OCR_METADATA_LINE = re.compile(rf"{_OCR_METADATA_ITEM}(?:\s+{_OCR_METADATA_ITEM})*", re.IGNORECASE)
+_OCR_SCANNER_DOMAINS = frozenset({
+    "camscanner",
+    "tapscanner",
+    "geniusscan",
+    "turboscan",
+    "vflat",
+    "scannable",
+    "tinyscan",
+    "clearscanner",
+    "simplescan",
+    "fastscanner",
+    "notebloc",
+    "docscanner",
+    "adobescan",
+})
+_OCR_SCANNER_PATH_SEGMENTS = frozenset({"scan", "watermark"})
+_OCR_METADATA_TOKEN_RE = re.compile(
+    r"(?:https?://|www\.)\S+|page\s+\d+(?:\s+of\s+\d+)?",
+    re.IGNORECASE,
+)
+
+
+def _is_scanner_url(token: str) -> bool:
+    lower = token.lower()
+    if not lower.startswith(("http://", "https://", "www.")):
+        return False
+    try:
+        parsed = urlsplit(lower if "://" in lower else f"https://{lower}")
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").strip(".")
+    if any(label in _OCR_SCANNER_DOMAINS for label in host.split(".")):
+        return True
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    return any(seg in _OCR_SCANNER_PATH_SEGMENTS for seg in segments)
+
+
+def _is_ocr_metadata_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    pos = 0
+    matched_any = False
+    for match in _OCR_METADATA_TOKEN_RE.finditer(stripped):
+        if stripped[pos:match.start()].strip():
+            return False
+        token = match.group(0)
+        if token.lower().startswith(("http://", "https://", "www.")) and not _is_scanner_url(token):
+            return False
+        matched_any = True
+        pos = match.end()
+    return matched_any and not stripped[pos:].strip()
 
 
 def _ocr_content(text: str) -> str:
-    """Drop metadata-only lines, keeping equations and inline references intact."""
+    """Drop scanner metadata-only lines, keeping document links, equations, and inline references."""
     return "".join(
         line for line in text.splitlines(keepends=True)
-        if not _OCR_METADATA_LINE.fullmatch(line.strip())
+        if not _is_ocr_metadata_line(line)
     ).strip()
 
 

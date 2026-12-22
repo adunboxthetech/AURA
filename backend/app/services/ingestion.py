@@ -409,6 +409,7 @@ class IngestionService:
             last_page = last_ocr = 0
             known_total: int | None = None
             last_flush = perf_counter()
+            heartbeat_interval = self._settings.ingestion_stale_timeout_seconds / 3
             indexed_pages = 0
             progressive_batches = 0
             # Each batch is followed by a progress callback. Publish the indexed
@@ -432,6 +433,7 @@ class IngestionService:
                 if progressive_batches > 0:
                     summary["indexed_pages"] = indexed_pages
                     summary["progressive"] = True
+                    summary["indexed_pages_verified"] = True
                 await self._store.update_source_progress(
                     source_id,
                     expected_attempt=expected_attempt,
@@ -447,7 +449,16 @@ class IngestionService:
                     publish_pending = False
 
             async def _on_pages_ready(batch: list[ExtractedPage]) -> None:
-                nonlocal indexed_pages, progressive_batches, publish_pending
+                nonlocal indexed_pages, progressive_batches, publish_pending, last_flush
+                if known_total is None or perf_counter() - last_flush >= heartbeat_interval:
+                    # Preserve liveness before chunking or inline vector work without
+                    # publishing indexed_pages until the batch is persisted and embedded.
+                    await self._store.update_source_progress(
+                        source_id,
+                        expected_attempt=expected_attempt,
+                        expected_status=stage,
+                    )
+                    last_flush = perf_counter()
                 batch_drafts = await asyncio.to_thread(chunk_extracted_pages, batch)
                 if batch_drafts:
                     can_inline = isinstance(
@@ -520,6 +531,7 @@ class IngestionService:
                         "ocr_pages": extracted.ocr_pages,
                         "indexed_pages": indexed_pages,
                         "progressive": True,
+                        "indexed_pages_verified": True,
                     },
                 )
                 stage = SourceStatus.INDEXING
@@ -551,6 +563,7 @@ class IngestionService:
                         "ocr_pages": extracted.ocr_pages,
                         "indexed_pages": extracted.total_pages,
                         "progressive": False,
+                        "indexed_pages_verified": False,
                     },
                 )
                 stage = SourceStatus.INDEXING
@@ -570,6 +583,7 @@ class IngestionService:
                     "ocr_pages": extracted.ocr_pages,
                     "indexed_pages": indexed_pages if progressive_batches else extracted.total_pages,
                     "progressive": progressive_batches > 0,
+                    "indexed_pages_verified": progressive_batches > 0,
                     "timings_ms": {
                         "parse": round((parsed-parsing)*1000,1),
                         "chunk": round((split-parsed)*1000,1),

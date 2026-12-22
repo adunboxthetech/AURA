@@ -4,6 +4,7 @@ import {
   lazy,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -171,6 +172,12 @@ export function WorkspacePage() {
   const [viewerPage, setViewerPage] = useState<number>(1);
   // Session-only positions. Explicit citation navigation always overrides them.
   const readingPositions = useRef(new Map<string, number>());
+  const viewerSourceIdRef = useRef(viewerSourceId);
+  const sourcesRef = useRef(sources);
+  useLayoutEffect(() => {
+    viewerSourceIdRef.current = viewerSourceId;
+    sourcesRef.current = sources;
+  }, [viewerSourceId, sources]);
   useEffect(() => {
     if (viewerSourceId) readingPositions.current.set(viewerSourceId, viewerPage);
   }, [viewerSourceId, viewerPage]);
@@ -841,19 +848,23 @@ export function WorkspacePage() {
       sourceChanged();
       readingPositions.current.delete(sourceId);
       invalidateCachedPdfDocument(activeWorkspaceId, sourceId);
-      setSources((prev) => {
-        const next = prev.map((s) =>
+      const next = sourcesRef.current.map((s) =>
+        s.id === sourceId ? { ...s, status: 'deleting' as const } : s,
+      );
+      setSources((prev) =>
+        prev.map((s) =>
           s.id === sourceId ? { ...s, status: 'deleting' as const } : s,
+        ),
+      );
+      if (viewerSourceIdRef.current === sourceId) {
+        const fallback = next.find(
+          (s) => s.id !== sourceId && s.status === 'ready',
         );
-        setViewerSourceId((currentViewerId) => {
-          if (currentViewerId !== sourceId) return currentViewerId;
-          const fallback = next.find(
-            (s) => s.id !== sourceId && s.status === 'ready',
-          );
-          return fallback?.id ?? null;
-        });
-        return next;
-      });
+        setViewerSourceId(fallback?.id ?? null);
+        setViewerPage(
+          fallback ? readingPositions.current.get(fallback.id) ?? 1 : 1,
+        );
+      }
       setSelectedSourceIds((prev) =>
         prev === null ? null : prev.filter((id) => id !== sourceId),
       );

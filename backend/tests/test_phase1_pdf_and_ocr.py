@@ -169,6 +169,7 @@ async def test_500_page_digital_pdf_succeeds_and_501_page_rejected() -> None:
             "ocr_pages": 0,
             "indexed_pages": 500,
             "progressive": False,
+            "indexed_pages_verified": False,
         }
         assert fake_ocr.calls == 0
 
@@ -195,16 +196,34 @@ async def test_mixed_pdf_within_ocr_cap_records_provenance_progress_and_semaphor
     store = app.state.phase1_store
 
     # Spy on update_source_progress to verify incremental processed_pages progression
+    # and a liveness heartbeat before the first progressive batch runs.
     observed_progress: list[tuple[int, int | None]] = []
+    heartbeat_before_first_batch = False
+    seen_first_replace = False
     orig_update = store.update_source_progress
+    orig_replace = store.replace_source_chunks
 
     async def _spy_update(source_id: UUID, **kwargs: Any) -> Any:
+        nonlocal heartbeat_before_first_batch
+        if (
+            not seen_first_replace
+            and kwargs.get("processed_pages") is None
+            and kwargs.get("extraction_summary") is None
+            and kwargs.get("status") is None
+        ):
+            heartbeat_before_first_batch = True
         res = await orig_update(source_id, **kwargs)
         if res is not None and kwargs.get("processed_pages") is not None:
             observed_progress.append((res.processed_pages, res.total_pages))
         return res
 
+    async def _spy_replace(*args: Any, **kwargs: Any) -> Any:
+        nonlocal seen_first_replace
+        seen_first_replace = True
+        return await orig_replace(*args, **kwargs)
+
     store.update_source_progress = _spy_update
+    store.replace_source_chunks = _spy_replace
 
     mixed_pdf = _build_mixed_pdf(digital_pages=3, scanned_pages=4)
     transport = ASGITransport(app=app)
@@ -233,11 +252,13 @@ async def test_mixed_pdf_within_ocr_cap_records_provenance_progress_and_semaphor
             "ocr_pages": 4,
             "indexed_pages": 7,
             "progressive": True,
+            "indexed_pages_verified": True,
         }
         assert fake_ocr.calls == 4
         assert fake_ocr.max_active == 1
 
     # Embedded pages flush together first with total_pages known, followed by every OCR milestone.
+    assert heartbeat_before_first_batch is True
     assert observed_progress.count((3, 7)) == 1
     assert observed_progress.count((4, 7)) == 1
     assert all((page, 7) in observed_progress for page in range(4, 8))
@@ -472,9 +493,17 @@ async def test_camel_pdf_regression(offline_settings):
         ("Page 2\nhttps://example.org/watermark", ""),
         ("  www.example.org/scan\r\n\r\n PAGE 2 of 4 ", ""),
         ("Page 2  https://example.org/scan", ""),
+        ("https://www.camscanner.com/share/123", ""),
         ("Page 2\nF = ma\nhttps://example.org/scan", "F = ma"),
         ("Page 2 explains F = ma", "Page 2 explains F = ma"),
         ("See https://example.org/notes", "See https://example.org/notes"),
+        (
+            "Read the course notes:\nhttps://example.edu/notes",
+            "Read the course notes:\nhttps://example.edu/notes",
+        ),
+        ("https://example.edu/notes", "https://example.edu/notes"),
+        ("https://example.edu/scan-guide", "https://example.edu/scan-guide"),
+        ("http://[invalid", "http://[invalid"),
     ],
 )
 def test_ocr_filters_only_metadata_lines(text: str, expected: str) -> None:
