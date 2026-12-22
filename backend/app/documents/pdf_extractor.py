@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import logging
 import math
+import re
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -137,6 +138,14 @@ def _clean_text(text: str, page: int, method: str) -> str:
         )
         return text.replace("\x00", "")
     return text
+
+
+def _ocr_content(text: str) -> str:
+    """Keep short equations intact, but don't publish a scanner URL or page label alone."""
+    value = text.strip()
+    if re.fullmatch(r"(?:(?:https?://|www\.)\S+|page\s+\d+(?:\s+of\s+\d+)?)", value, re.IGNORECASE):
+        return ""
+    return value
 
 
 type EmbeddedPass = tuple[int, list[str], list[bool], int]
@@ -288,15 +297,16 @@ async def extract_pdf_pages(
                 await on_page_done(idx + 1, total_pages, embedded_done, ocr_done)
 
     if embedded_batch and on_pages_ready is not None:
+        await on_pages_ready(embedded_batch)
         if on_page_done is not None:
             await on_page_done(embedded_done, total_pages, embedded_done, 0)
-        await on_pages_ready(embedded_batch)
 
     if ocr_required_count > 0:
         if not embedded_batch and on_page_done is not None:
             await on_page_done(0, total_pages, embedded_done, 0)
         session = _PdfRenderSession(data)
         pending_ocr: list[ExtractedPage] = []
+        published_ocr = False
         last_flush = perf_counter()
         try:
             for idx in range(total_pages):
@@ -315,8 +325,8 @@ async def extract_pdf_pages(
                         timeout_seconds=settings.ocr_page_timeout_seconds,
                     )
                 text = (
-                    _clean_text(recognized, page_number, "ocr").strip()
-                    or embedded_texts[idx].strip()
+                    _ocr_content(_clean_text(recognized, page_number, "ocr"))
+                    or _ocr_content(embedded_texts[idx])
                 )
                 ocr_page = ExtractedPage(
                     page_number=page_number,
@@ -328,12 +338,13 @@ async def extract_pdf_pages(
                 if on_pages_ready is not None:
                     pending_ocr.append(ocr_page)
                     should_flush = (
-                        ocr_done == 1
+                        (not published_ocr and bool(text))
                         or ocr_done == ocr_required_count
                         or len(pending_ocr) >= 3
                         or perf_counter() - last_flush >= 6.0
                     )
                     if should_flush:
+                        published_ocr |= any(p.text for p in pending_ocr)
                         await on_pages_ready(pending_ocr)
                         pending_ocr = []
                         last_flush = perf_counter()

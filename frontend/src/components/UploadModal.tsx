@@ -1,3 +1,4 @@
+import { PdfRangePicker } from './PdfRangePicker';
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, FileUp, X } from 'lucide-react';
 import { motion } from 'motion/react';
@@ -27,7 +28,7 @@ interface UploadModalProps {
   isOnboarding?: boolean;
   quotaUsage: { sourceCount: number; storageBytes: number };
   prepare: (file: File) => { document: Promise<PDFDocumentProxy>; dispose: () => void };
-  initial?: { file: File; docType: DocType; range?: boolean; sourceId?: string };
+  initial?: { file: File; docType: DocType; range?: boolean; sourceId?: string; previewId?: string; startPage?: number };
   onPreview: (file: File, docType: DocType) => void;
   onClose: () => void;
   onUpload: (
@@ -57,6 +58,8 @@ export function UploadModal({
   const [docType, setDocType] = useState<DocType>(initial?.docType ?? 'notes');
   const [selectedFile, setSelectedFile] = useState<File | null>(initial?.file ?? null);
   const [first, setFirst] = useState('1');
+  const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
+  const returning = initial?.file === selectedFile && !!(initial?.previewId || initial?.sourceId);
   const [last, setLast] = useState('40');
   const [range, setRange] = useState(initial?.range ?? false);
   const [splitting, setSplitting] = useState(false);
@@ -77,7 +80,7 @@ export function UploadModal({
   const [scanningFile, setScanningFile] = useState(false);
   const uploading = uploadPhase !== null || splitting;
   const overSize = !!selectedFile && selectedFile.size > UPLOAD_LIMITS.MAX_UPLOAD_BYTES;
-  const mustSplit = !!scanEstimate && (overSize || scanEstimate.exceedsOcrLimit || scanEstimate.totalPages > UPLOAD_LIMITS.MAX_PDF_PAGES);
+  const mustSplit = !!scanEstimate && ((returning && !!initial?.sourceId) || overSize || scanEstimate.exceedsOcrLimit || scanEstimate.totalPages > UPLOAD_LIMITS.MAX_PDF_PAGES);
   const useRange = range || mustSplit;
   const rangeValid = validRange(Number(first), Number(last), scanEstimate?.totalPages ?? 0);
   const checking = !isOfflineDemo && !!selectedFile && (scanningFile || (!scanEstimate && !error));
@@ -94,11 +97,15 @@ export function UploadModal({
     void preview.document.then(doc => {
       controller.signal.throwIfAborted();
       setReadableFile(selectedFile);
+      setPdf(doc);
       return inspectPdfScanEstimate(doc, controller.signal);
     }).then(estimate => {
       if (controller.signal.aborted) return;
       setScanEstimate(estimate);
-      setLast(String(Math.min(estimate.totalPages, UPLOAD_LIMITS.MAX_OCR_PAGES)));
+      const start = initial?.file === selectedFile ? initial.startPage : undefined;
+      const anchor = Math.min(start ?? 1, estimate.totalPages);
+      setFirst(String(anchor));
+      setLast(String(start ? anchor : Math.min(estimate.totalPages, UPLOAD_LIMITS.MAX_OCR_PAGES)));
     }).catch(() => {
       if (!controller.signal.aborted) setError('Unable to read this PDF. Check that it is unlocked and try again.');
     }).finally(() => {
@@ -112,7 +119,7 @@ export function UploadModal({
       worker.current?.terminate();
       worker.current = null;
     };
-  }, [isOpen, selectedFile, isOfflineDemo, prepare]);
+  }, [isOpen, selectedFile, isOfflineDemo, prepare, initial]);
   const [showSimOptions, setShowSimOptions] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -158,6 +165,7 @@ export function UploadModal({
   const pickFile = async (file: File | null) => {
     if (!file || uploading) return;
     setReadableFile(null);
+    setPdf(null);
     setFirst('1');
     setRange(false);
     const seq = ++selectionSeqRef.current;
@@ -249,7 +257,7 @@ export function UploadModal({
     }
 
     let uploadFile = selectedFile;
-    if (useRange) {
+    if (useRange && !(Number(first) === 1 && Number(last) === scanEstimate?.totalPages && !mustSplit)) {
       if (!rangeValid) return;
       setSplitting(true);
       setError(null);
@@ -375,7 +383,7 @@ export function UploadModal({
               id="upload-modal-title"
               className="font-serif text-2xl font-medium tracking-tight text-[#141518] dark:text-[#FAFAFA]"
             >
-              Add a PDF
+              {returning ? 'Choose pages for chat' : 'Add a PDF'}
             </h2>
             <p className="text-xs text-[#71717A] dark:text-[#9CA3AF] mt-1 tabular-nums">
               Account · {quotaUsage.sourceCount}/{UPLOAD_LIMITS.MAX_USER_SOURCES} sources ·{' '}
@@ -394,126 +402,136 @@ export function UploadModal({
         </div>
 
         <form onSubmit={handleSubmit} className="px-5 py-4 space-y-4 text-zinc-900 dark:text-zinc-100">
-          {workspaceName && <p className="truncate text-sm font-medium">Adding to {workspaceName}</p>}
-          <fieldset disabled={uploading} className="space-y-2">
-            <legend className="text-xs font-medium text-[#3F3F46] dark:text-[#D4D4D8]">
-              Source type
-            </legend>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {DOC_TYPES.map((item) => {
-                const active = docType === item.value;
-                return (
-                  <div key={item.value} className="relative">
-                    <Squircle
-                      as="button"
-                      radius={12}
-                      surface={active ? 'solid' : 'card'}
-                      type="button"
-                      onClick={() => setDocType(item.value)}
-                      aria-pressed={active}
-                      className={`w-full px-3 py-2 text-center text-xs font-medium transition-colors whitespace-nowrap ${
-                        active
-                          ? 'bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#09090B]'
-                          : 'bg-[#F8F7F4] dark:bg-black text-[#52525B] dark:text-[#A1A1AA] hover:text-[#141518] dark:hover:text-white'
-                      }`}
-                    >
-                      {item.label}
-                    </Squircle>
-                  </div>
-                );
-              })}
+          {!returning && workspaceName && <p className="truncate text-sm font-medium">Adding to {workspaceName}</p>}
+          {returning ? (
+            <div className="flex items-center gap-3">
+              <span className="truncate text-sm" title={selectedFile?.name}>{selectedFile?.name}</span>
+              <select aria-label="Source type" className="ml-auto rounded-lg bg-transparent border border-current/20 p-2 text-xs"
+                disabled={uploading} value={docType} onChange={e => setDocType(e.target.value as DocType)}>
+                {DOC_TYPES.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+              </select>
             </div>
-          </fieldset>
+          ) : <>
+            <fieldset disabled={uploading} className="space-y-2">
+              <legend className="text-xs font-medium text-[#3F3F46] dark:text-[#D4D4D8]">
+                Source type
+              </legend>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {DOC_TYPES.map((item) => {
+                  const active = docType === item.value;
+                  return (
+                    <div key={item.value} className="relative">
+                      <Squircle
+                        as="button"
+                        radius={12}
+                        surface={active ? 'solid' : 'card'}
+                        type="button"
+                        onClick={() => setDocType(item.value)}
+                        aria-pressed={active}
+                        className={`w-full px-3 py-2 text-center text-xs font-medium transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#09090B]'
+                            : 'bg-[#F8F7F4] dark:bg-black text-[#52525B] dark:text-[#A1A1AA] hover:text-[#141518] dark:hover:text-white'
+                        }`}
+                      >
+                        {item.label}
+                      </Squircle>
+                    </div>
+                  );
+                })}
+              </div>
+            </fieldset>
 
-          <div className="relative">
-            <Squircle
-              radius={18}
-              surface="dashed"
-              highlighted={isDragging}
-              onDragOver={(e) => {
-                e.preventDefault();
-                if (!isDragging) setIsDragging(true);
-              }}
-              onDragLeave={(e) => {
-                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            <div className="relative">
+              <Squircle
+                radius={18}
+                surface="dashed"
+                highlighted={isDragging}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!isDragging) setIsDragging(true);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setIsDragging(false);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
                   setIsDragging(false);
-                }
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDragging(false);
-                const file = e.dataTransfer.files?.[0] ?? null;
-                void pickFile(file);
-              }}
-              className={`${selectedFile ? 'p-3' : 'p-6'} text-center transition-colors ${
-                isDragging
-                  ? 'bg-[#E2A44D]/10'
-                  : 'bg-[#F8F7F4] dark:bg-black'
-              }`}
-            >
-            {!selectedFile && <FileUp
-              className="w-6 h-6 text-[#A66A14] dark:text-[#E2A44D] mx-auto mb-2.5"
-              aria-hidden="true"
-            />}
-            {readingFile ? (
-              <div className="space-y-1">
-                <p
-                  role="status"
-                  className="text-sm font-medium text-[#141518] dark:text-[#F4F4F5]"
-                >
-                  Reading PDF…
-                </p>
-                <p className="text-xs text-[#71717A] dark:text-[#9CA3AF]">
-                  Preparing your document for upload
-                </p>
-              </div>
-            ) : selectedFile ? (
-              <div className="space-y-1">
-                <p className="text-sm font-medium text-[#141518] dark:text-[#F4F4F5] break-all">
-                  {selectedFile.name}
-                </p>
-                <p className="text-xs text-[#71717A] dark:text-[#9CA3AF] tabular-nums">
-                  {formatBytes(selectedFile.size)}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="text-xs font-medium text-[#A66A14] dark:text-[#E2A44D] hover:underline mt-1"
-                >
-                  Replace PDF
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                <p className="text-sm text-[#27272A] dark:text-[#D4D4D8]">
-                  Drop a PDF here, or{' '}
+                  const file = e.dataTransfer.files?.[0] ?? null;
+                  void pickFile(file);
+                }}
+                className={`${selectedFile ? 'p-3' : 'p-6'} text-center transition-colors ${
+                  isDragging
+                    ? 'bg-[#E2A44D]/10'
+                    : 'bg-[#F8F7F4] dark:bg-black'
+                }`}
+              >
+              {!selectedFile && <FileUp
+                className="w-6 h-6 text-[#A66A14] dark:text-[#E2A44D] mx-auto mb-2.5"
+                aria-hidden="true"
+              />}
+              {readingFile ? (
+                <div className="space-y-1">
+                  <p
+                    role="status"
+                    className="text-sm font-medium text-[#141518] dark:text-[#F4F4F5]"
+                  >
+                    Reading PDF…
+                  </p>
+                  <p className="text-xs text-[#71717A] dark:text-[#9CA3AF]">
+                    Preparing your document for upload
+                  </p>
+                </div>
+              ) : selectedFile ? (
+                <div className="space-y-1">
+                  <p className="text-sm font-medium text-[#141518] dark:text-[#F4F4F5] break-all">
+                    {selectedFile.name}
+                  </p>
+                  <p className="text-xs text-[#71717A] dark:text-[#9CA3AF] tabular-nums">
+                    {formatBytes(selectedFile.size)}
+                  </p>
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="font-medium text-[#A66A14] dark:text-[#E2A44D] hover:underline"
+                    className="text-xs font-medium text-[#A66A14] dark:text-[#E2A44D] hover:underline mt-1"
                   >
-                    browse files
+                    Replace PDF
                   </button>
-                </p>
-                <p className="text-xs text-[#71717A] dark:text-[#8E92A4] tabular-nums">
-                  Up to {UPLOAD_LIMITS.MAX_UPLOAD_MB} MB · {UPLOAD_LIMITS.MAX_PDF_PAGES}{' '}
-                  pages · {UPLOAD_LIMITS.MAX_OCR_PAGES} scanned pages
-                </p>
-              </div>
-            )}
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="application/pdf,.pdf"
-              className="hidden"
-              onChange={(e) => {
-                void pickFile(e.target.files?.[0] ?? null);
-                e.target.value = '';
-              }}
-            />
-            </Squircle>
-          </div>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <p className="text-sm text-[#27272A] dark:text-[#D4D4D8]">
+                    Drop a PDF here, or{' '}
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="font-medium text-[#A66A14] dark:text-[#E2A44D] hover:underline"
+                    >
+                      browse files
+                    </button>
+                  </p>
+                  <p className="text-xs text-[#71717A] dark:text-[#8E92A4] tabular-nums">
+                    Up to {UPLOAD_LIMITS.MAX_UPLOAD_MB} MB · {UPLOAD_LIMITS.MAX_PDF_PAGES}{' '}
+                    pages · {UPLOAD_LIMITS.MAX_OCR_PAGES} scanned pages
+                  </p>
+                </div>
+              )}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="application/pdf,.pdf"
+                className="hidden"
+                onChange={(e) => {
+                  void pickFile(e.target.files?.[0] ?? null);
+                  e.target.value = '';
+                }}
+              />
+              </Squircle>
+            </div>
 
+          </>}
           {oversizedFile && (
             <div className="relative">
               <Squircle radius={13} surface="card" className="space-y-2 bg-[#F8F7F4] px-3.5 py-2.5 text-xs dark:bg-black">
@@ -555,34 +573,21 @@ export function UploadModal({
           {selectedFile && !isOfflineDemo && (
             <section className="space-y-3 text-sm" aria-live="polite">
               {checking ? <p role="status">Checking pages on this device…</p> : scanEstimate && <>
-                <div className={mustSplit ? 'rounded-xl p-3 bg-amber-500/10 text-amber-900 dark:text-amber-200' : ''}>
-                  <p className="font-medium">{scanEstimate.totalPages} pages · {mustSplit
-                    ? 'Choose a section to upload'
-                    : scanEstimate.isLikelyScanned ? 'Some pages may need text recognition' : 'Text detected in the pages checked'}</p>
-                  {mustSplit && <p className="mt-1 text-xs leading-relaxed">
-                    {scanEstimate.exceedsOcrLimit
-                      ? 'This PDF appears to contain more than 40 scanned pages. Upload up to 40 at a time.'
-                      : overSize ? 'The full PDF exceeds the 40 MB upload limit.' : 'This file exceeds 500 pages.'} You can still read the full PDF on this device.
+                <div className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+                  <strong>{scanEstimate.totalPages} pages</strong> · {mustSplit
+                    ? (overSize ? 'Over 40 MB' : scanEstimate.totalPages > UPLOAD_LIMITS.MAX_PDF_PAGES
+                        ? 'Over the page limit' : 'Likely scanned')
+                    : scanEstimate.isLikelyScanned ? 'Some pages may need text recognition' : 'Text detected in the pages checked'}
+                  {mustSplit && <p className="mt-1">
+                    Upload up to {UPLOAD_LIMITS.MAX_OCR_PAGES} pages for chat. {returning ? 'The original stays available.' : 'You can read the whole PDF without uploading.'}
                   </p>}
                 </div>
                 {!mustSplit && scanEstimate.totalPages > 1 && <label className="flex items-center gap-2 cursor-pointer">
                   <input type="checkbox" disabled={splitting} className="accent-[#D4943A]" checked={range} onChange={e => setRange(e.target.checked)} />
                   Upload a page range
                 </label>}
-                {useRange && <fieldset disabled={uploading} className="space-y-2">
-                  <div className="flex gap-3 items-end">
-                    {([['From page', first, setFirst], ['To page', last, setLast]] as const).map(([label, value, set]) =>
-                      <label key={label} className="flex-1 min-w-0 text-xs font-medium">{label}
-                        <input type="number" min={1} max={scanEstimate.totalPages} required value={value}
-                          onChange={event => set(event.target.value)} disabled={splitting}
-                          className="block w-full rounded-lg bg-transparent border border-current/25 px-3 py-2 text-base mt-1" />
-                      </label>)}
-                  </div>
-                  <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
-                    {rangeValid ? `Only the selected pages will upload. Citations start at page 1 of the new PDF. Links and annotations are omitted.`
-                      : 'Choose 1–40 consecutive pages within this PDF.'}
-                  </p>
-                </fieldset>}
+                {useRange && pdf && <PdfRangePicker doc={pdf} first={first} last={last}
+                  setFirst={setFirst} setLast={setLast} disabled={uploading} />}
               </>}
             </section>
           )}
@@ -665,7 +670,7 @@ export function UploadModal({
               onClick={() => selectedFile && selectedFile === readableFile ? onPreview(selectedFile, docType) : onClose()}
               className="px-3.5 py-2 text-xs font-medium text-[#71717A] dark:text-[#9CA3AF] hover:text-[#141518] dark:hover:text-white rounded-xl"
             >
-              {selectedFile && selectedFile === readableFile ? (initial?.sourceId && initial.file === selectedFile ? 'Back to PDF' : 'Read without uploading') : isOnboarding ? 'Maybe later' : 'Cancel'}
+              {selectedFile && selectedFile === readableFile ? (returning ? 'Back to PDF' : 'Read without uploading') : isOnboarding ? 'Maybe later' : 'Cancel'}
             </button>
             <div className="relative">
               <Squircle
@@ -683,7 +688,9 @@ export function UploadModal({
                       ? percent == null
                         ? 'Connecting…'
                         : formatUploadProgressLabel(percent, uploadProgress)
-                      : useRange && rangeValid ? `Upload pages ${first}–${last}` : 'Upload PDF'}
+                      : useRange && rangeValid
+                        ? Number(first) === Number(last) ? `Upload page ${Number(first)}` : `Upload pages ${Number(first)}–${Number(last)}`
+                        : 'Upload PDF'}
                 </span>
               </Squircle>
             </div>

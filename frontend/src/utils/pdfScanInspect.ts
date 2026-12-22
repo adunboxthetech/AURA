@@ -76,10 +76,20 @@ export function readPageText(doc: PDFDocumentProxy, n: number): Promise<string> 
   })();
   if (reads.size >= 48) reads.delete(reads.keys().next().value!);
   reads.set(n, read);
+  void read.catch(() => {
+    if (reads.get(n) === read) reads.delete(n);
+  });
   return read;
 }
 
+// Reopening the picker for an unchanged PDF never needs a second text pass.
+// Only cache successful inspections. An aborted selection can always be retried.
+const estimates = new WeakMap<PDFDocumentProxy, PdfScanEstimate>();
+
 export async function inspectPdfScanEstimate(doc: PDFDocumentProxy, signal?: AbortSignal): Promise<PdfScanEstimate> {
+  signal?.throwIfAborted();
+  const cached = estimates.get(doc);
+  if (cached) return cached;
   const totalPages = doc.numPages;
   const count = Math.min(totalPages, 12);
   const sample = new Set(Array.from({ length: count }, (_, i) =>
@@ -104,10 +114,13 @@ export async function inspectPdfScanEstimate(doc: PDFDocumentProxy, signal?: Abo
       totalPages > UPLOAD_LIMITS.MAX_OCR_PAGES && totalPages <= UPLOAD_LIMITS.MAX_PDF_PAGES) {
     await inspect(Array.from({ length: totalPages }, (_, i) => i + 1).filter(n => !sample.has(n)));
   }
-  return {
+  signal?.throwIfAborted();
+  const estimate = {
     totalPages, sampledPages, scannedSampled,
     estimatedOcrPages: sampledPages === totalPages ? scannedSampled : estimatedOcrPages,
     isLikelyScanned: scannedSampled > 0,
     exceedsOcrLimit: scannedSampled > UPLOAD_LIMITS.MAX_OCR_PAGES,
   };
+  estimates.set(doc, estimate);
+  return estimate;
 }

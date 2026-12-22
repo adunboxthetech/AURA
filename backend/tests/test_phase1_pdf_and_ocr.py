@@ -234,7 +234,8 @@ async def test_mixed_pdf_within_ocr_cap_records_provenance_progress_and_semaphor
         assert fake_ocr.max_active == 1
 
     # Embedded pages flush together first with total_pages known, followed by every OCR milestone.
-    assert (3, 7) in observed_progress
+    assert observed_progress.count((3, 7)) == 1
+    assert observed_progress.count((4, 7)) == 1
     assert all((page, 7) in observed_progress for page in range(4, 8))
 
     chunks = await store.list_source_chunks(UUID(ws_id), UUID(src_id), "user-pdf-tester")
@@ -459,3 +460,47 @@ async def test_camel_pdf_regression(offline_settings):
                     assert json.loads(row["segments"]) == chunk.page_segments_json
         finally:
             await connection.close()
+
+
+@pytest.mark.parametrize("has_content", [False, True])
+async def test_blank_scan_pages_do_not_unlock_chat_or_count_as_indexed(has_content: bool) -> None:
+    class Ocr:
+        results = iter(["", "Page 2", "F = ma" if has_content else "https://example.org/watermark", ""])
+
+        async def recognize(self, image_bytes: bytes, *, timeout_seconds: int) -> str:
+            return next(self.results)
+
+    app, headers, _ = _make_test_app(ocr_engine=Ocr())
+    store = app.state.phase1_store
+    milestones = []
+    update = store.update_source_progress
+
+    async def observe(source_id: UUID, **kwargs: Any) -> Any:
+        result = await update(source_id, **kwargs)
+        if kwargs.get("processed_pages") is not None:
+            milestones.append((result.processed_pages, result.extraction_summary.get("indexed_pages", 0)))
+        return result
+
+    store.update_source_progress = observe
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        workspace = await client.post("/api/workspaces", json={"name": "Blank covers"}, headers=headers)
+        ws = workspace.json()["id"]
+        pdf = _build_mixed_pdf(digital_pages=0, scanned_pages=4)
+        response = await client.post(
+            f"/api/workspaces/{ws}/sources", headers=headers,
+            files={"file": ("scan.pdf", pdf, "application/pdf")},
+        )
+        source_id = response.json()["id"]
+        body = (await client.get(f"/api/workspaces/{ws}/sources/{source_id}", headers=headers)).json()
+    assert (1, 0) in milestones and (2, 0) in milestones
+    chunks = await store.list_source_chunks(UUID(ws), UUID(source_id), "user-pdf-tester")
+    if has_content:
+        assert (3, 1) in milestones
+        assert body["status"] == "ready"
+        assert body["processed_pages"] == 4
+        assert body["extraction_summary"]["indexed_pages"] == 1
+        assert [(chunk.page_start, chunk.text) for chunk in chunks] == [(3, "F = ma")]
+    else:
+        assert body["status"] == "failed"
+        assert body["error_code"] == "NO_READABLE_TEXT"
+        assert chunks == []

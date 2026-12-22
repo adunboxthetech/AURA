@@ -597,8 +597,9 @@ export const SourcesPanel = memo(function SourcesPanel({
                       </div>
                       {isReady && (source.extraction_summary.ocr_pages ?? 0) > 0 && (
                         <div className="text-[10px] text-[#8F5B12] dark:text-[#E2A44D]/80 tabular-nums">
-                          {source.extraction_summary.embedded_pages ?? 0} embedded ·{' '}
-                          {source.extraction_summary.ocr_pages} OCR
+                          {indexedPages > 0 && source.total_pages && indexedPages < source.total_pages
+                            ? `${indexedPages} of ${source.total_pages} pages had readable text`
+                            : 'Text recognition complete'}
                         </div>
                       )}
                       {!isReady && isInProgress && indexedPages > 0 && (

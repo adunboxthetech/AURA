@@ -135,7 +135,7 @@ export function WorkspacePage() {
   const [privacyDismissed, setPrivacyDismissed] = useState(false);
   const [startupError, setStartupError] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [uploadDraft, setUploadDraft] = useState<{ file: File; docType: DocType; range?: boolean; previewId?: string; sourceId?: string }>();
+  const [uploadDraft, setUploadDraft] = useState<{ file: File; docType: DocType; range?: boolean; startPage?: number; previewId?: string; sourceId?: string }>();
   const [webAvailable, setWebAvailable] = useState(false);
   const [loadingSources, setLoadingSources] = useState(true);
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
@@ -169,6 +169,11 @@ export function WorkspacePage() {
   const viewerSources = [...localPreviews, ...sources.filter(s => s.workspace_id === activeWorkspaceId)];
   const [viewerSourceId, setViewerSourceId] = useState<string | null>(null);
   const [viewerPage, setViewerPage] = useState<number>(1);
+  // Session-only positions. Explicit citation navigation always overrides them.
+  const readingPositions = useRef(new Map<string, number>());
+  useEffect(() => {
+    if (viewerSourceId) readingPositions.current.set(viewerSourceId, viewerPage);
+  }, [viewerSourceId, viewerPage]);
   const [activeCitation, setActiveCitation] = useState<ActiveCitationTarget | null>(
     null,
   );
@@ -272,6 +277,7 @@ export function WorkspacePage() {
   /* Load workspace sources and conversations when active workspace changes */
   useEffect(() => {
     workspaceGeneration.current++;
+    readingPositions.current.clear();
     setPreviews([]);
     setUploadDraft(undefined);
     setLoadingSources(true);
@@ -564,6 +570,7 @@ export function WorkspacePage() {
       if (user) await pending(user.id, undefined, true).catch(() => {});
       setUploadError('');
       clearPdfCache();
+      readingPositions.current.clear();
       setMessages([]);
       if (activeWorkspaceId !== demoWorkspace?.id) setSources([]);
       setUser(null);
@@ -649,9 +656,10 @@ export function WorkspacePage() {
 
   const previewOnly = (file: File, docType: DocType) => {
     if (!activeWorkspaceId) return;
-    if (uploadDraft?.file === file && uploadDraft.sourceId) {
+    const returningTo = uploadDraft?.file === file && (uploadDraft.sourceId ?? uploadDraft.previewId);
+    if (returningTo) {
       handleCloseUploadModal();
-      if (viewerSourceId !== uploadDraft.sourceId) handleOpenSourceInViewer(uploadDraft.sourceId);
+      if (viewerSourceId !== returningTo) handleOpenSourceInViewer(returningTo);
       else setMobilePane('pdf');
       return;
     }
@@ -674,14 +682,15 @@ export function WorkspacePage() {
     const generation = workspaceGeneration.current;
     const local = localPreviews.find(p => p.id === id);
     const source = sources.find(s => s.id === id);
-    if (local) setUploadDraft({ file: local.file, docType: local.docType, range: true, previewId: id });
+    const startPage = viewerSourceId === id ? viewerPage : readingPositions.current.get(id) ?? 1;
+    if (local) setUploadDraft({ file: local.file, docType: local.docType, range: true, previewId: id, startPage });
     else if (source && activeWorkspaceId) {
       try {
         const doc = await loadCachedPdfDocument(apiClient, activeWorkspaceId, id);
         const bytes = await doc.getData();
         if (workspaceGeneration.current !== generation) return;
         setUploadDraft({ file: new File([new Uint8Array(bytes)], source.filename, { type: 'application/pdf' }),
-          docType: source.doc_type, range: true, sourceId: id });
+          docType: source.doc_type, range: true, sourceId: id, startPage });
       } catch {
         if (workspaceGeneration.current !== generation) return;
         setUploadError('Could not reopen the original. Choose the PDF from your device.');
@@ -830,6 +839,7 @@ export function WorkspacePage() {
       await apiClient.deleteSource(activeWorkspaceId, sourceId);
       if (workspaceGeneration.current !== generation) return;
       sourceChanged();
+      readingPositions.current.delete(sourceId);
       invalidateCachedPdfDocument(activeWorkspaceId, sourceId);
       setSources((prev) => {
         const next = prev.map((s) =>
@@ -879,7 +889,7 @@ export function WorkspacePage() {
   );
   const handleOpenSourceInViewer = useCallback((sourceId: string) => {
     setViewerSourceId(sourceId);
-    setViewerPage(1);
+    setViewerPage(readingPositions.current.get(sourceId) ?? 1);
     setActiveCitation(null);
     setMobilePane('pdf');
   }, []);
@@ -890,7 +900,7 @@ export function WorkspacePage() {
   }, []);
   const handleViewerSelectSource = useCallback((id: string) => {
     setViewerSourceId(id);
-    setViewerPage(1);
+    setViewerPage(readingPositions.current.get(id) ?? 1);
     setActiveCitation(null);
   }, []);
   const handleViewerPageChange = useCallback((page: number) => {
@@ -1422,11 +1432,13 @@ export function WorkspacePage() {
             loading={loadingSources}
             onChoosePages={choosePages}
             onClosePreview={id => {
+              readingPositions.current.delete(id);
               invalidateCachedPdfDocument(activeWorkspaceId, id);
               setPreviews(prev => prev.filter(p => p.id !== id));
               if (viewerSourceId === id) {
-                setViewerSourceId(localPreviews.find(p => p.id !== id)?.id ?? sources[0]?.id ?? null);
-                setViewerPage(1);
+                const fallback = localPreviews.find(p => p.id !== id)?.id ?? sources[0]?.id;
+                setViewerSourceId(fallback ?? null);
+                setViewerPage(fallback ? readingPositions.current.get(fallback) ?? 1 : 1);
                 setActiveCitation(null);
               }
             }}

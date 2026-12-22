@@ -84,3 +84,20 @@ test('a sparse cover does not delay a digital paper for a full text pass', async
   assert.equal(scan.sampledPages, 12);
   assert.equal(scan.exceedsOcrLimit, false);
 });
+
+test('failed PDF.js reads can be retried and reopening a long PDF reuses its successful inspection', async () => {
+  const doc = documentWithPages(152, n => n % 6 === 1 ? '' : 'This is a sufficiently detailed paragraph of searchable material.');
+  const original = doc.getPage.bind(doc);
+  let calls = 0;
+  doc.getPage = async n => {
+    if (++calls === 1) throw new Error('interrupted');
+    return original(n);
+  };
+  await assert.rejects(inspectPdfScanEstimate(doc), /interrupted/);
+  const result = await inspectPdfScanEstimate(doc);
+  assert.equal(result.sampledPages, 152);
+  const before = calls;
+  assert.deepEqual(await inspectPdfScanEstimate(doc), result);
+  assert.equal(calls, before);
+  await assert.rejects(inspectPdfScanEstimate(doc, AbortSignal.abort()), { name: 'AbortError' });
+});

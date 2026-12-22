@@ -42,7 +42,7 @@ export function DeviceFind({
     [asked, search, query, indexed]);
   const action = onChoosePages ?? onOpenChat;
   const shortcut = action && (
-    <button type="button" className="lg:hidden shrink-0 text-amber-800 dark:text-amber-300 font-semibold py-2"
+    <button type="button" className={`${onChoosePages ? '' : 'lg:hidden'} shrink-0 text-amber-800 dark:text-amber-300 font-semibold py-2`}
       onClick={action}>
       {onChoosePages ? 'Choose pages' : 'Open chat'}
     </button>
@@ -50,7 +50,7 @@ export function DeviceFind({
   if (done && !indexed) {
     return <div className="flex items-center justify-between gap-2 px-4 py-2 text-xs border-b border-current/10 text-zinc-600 dark:text-zinc-300"
       data-testid="device-find" data-indexed="0" data-done="true">
-      <span>{scanned ? 'No local text to search' : 'Local text unavailable'}{sync && ' · ' + sync}</span>
+      <span>{scanned ? 'Scanned PDF' : 'Local text unavailable'}{sync && ' · ' + sync}</span>
       {shortcut}
     </div>;
   }
