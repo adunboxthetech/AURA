@@ -205,6 +205,80 @@ test('AuthModal shows Welcome to AURA, equal mode toggle above inputs, and no pr
   );
   assert.match(offlineHtml, /OFFLINE_DEMO_MODE/);
   assert.match(offlineHtml, /Do not enter a real password/);
+  assert.doesNotMatch(offlineHtml, /Continue with Google/);
+});
+
+test('AuthModal shows Continue with Google in both modes only when enabled and live', () => {
+  for (const mode of ['signin', 'signup'] as const) {
+    const html = renderToStaticMarkup(
+      createElement(AuthModal, {
+        isOpen: true,
+        mode,
+        onModeChange: noop,
+        isOfflineDemo: false,
+        googleSignInEnabled: true,
+        onClose: noop,
+        onSubmit: async () => ({ ok: true }),
+        onGoogleSignIn: async () => ({ ok: true, redirecting: true }),
+      }),
+    );
+    assert.match(html, /Continue with Google/);
+    const googlePos = html.indexOf('Continue with Google');
+    const emailPos = html.indexOf('aura-auth-email');
+    assert.ok(googlePos > -1 && emailPos > googlePos, `Google button must appear above email field in ${mode}`);
+  }
+
+  const disabledHtml = renderToStaticMarkup(
+    createElement(AuthModal, {
+      isOpen: true,
+      mode: 'signin',
+      onModeChange: noop,
+      isOfflineDemo: false,
+      googleSignInEnabled: false,
+      onClose: noop,
+      onSubmit: async () => ({ ok: true }),
+    }),
+  );
+  assert.doesNotMatch(disabledHtml, /Continue with Google/);
+
+  const offlineEnabledFlagHtml = renderToStaticMarkup(
+    createElement(AuthModal, {
+      isOpen: true,
+      mode: 'signin',
+      onModeChange: noop,
+      isOfflineDemo: true,
+      googleSignInEnabled: true,
+      onClose: noop,
+      onSubmit: async () => ({ ok: true }),
+      onGoogleSignIn: async () => ({ ok: true, redirecting: true }),
+    }),
+  );
+  assert.doesNotMatch(offlineEnabledFlagHtml, /Continue with Google/);
+});
+
+test('SpacesHome renders dismissible oauthNotice without hiding guest or demo controls', () => {
+  const html = renderToStaticMarkup(
+    createElement(SpacesHome, {
+      auth: { status: 'guest' },
+      demo: { status: 'ready', workspace: DEMO_WS },
+      user: null,
+      demoWorkspace: DEMO_WS,
+      ownedWorkspaces: [],
+      oauthNotice: {
+        kind: 'cancelled',
+        message: 'Google sign-in was cancelled. You can try again or use your email and password.',
+      },
+      onOpenSpace: noop,
+      onCreateSpace: asyncNoop,
+      onDeleteSpace: asyncNoop,
+      onRequestAuthForSpace: noop,
+      onOpenAuthModal: noop,
+      onDismissOAuthNotice: noop,
+    }),
+  );
+  assert.match(html, /Google sign-in was cancelled/);
+  assert.match(html, /Dismiss sign-in notice/);
+  assert.match(html, /CS701 Demo/);
 });
 
 test('visible UI files contain no provider names, token jargon, or env keys in account copy', () => {
@@ -225,5 +299,6 @@ test('visible UI files contain no provider names, token jargon, or env keys in a
     assert.doesNotMatch(content, /JWKS/i, `${rel} must not mention JWKS`);
     assert.doesNotMatch(content, /bearer token/i, `${rel} must not mention bearer token`);
     assert.doesNotMatch(content, /VITE_NEON_AUTH_URL/, `${rel} must not expose VITE_NEON_AUTH_URL`);
+    assert.doesNotMatch(content, /VITE_GOOGLE_SIGN_IN/, `${rel} must not expose VITE_GOOGLE_SIGN_IN`);
   }
 });

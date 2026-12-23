@@ -18,6 +18,7 @@ import type {
   AuthUiState,
   CreateSpaceErrorState,
   DemoUiState,
+  OAuthNoticeState,
   PendingSpaceIntent,
 } from '../utils/authCoordinator';
 import { detectSubjectArtwork } from '../utils/subjectArtwork';
@@ -34,6 +35,7 @@ interface SpacesHomeProps {
   demoWorkspace: Workspace | null;
   ownedWorkspaces: Workspace[];
   createError?: CreateSpaceErrorState | null;
+  oauthNotice?: OAuthNoticeState | null;
   onOpenSpace: (workspace: Workspace) => void;
   onPrefetchSpace?: (workspace: Workspace) => void;
   onCreateSpace: (name: string, kind?: 'new_space' | 'template') => Promise<unknown>;
@@ -46,6 +48,7 @@ interface SpacesHomeProps {
   onRetryDemo?: () => void;
   onReconcileCreateError?: () => void;
   onDismissCreateError?: () => void;
+  onDismissOAuthNotice?: () => void;
 }
 
 type HomeFilter = 'all' | 'personal' | 'demo';
@@ -85,6 +88,7 @@ export const SpacesHome = memo(function SpacesHome({
   demoWorkspace,
   ownedWorkspaces,
   createError: externalCreateError,
+  oauthNotice,
   onOpenSpace,
   onPrefetchSpace,
   onCreateSpace,
@@ -97,6 +101,7 @@ export const SpacesHome = memo(function SpacesHome({
   onRetryDemo,
   onReconcileCreateError,
   onDismissCreateError,
+  onDismissOAuthNotice,
 }: SpacesHomeProps) {
   const [filter, setFilter] = useState<HomeFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -292,8 +297,44 @@ export const SpacesHome = memo(function SpacesHome({
         </section>
 
         {/* Scoped account / create recovery alerts */}
-        {(isAuthUnavailable || isVerificationRequired || externalCreateError) && (
+        {(isAuthUnavailable || isVerificationRequired || oauthNotice || externalCreateError) && (
           <section className="space-y-2.5">
+            {oauthNotice && (
+              <div className="relative">
+                <Squircle
+                  radius={16}
+                  surface="card"
+                  role="alert"
+                  className="px-4 py-3 bg-white dark:bg-[#09090B] flex flex-wrap items-center justify-between gap-3 text-xs text-[#3F3F46] dark:text-[#D4D4D8]"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <AlertCircle className="w-4 h-4 text-[#A66A14] dark:text-[#E2A44D] shrink-0" aria-hidden="true" />
+                    <span>{oauthNotice.message}</span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onOpenAuthModal('signin', 'header')}
+                      onPointerEnter={onPreloadAuthModal}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity"
+                    >
+                      Sign in
+                    </button>
+                    {onDismissOAuthNotice && (
+                      <button
+                        type="button"
+                        onClick={onDismissOAuthNotice}
+                        aria-label="Dismiss sign-in notice"
+                        className="p-1 rounded-lg text-[#71717A] hover:text-[#141518] dark:hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </Squircle>
+              </div>
+            )}
+
             {isAuthUnavailable && (
               <div className="relative">
                 <Squircle

@@ -1,6 +1,14 @@
 import { RESERVED_DEMO_OWNER_ID } from './constants';
 import { persist, reusable, type Job, type Plan } from './resume';
 import { markAuthTiming } from '../utils/authTiming';
+import {
+  createLazyGoogleAuthDriver,
+  extractSdkHttpError,
+  getTrustedOAuthCallbacks,
+  stripOAuthCallbackParams,
+  type GoogleAuthDriver,
+  type NormalizedSdkHttpError,
+} from '../utils/googleAuth';
 import { MAX_UPLOAD_PARTS, partConcurrency, partCount, transportBody } from './uploadTransport';
 import type {
   ApiErrorBody,
@@ -94,8 +102,22 @@ export type SpacesLoadResult =
 
 export type AuthIntent =
   | { kind: 'restore' }
+  | { kind: 'google_callback' }
   | { kind: 'signin'; email: string; password: string }
   | { kind: 'signup'; email: string; password: string };
+
+export type GoogleSignInStartResult =
+  | { ok: true }
+  | {
+      ok: false;
+      error?: {
+        code: string;
+        message: string;
+        retryable: boolean;
+        retryAfterSeconds?: number;
+      };
+      superseded?: boolean;
+    };
 
 export interface AuthenticateOptions {
   signal?: AbortSignal;
@@ -122,6 +144,8 @@ export type AuthAttemptResult =
       /** Already-dispatched workspace list promise, settled into SpacesLoadResult immediately. */
       spaces: Promise<SpacesLoadResult>;
       attemptId: number;
+      /** False when an opaque Google callback could not verify a bound user subject. */
+      allowDraftResume?: boolean;
     };
 
 export interface GetWorkspaceOptions {
@@ -140,6 +164,10 @@ export interface AuraApiClient {
 
   /* Unified parallel auth + spaces operation */
   authenticate(intent: AuthIntent, options?: AuthenticateOptions): Promise<AuthAttemptResult>;
+
+  /* Optional Google OAuth (lazy SDK, opt-in via VITE_GOOGLE_SIGN_IN=true) */
+  isGoogleSignInEnabled(): boolean;
+  startGoogleSignIn(options?: { signal?: AbortSignal }): Promise<GoogleSignInStartResult>;
 
   /* Account client boundary (retained for direct callers / tests) */
   signInWithEmail(email: string, password: string): Promise<AuthSessionResponse>;
@@ -424,6 +452,7 @@ export class HttpAuraApiClient implements AuraApiClient {
   private readonly baseUrl: string;
   private readonly neonUrl?: string;
   private readonly authTimeoutMs: number;
+  private readonly googleAuth: GoogleAuthDriver;
   private demoWorkspaceId: string | null = null;
   private accessToken: string | null = null;
   private authGeneration = 0;
@@ -440,11 +469,203 @@ export class HttpAuraApiClient implements AuraApiClient {
   constructor(
     baseUrl: string,
     neonUrl = import.meta.env?.VITE_NEON_AUTH_URL as string | undefined,
-    options?: { authTimeoutMs?: number },
+    options?: { authTimeoutMs?: number; googleAuth?: GoogleAuthDriver },
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.neonUrl = neonUrl?.trim().replace(/\/+$/, '');
     this.authTimeoutMs = options?.authTimeoutMs ?? AUTH_FETCH_TIMEOUT_MS;
+    this.googleAuth = options?.googleAuth ?? createLazyGoogleAuthDriver(this.neonUrl);
+  }
+
+  isGoogleSignInEnabled(): boolean {
+    return this.googleAuth.enabled;
+  }
+
+  private mapGoogleStartHttpError(
+    httpErr: NormalizedSdkHttpError,
+  ): Extract<GoogleSignInStartResult, { ok: false }> {
+    if (httpErr.status === 403 && httpErr.code === 'INVALID_ORIGIN') {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_ORIGIN',
+          message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
+          retryable: false,
+        },
+      };
+    }
+    if (httpErr.status === 429) {
+      return {
+        ok: false,
+        error: {
+          code: 'AUTH_RATE_LIMITED',
+          message: 'Too many attempts. Please wait a moment and try again.',
+          retryable: true,
+        },
+      };
+    }
+    return {
+      ok: false,
+      error: {
+        code: 'AUTH_UNAVAILABLE',
+        message: 'Could not start Google sign-in. Please try again or use your email and password.',
+        retryable: true,
+      },
+    };
+  }
+
+  private mapGoogleCallbackHttpError(
+    httpErr: NormalizedSdkHttpError,
+  ): Extract<AuthAttemptResult, { status: 'error' }> {
+    const { status, code } = httpErr;
+    if (status === 403 && code === 'INVALID_ORIGIN') {
+      return {
+        status: 'error',
+        code: 'INVALID_ORIGIN',
+        message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
+        retryable: false,
+        httpStatus: 403,
+      };
+    }
+    if (status === 429) {
+      return {
+        status: 'error',
+        code: 'AUTH_RATE_LIMITED',
+        message: 'Too many requests right now. Please wait a moment and try again.',
+        retryable: true,
+        httpStatus: 429,
+      };
+    }
+    if (status !== undefined && status >= 500) {
+      return {
+        status: 'error',
+        code: 'AUTH_UNAVAILABLE',
+        message: 'The account service is temporarily unavailable. Please try again.',
+        retryable: true,
+        httpStatus: status,
+      };
+    }
+    return {
+      status: 'error',
+      code: 'OAUTH_CALLBACK_INVALID',
+      message: 'Your Google sign-in attempt expired or was already used. Please try again.',
+      retryable: true,
+      httpStatus: status,
+    };
+  }
+
+  async startGoogleSignIn(options?: {
+    signal?: AbortSignal;
+  }): Promise<GoogleSignInStartResult> {
+    if (!this.googleAuth.enabled) {
+      return {
+        ok: false,
+        error: {
+          code: 'GOOGLE_SIGN_IN_DISABLED',
+          message: 'Google sign-in is not available right now.',
+          retryable: false,
+        },
+      };
+    }
+
+    const origin = this.googleAuth.getOrigin();
+    let callbacks: { callbackURL: string; errorCallbackURL: string };
+    try {
+      if (!origin) throw new Error('Missing origin');
+      callbacks = getTrustedOAuthCallbacks(origin);
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_ORIGIN',
+          message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
+          retryable: false,
+        },
+      };
+    }
+
+    const timeout = AbortSignal.timeout(this.authTimeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    this.setAccessToken(null);
+    const attemptGen = this.authGeneration;
+    markAuthTiming('aura:auth:provider_start');
+
+    try {
+      const sdk = await raceWithSignal(this.googleAuth.loadClient(), signal);
+      if (attemptGen !== this.authGeneration || signal?.aborted) {
+        return { ok: false, superseded: true };
+      }
+
+      const result = await raceWithSignal(
+        sdk.signIn.social({
+          provider: 'google',
+          disableRedirect: true,
+          fetchOptions: { signal },
+          callbackURL: callbacks.callbackURL,
+          errorCallbackURL: callbacks.errorCallbackURL,
+        }),
+        signal,
+      );
+      if (attemptGen !== this.authGeneration || signal?.aborted) {
+        return { ok: false, superseded: true };
+      }
+
+      if (result?.error) {
+        return this.mapGoogleStartHttpError(
+          extractSdkHttpError(result.error) ?? {
+            status: result.error.status,
+            code: result.error.code,
+          },
+        );
+      }
+
+      const url = result?.data?.url;
+      const destination = url && URL.canParse(url) ? new URL(url) : null;
+      if (
+        destination?.protocol !== 'https:' ||
+        destination.host !== 'accounts.google.com' ||
+        destination.username ||
+        destination.password
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'AUTH_UNAVAILABLE',
+            message: 'Could not start Google sign-in. Please try again or use your email and password.',
+            retryable: true,
+          },
+        };
+      }
+
+      window.location.assign(destination.href);
+      return { ok: true };
+    } catch (err) {
+      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
+        return { ok: false, superseded: true };
+      }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return {
+          ok: false,
+          error: {
+            code: 'AUTH_TIMEOUT',
+            message: 'Google sign-in timed out. Check your connection and try again.',
+            retryable: true,
+          },
+        };
+      }
+      const httpErr = extractSdkHttpError(err);
+      if (httpErr) {
+        return this.mapGoogleStartHttpError(httpErr);
+      }
+      return {
+        ok: false,
+        error: {
+          code: 'AUTH_NETWORK_ERROR',
+          message: 'Could not reach the account service. Check your connection and try again.',
+          retryable: true,
+        },
+      };
+    }
   }
 
   setAccessToken(token: string | null): void {
@@ -986,12 +1207,170 @@ export class HttpAuraApiClient implements AuraApiClient {
     markAuthTiming('aura:auth:start');
 
     const isRestore = intent.kind === 'restore';
+    const isGoogleCallback = intent.kind === 'google_callback';
     const isSignup = intent.kind === 'signup';
     let attemptGen = this.authGeneration;
     let credentialsAccepted = false;
+    let allowDraftResume = true;
     let token: string | null = null;
 
-    if (isRestore) {
+    if (isGoogleCallback) {
+      if (!this.googleAuth.enabled) {
+        return {
+          status: 'error',
+          code: 'GOOGLE_SIGN_IN_DISABLED',
+          message: 'Google sign-in is not available right now.',
+          retryable: false,
+        };
+      }
+
+      this.setAccessToken(null);
+      attemptGen = this.authGeneration;
+      markAuthTiming('aura:auth:provider_start');
+
+      const timeout = AbortSignal.timeout(this.authTimeoutMs);
+      const callbackSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      let callbackAborted = false;
+      try {
+        const sdk = await raceWithSignal(this.googleAuth.loadClient(), callbackSignal);
+        if (attemptGen !== this.authGeneration || signal?.aborted) {
+          callbackAborted = true;
+          return {
+            status: 'error',
+            code: 'SUPERSEDED',
+            message: 'Account check was replaced by a newer action.',
+            retryable: false,
+            superseded: true,
+          };
+        }
+
+        const sdkRes = await raceWithSignal(
+          sdk.getSession({
+            fetchOptions: {
+              cache: 'no-store',
+              credentials: 'include',
+              signal: callbackSignal,
+            },
+          }),
+          callbackSignal,
+        );
+        if (attemptGen !== this.authGeneration || signal?.aborted) {
+          callbackAborted = true;
+          return {
+            status: 'error',
+            code: 'SUPERSEDED',
+            message: 'Account check was replaced by a newer action.',
+            retryable: false,
+            superseded: true,
+          };
+        }
+
+        if (sdkRes?.error) {
+          return this.mapGoogleCallbackHttpError(
+            extractSdkHttpError(sdkRes.error) ?? {
+              status: sdkRes.error.status,
+              code: sdkRes.error.code,
+            },
+          );
+        }
+
+        const sdkToken = sdkRes?.data?.session?.token;
+        if (isJwt(sdkToken)) {
+          token = sdkToken;
+        } else if (sdkRes?.data?.session) {
+          const rawCallbackUserId = sdkRes.data.user?.id;
+          const callbackUserId =
+            typeof rawCallbackUserId === 'string' && rawCallbackUserId.trim().length > 0
+              ? rawCallbackUserId.trim()
+              : null;
+          if (callbackUserId === RESERVED_DEMO_OWNER_ID) {
+            return {
+              status: 'error',
+              code: 'INVALID_AUTH_SUBJECT',
+              message: 'This account cannot be used with AURA.',
+              retryable: false,
+            };
+          }
+          const exchange = await raceWithSignal(
+            this.acquireJwtFromCookie(callbackSignal),
+            callbackSignal,
+          );
+          if (attemptGen !== this.authGeneration || signal?.aborted) {
+            callbackAborted = true;
+            return {
+              status: 'error',
+              code: 'SUPERSEDED',
+              message: 'Account check was replaced by a newer action.',
+              retryable: false,
+              superseded: true,
+            };
+          }
+          if (exchange.status === 'error') {
+            return exchange;
+          }
+          if (exchange.status === 'unauthenticated') {
+            return {
+              status: 'error',
+              code: 'SESSION_UNAVAILABLE',
+              message: 'We couldn’t finish Google sign-in. Check that cookies are allowed and try again.',
+              retryable: true,
+            };
+          }
+          if (callbackUserId && extractJwtSub(exchange.token) !== callbackUserId) {
+            return {
+              status: 'error',
+              code: 'ACCOUNT_CHANGED',
+              message: 'Your session changed in another tab. Please try signing in again.',
+              retryable: false,
+            };
+          }
+          if (!callbackUserId) {
+            allowDraftResume = false;
+          }
+          token = exchange.token;
+        } else {
+          return {
+            status: 'error',
+            code: 'SESSION_UNAVAILABLE',
+            message: 'We couldn’t finish Google sign-in. Check that cookies are allowed and try again.',
+            retryable: true,
+          };
+        }
+      } catch (err) {
+        if (signal?.aborted) {
+          callbackAborted = true;
+          return {
+            status: 'error',
+            code: 'ABORTED',
+            message: 'Account check was cancelled.',
+            retryable: false,
+            superseded: true,
+          };
+        }
+        if (timeout.aborted || isTimeoutError(err)) {
+          return {
+            status: 'error',
+            code: 'AUTH_TIMEOUT',
+            message: 'Checking your account timed out. Please try again.',
+            retryable: true,
+          };
+        }
+        const httpErr = extractSdkHttpError(err);
+        if (httpErr) {
+          return this.mapGoogleCallbackHttpError(httpErr);
+        }
+        return {
+          status: 'error',
+          code: 'AUTH_NETWORK_ERROR',
+          message: 'Could not reach the account service. Check your connection and try again.',
+          retryable: true,
+        };
+      } finally {
+        if (!callbackAborted) {
+          stripOAuthCallbackParams();
+        }
+      }
+    } else if (isRestore) {
       if (this.accessToken) {
         token = this.accessToken;
       } else {
@@ -1285,6 +1664,7 @@ export class HttpAuraApiClient implements AuraApiClient {
         session,
         spaces,
         attemptId,
+        ...(allowDraftResume ? {} : { allowDraftResume: false }),
       };
     } catch (err) {
       markAuthTiming('aura:auth:session_end');
@@ -1335,6 +1715,15 @@ export class HttpAuraApiClient implements AuraApiClient {
         if (err.status === 401) {
           if (attemptGen === this.authGeneration) this.setAccessToken(null);
           if (isRestore) return { status: 'guest' };
+          if (isGoogleCallback) {
+            return {
+              status: 'error',
+              code: 'SESSION_INVALID',
+              message: 'We couldn’t finish Google sign-in. Please try again.',
+              retryable: true,
+              httpStatus: 401,
+            };
+          }
           return {
             status: 'error',
             code: 'SESSION_INVALID',

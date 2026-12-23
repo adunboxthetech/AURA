@@ -36,6 +36,7 @@ import {
   type AuthIntent,
   type AuthenticateOptions,
   type GetWorkspaceOptions,
+  type GoogleSignInStartResult,
   type SpacesLoadResult,
   type UploadSourceOptions,
 } from './client';
@@ -415,6 +416,21 @@ export class OfflineDemoApiClient implements AuraApiClient {
     return { user: { ...this.authUser } };
   }
 
+  isGoogleSignInEnabled(): boolean {
+    return false;
+  }
+
+  async startGoogleSignIn(): Promise<GoogleSignInStartResult> {
+    return {
+      ok: false,
+      error: {
+        code: 'GOOGLE_SIGN_IN_DISABLED',
+        message: 'Google sign-in is disabled in offline demo mode.',
+        retryable: false,
+      },
+    };
+  }
+
   async authenticate(
     intent: AuthIntent,
     options?: AuthenticateOptions,
@@ -427,6 +443,14 @@ export class OfflineDemoApiClient implements AuraApiClient {
         message: 'Account check was cancelled.',
         retryable: false,
         superseded: true,
+      };
+    }
+    if (intent.kind === 'google_callback') {
+      return {
+        status: 'error',
+        code: 'GOOGLE_SIGN_IN_DISABLED',
+        message: 'Google sign-in is disabled in offline demo mode.',
+        retryable: false,
       };
     }
     if (intent.kind === 'restore') {
