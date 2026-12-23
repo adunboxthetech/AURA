@@ -11,6 +11,7 @@
 export const PENDING_GOOGLE_OAUTH_KEY = 'aura:oauth_pending';
 export const PENDING_GOOGLE_OAUTH_TTL_MS = 10 * 60 * 1000;
 const MAX_CLOCK_SKEW_MS = 60 * 1000;
+export const NEON_SOCIAL_INIT_PATH_SUFFIX = '/sign-in/social/init';
 
 export const OAUTH_CALLBACK_PARAMS = [
   'neon_auth_session_verifier',
@@ -161,6 +162,75 @@ export function getTrustedOAuthCallbacks(origin: string): {
     callbackURL: rootUrl,
     errorCallbackURL: rootUrl,
   };
+}
+
+/**
+ * Validates the redirect destination returned by Neon Auth's social sign-in
+ * initiation endpoint. Permits only:
+ * 1. HTTPS URLs on `https://accounts.google.com` (direct Google OAuth hop), or
+ * 2. HTTPS URLs on the exact configured Neon Auth origin and exact
+ *    `<auth-base-path>/sign-in/social/init` path (managed two-hop flow).
+ *
+ * Rejects relative URLs, protocol-relative URLs, non-HTTPS schemes, userinfo
+ * (including empty `:@`), backslashes, arbitrary origins, mismatched ports,
+ * dot-segments, encoded slashes, and unrelated paths.
+ */
+export function resolveGoogleOAuthRedirectUrl(
+  rawUrl: string | undefined | null,
+  neonAuthUrl?: string | null,
+): URL | null {
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl !== rawUrl.trim()) {
+    return null;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(rawUrl)) {
+    return null;
+  }
+  const structureMatch = /^https:\/\/([^/?#\\]+)([^?#]*)/i.exec(rawUrl);
+  if (!structureMatch || structureMatch[1].includes('@')) {
+    return null;
+  }
+  const rawPath = structureMatch[2];
+  if (rawPath && !rawPath.startsWith('/')) {
+    return null;
+  }
+  if (!URL.canParse(rawUrl)) {
+    return null;
+  }
+
+  const destination = new URL(rawUrl);
+  if (destination.protocol !== 'https:' || destination.username || destination.password) {
+    return null;
+  }
+
+  if (destination.origin === 'https://accounts.google.com') {
+    return destination;
+  }
+
+  const trimmedNeon = neonAuthUrl?.trim().replace(/\/+$/, '');
+  if (!trimmedNeon || !URL.canParse(trimmedNeon)) {
+    return null;
+  }
+  const neonBase = new URL(trimmedNeon);
+  if (
+    neonBase.protocol !== 'https:' ||
+    neonBase.username ||
+    neonBase.password ||
+    neonBase.search ||
+    neonBase.hash
+  ) {
+    return null;
+  }
+  if (destination.origin !== neonBase.origin) {
+    return null;
+  }
+
+  const basePath = neonBase.pathname.replace(/\/+$/, '');
+  const expectedPath = `${basePath}${NEON_SOCIAL_INIT_PATH_SUFFIX}`;
+  if (rawPath !== expectedPath || destination.pathname !== expectedPath) {
+    return null;
+  }
+
+  return destination;
 }
 
 function sanitizeIntent(raw: unknown): PendingGoogleSpaceIntent | null {

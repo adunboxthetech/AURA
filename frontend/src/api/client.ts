@@ -5,6 +5,7 @@ import {
   createLazyGoogleAuthDriver,
   extractSdkHttpError,
   getTrustedOAuthCallbacks,
+  resolveGoogleOAuthRedirectUrl,
   stripOAuthCallbackParams,
   type GoogleAuthDriver,
   type NormalizedSdkHttpError,
@@ -619,14 +620,8 @@ export class HttpAuraApiClient implements AuraApiClient {
         );
       }
 
-      const url = result?.data?.url;
-      const destination = url && URL.canParse(url) ? new URL(url) : null;
-      if (
-        destination?.protocol !== 'https:' ||
-        destination.host !== 'accounts.google.com' ||
-        destination.username ||
-        destination.password
-      ) {
+      const destination = resolveGoogleOAuthRedirectUrl(result?.data?.url, this.neonUrl);
+      if (!destination) {
         return {
           ok: false,
           error: {
