@@ -8,6 +8,10 @@ import {
 } from '../api/client';
 import type { Workspace } from '../types/contracts';
 import { AuthCoordinator } from './authCoordinator';
+import {
+  PENDING_GOOGLE_OAUTH_KEY,
+  savePendingGoogleOAuth,
+} from './googleAuth';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -47,6 +51,15 @@ function createFakeClient(overrides: Partial<AuraApiClient> = {}): AuraApiClient
     getWorkspace: async (id: string) => makeWs(id, 'Demo', true),
     getAuthSession: async () => null,
     authenticate: async () => ({ status: 'guest' }),
+    isGoogleSignInEnabled: () => false,
+    startGoogleSignIn: async () => ({
+      ok: false,
+      error: {
+        code: 'GOOGLE_SIGN_IN_DISABLED',
+        message: 'Google sign-in is not available right now.',
+        retryable: false,
+      },
+    }),
     signInWithEmail: noop,
     signUpWithEmail: noop,
     signOut: async () => {},
@@ -495,4 +508,313 @@ test('sign-out discards an outstanding list and a pending create intent', async 
   assert.equal(coord.getSnapshot().auth.status, 'guest');
   assert.equal(coord.getSnapshot().pendingIntent, null);
   assert.equal(opens, 0);
+});
+
+function withFakeBrowser(url: string) {
+  const store = new Map<string, string>();
+  const historyCalls: string[] = [];
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const fakeWindow = {
+    location: { href: url, search: new URL(url).search, origin: new URL(url).origin },
+    history: {
+      state: null,
+      replaceState: (_state: unknown, _unused: string, nextUrl?: string | URL | null) => {
+        if (nextUrl) {
+          const next = String(nextUrl);
+          historyCalls.push(next);
+          fakeWindow.location.href = next;
+          fakeWindow.location.search = new URL(next).search;
+        }
+      },
+    },
+    sessionStorage: {
+      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    },
+  };
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  return {
+    store,
+    historyCalls,
+    fakeWindow,
+    restore: () => {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    },
+  };
+}
+
+test('Google sign-in saves tab-local intent, blocks duplicate/competing submits, and clears intent on failure', async () => {
+  const env = withFakeBrowser('https://app.example.test/');
+  try {
+    const startGate = deferred<{ ok: true } | { ok: false; error?: { code: string; message: string; retryable: boolean } }>();
+    let googleCalls = 0;
+    let emailCalls = 0;
+
+    const client = createFakeClient({
+      isGoogleSignInEnabled: () => true,
+      startGoogleSignIn: () => {
+        googleCalls += 1;
+        return startGate.promise;
+      },
+      authenticate: async (intent) => {
+        if (intent.kind === 'signin') emailCalls += 1;
+        return { status: 'guest' };
+      },
+    });
+
+    const coord = new AuthCoordinator(client);
+    coord.openAuthModal('signup', 'space_intent', { kind: 'new_space', name: 'Linear Algebra' });
+
+    const first = coord.startGoogleSignIn();
+    const duplicate = await coord.startGoogleSignIn();
+    const competingEmail = await coord.submitCredentials('signin', 'a@b.edu', 'password123');
+
+    assert.equal(googleCalls, 1);
+    assert.equal(emailCalls, 0);
+    assert.equal(duplicate.ok, false);
+    assert.equal(competingEmail.ok, false);
+
+    const saved = JSON.parse(env.store.get(PENDING_GOOGLE_OAUTH_KEY) ?? '{}') as {
+      provider?: string;
+      intent?: { kind: string; name: string };
+    };
+    assert.equal(saved.provider, 'google');
+    assert.deepEqual(saved.intent, { kind: 'new_space', name: 'Linear Algebra' });
+
+    startGate.resolve({
+      ok: false,
+      error: { code: 'AUTH_UNAVAILABLE', message: 'Unavailable.', retryable: true },
+    });
+    const res = await first;
+    assert.equal(res.ok, false);
+    assert.equal(env.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
+  } finally {
+    env.restore();
+  }
+});
+
+test('Google verifier callback consumes pending intent once and runs independently of delayed demo', async () => {
+  const env = withFakeBrowser('https://app.example.test/?neon_auth_session_verifier=v-secret');
+  try {
+    savePendingGoogleOAuth({ kind: 'new_space', name: 'Compilers' }, Date.now(), env.fakeWindow.sessionStorage as unknown as Storage);
+    const demoGate = deferred<Workspace>();
+    const createdNames: string[] = [];
+    const intentsSeen: string[] = [];
+
+    const client = createFakeClient({
+      isGoogleSignInEnabled: () => true,
+      getWorkspace: () => demoGate.promise,
+      authenticate: async (intent) => {
+        intentsSeen.push(intent.kind);
+        if (intent.kind === 'google_callback') {
+          return {
+            status: 'verified',
+            session: { user: { id: 'g-1', email: 'g@uni.edu' }, web_search_available: false },
+            spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [] }),
+            attemptId: 1,
+          };
+        }
+        return { status: 'guest' };
+      },
+      createWorkspace: async (name) => {
+        createdNames.push(name);
+        return makeWs('ws-compilers', name);
+      },
+    });
+
+    const coord = new AuthCoordinator(client);
+    coord.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.deepEqual(intentsSeen, ['google_callback']);
+    assert.deepEqual(createdNames, ['Compilers']);
+    assert.equal(env.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
+    assert.equal(coord.getSnapshot().auth.status, 'verified_ready');
+    assert.equal(coord.getSnapshot().demo.status, 'loading');
+
+    demoGate.resolve(makeWs('demo-id', 'Demo', true));
+  } finally {
+    env.restore();
+  }
+});
+
+test('unsolicited verifier is removed without redeeming it or switching the existing account', async () => {
+  const env = withFakeBrowser('https://app.example.test/?neon_auth_session_verifier=unsolicited');
+  try {
+    const calls: string[] = [];
+    const coord = new AuthCoordinator(createFakeClient({
+      isGoogleSignInEnabled: () => true,
+      authenticate: async (intent) => {
+        calls.push(intent.kind);
+        return { status: 'guest' };
+      },
+    }));
+    await coord.restoreSession();
+    assert.deepEqual(calls, ['restore']);
+    assert.equal(env.fakeWindow.location.search, '');
+    assert.equal(coord.getSnapshot().oauthNotice?.kind, 'error');
+  } finally {
+    env.restore();
+  }
+});
+
+test('an ordinary reload cannot create an abandoned Google draft in a restored account', async () => {
+  const env = withFakeBrowser('https://app.example.test/');
+  try {
+    savePendingGoogleOAuth({ kind: 'new_space', name: 'Abandoned' });
+    const created: string[] = [];
+    const coord = new AuthCoordinator(createFakeClient({
+      isGoogleSignInEnabled: () => true,
+      authenticate: async () => ({
+        status: 'verified',
+        session: { user: { id: 'restored', email: 'existing@uni.edu' } },
+        spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [] }),
+        attemptId: 1,
+      }),
+      createWorkspace: async (name) => {
+        created.push(name);
+        return makeWs('incorrect', name);
+      },
+    }));
+    await coord.restoreSession();
+    assert.equal(coord.getSnapshot().auth.status, 'verified_ready');
+    assert.equal(coord.getSnapshot().pendingIntent, null);
+    assert.deepEqual(created, []);
+    assert.equal(env.store.size, 0);
+  } finally {
+    env.restore();
+  }
+});
+
+test('blocked tab storage prevents a redirect and keeps email available', async () => {
+  const env = withFakeBrowser('https://app.example.test/');
+  try {
+    env.fakeWindow.sessionStorage.setItem = () => { throw new Error('blocked'); };
+    const coord = new AuthCoordinator(createFakeClient({ isGoogleSignInEnabled: () => true }));
+    const result = await coord.startGoogleSignIn();
+    assert.equal(result.error?.code, 'STORAGE_UNAVAILABLE');
+    assert.match(result.error?.message ?? '', /email/);
+  } finally {
+    env.restore();
+  }
+});
+
+test('cancelled and failed OAuth callbacks strip params, discard intent, and show safe notice', async () => {
+  const cancelEnv = withFakeBrowser('https://app.example.test/?error=access_denied&error_description=RAW_SECRET');
+  try {
+    savePendingGoogleOAuth({ kind: 'new_space', name: 'Should Not Create' }, Date.now(), cancelEnv.fakeWindow.sessionStorage as unknown as Storage);
+    let created = 0;
+    const client = createFakeClient({
+      isGoogleSignInEnabled: () => true,
+      createWorkspace: async (name) => {
+        created += 1;
+        return makeWs('ws-bad', name);
+      },
+    });
+
+    const coord = new AuthCoordinator(client);
+    coord.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(created, 0);
+    assert.equal(cancelEnv.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
+    assert.equal(cancelEnv.fakeWindow.location.search, '');
+    assert.equal(coord.getSnapshot().auth.status, 'guest');
+    assert.equal(coord.getSnapshot().oauthNotice?.kind, 'cancelled');
+    assert.doesNotMatch(coord.getSnapshot().oauthNotice?.message ?? '', /RAW_SECRET/);
+    coord.dismissOAuthNotice();
+    assert.equal(coord.getSnapshot().oauthNotice, null);
+  } finally {
+    cancelEnv.restore();
+  }
+
+  const failEnv = withFakeBrowser('https://app.example.test/?error=server_error&error_description=SENSITIVE_DETAIL');
+  try {
+    const client = createFakeClient({ isGoogleSignInEnabled: () => true });
+    const coord = new AuthCoordinator(client);
+    coord.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(failEnv.fakeWindow.location.search, '');
+    assert.equal(coord.getSnapshot().oauthNotice?.kind, 'error');
+    assert.doesNotMatch(coord.getSnapshot().oauthNotice?.message ?? '', /SENSITIVE_DETAIL/);
+  } finally {
+    failEnv.restore();
+  }
+});
+
+test('return without verifier when cookies blocked discards intent and does not auto-open modal', async () => {
+  const env = withFakeBrowser('https://app.example.test/');
+  try {
+    savePendingGoogleOAuth({ kind: 'new_space', name: 'Blocked Cookies Draft' }, Date.now(), env.fakeWindow.sessionStorage as unknown as Storage);
+    const client = createFakeClient({
+      isGoogleSignInEnabled: () => true,
+      authenticate: async () => ({ status: 'guest' }),
+    });
+
+    const coord = new AuthCoordinator(client);
+    coord.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(env.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
+    assert.equal(coord.getSnapshot().auth.status, 'guest');
+    assert.equal(coord.getSnapshot().authModalOpen, false);
+    assert.equal(coord.getSnapshot().pendingIntent, null);
+    assert.match(coord.getSnapshot().oauthNotice?.message ?? '', /cookies/i);
+  } finally {
+    env.restore();
+  }
+});
+
+test('disabled mode ignores OAuth callback parameters and runs normal restore', async () => {
+  const env = withFakeBrowser('https://app.example.test/?neon_auth_session_verifier=ignored&error=access_denied');
+  try {
+    const intents: string[] = [];
+    const client = createFakeClient({
+      isGoogleSignInEnabled: () => false,
+      authenticate: async (intent) => {
+        intents.push(intent.kind);
+        return { status: 'guest' };
+      },
+    });
+
+    const coord = new AuthCoordinator(client);
+    coord.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.deepEqual(intents, ['restore']);
+    assert.equal(coord.getSnapshot().oauthNotice, null);
+  } finally {
+    env.restore();
+  }
+});
+
+test('dismissing modal during Google sign-in cancels attempt and clears pending intent', async () => {
+  const env = withFakeBrowser('https://app.example.test/');
+  try {
+    const gate = deferred<{ ok: true }>();
+    const client = createFakeClient({
+      isGoogleSignInEnabled: () => true,
+      startGoogleSignIn: () => gate.promise,
+    });
+
+    const coord = new AuthCoordinator(client);
+    coord.openAuthModal('signin', 'space_intent', { kind: 'new_space', name: 'Draft' });
+    const pending = coord.startGoogleSignIn();
+    coord.dismissAuthModal();
+    gate.resolve({ ok: true });
+
+    const res = await pending;
+    assert.equal(res.ok, false);
+    assert.equal(env.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
+    assert.equal(coord.getSnapshot().pendingIntent, null);
+    assert.equal(coord.getSnapshot().authModalOpen, false);
+  } finally {
+    env.restore();
+  }
 });

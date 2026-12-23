@@ -278,6 +278,8 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
   const authModalMode = authSnapshot.authModalMode;
   const signOutError = authSnapshot.signOutError;
   const createSpaceError = authSnapshot.createError;
+  const oauthNotice = authSnapshot.oauthNotice;
+  const googleSignInEnabled = apiClient.isGoogleSignInEnabled();
 
   const demoAccountAction = authState.status === 'guest' || authState.status === 'verification_required'
     ? 'Sign in' : 'My spaces';
@@ -598,12 +600,29 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
     [coordinator],
   );
 
+  useEffect(() => {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) coordinator.resetGoogleSignInPending();
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
+  }, [coordinator]);
+
   /* Auth Handlers */
   const handleAuthSubmit = useCallback(
     (email: string, password: string, mode: 'signin' | 'signup') =>
       coordinator.submitCredentials(mode, email, password),
     [coordinator],
   );
+
+  const handleGoogleSignIn = useCallback(
+    () => coordinator.startGoogleSignIn(),
+    [coordinator],
+  );
+
+  const handleDismissOAuthNotice = useCallback(() => {
+    coordinator.dismissOAuthNotice();
+  }, [coordinator]);
 
   const handleSignOut = useCallback(async () => {
     await coordinator.signOut();
@@ -1406,6 +1425,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
           demoWorkspace={demoWorkspace}
           ownedWorkspaces={ownedWorkspaces}
           createError={createSpaceError}
+          oauthNotice={oauthNotice}
           onOpenSpace={handleOpenSpace}
           onPrefetchSpace={handlePrefetchSpace}
           onCreateSpace={handleCreateWorkspace}
@@ -1418,6 +1438,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
           onRetryDemo={handleRetryDemo}
           onReconcileCreateError={handleReconcileCreateError}
           onDismissCreateError={handleDismissCreateError}
+          onDismissOAuthNotice={handleDismissOAuthNotice}
         />
       ) : (
         <>
@@ -1711,11 +1732,13 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
             mode={authModalMode}
             onModeChange={handleAuthModeChange}
             isOfflineDemo={apiClient.isOfflineDemo}
+            googleSignInEnabled={googleSignInEnabled}
             verificationMessage={
               authState.status === 'verification_required' ? authState.message : null
             }
             onClose={handleCloseAuthModal}
             onSubmit={handleAuthSubmit}
+            onGoogleSignIn={googleSignInEnabled ? handleGoogleSignIn : undefined}
             onRetryAccountCheck={handleRetryAuthCheck}
           />
         </Suspense>

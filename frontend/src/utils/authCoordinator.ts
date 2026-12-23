@@ -5,6 +5,13 @@ import {
 } from '../api/client';
 import type { AuthUser, Workspace } from '../types/contracts';
 import { markAuthTiming } from './authTiming';
+import {
+  clearPendingGoogleOAuth,
+  consumePendingGoogleOAuth,
+  inspectOAuthCallback,
+  savePendingGoogleOAuth,
+  stripOAuthCallbackParams,
+} from './googleAuth';
 
 export interface AccountErrorState {
   code: string;
@@ -52,12 +59,18 @@ export interface CreateSpaceErrorState {
 
 export type AuthModalSource = 'header' | 'space_intent' | 'demo' | 'guest_prompt';
 
+export interface OAuthNoticeState {
+  kind: 'cancelled' | 'error';
+  message: string;
+}
+
 export interface AuthCoordinatorSnapshot {
   auth: AuthUiState;
   demo: DemoUiState;
   pendingIntent: PendingSpaceIntent | null;
   createError: CreateSpaceErrorState | null;
   signOutError: string | null;
+  oauthNotice: OAuthNoticeState | null;
   authModalOpen: boolean;
   authModalMode: 'signin' | 'signup';
   authModalSource: AuthModalSource;
@@ -73,6 +86,7 @@ export interface AuthCoordinatorHooks {
 export interface SubmitCredentialsResult {
   ok: boolean;
   modalClosed?: boolean;
+  redirecting?: boolean;
   error?: AccountErrorState;
   verificationMessage?: string;
 }
@@ -123,6 +137,7 @@ export class AuthCoordinator {
     pendingIntent: null,
     createError: null,
     signOutError: null,
+    oauthNotice: null,
     authModalOpen: false,
     authModalMode: 'signin',
     authModalSource: 'header',
@@ -136,6 +151,12 @@ export class AuthCoordinator {
   private authInFlight = false;
   private demoInFlight = false;
   private credentialPostInFlight = false;
+  private googleSignInInFlight = false;
+  private oauthCallbackChecked = false;
+  private pendingOAuthState: {
+    kind: 'verifier' | 'return';
+    intent: PendingSpaceIntent | null;
+  } | null = null;
   private activeUserId: string | null = null;
   private creatingForAttempt: number | null = null;
   private disposed = false;
@@ -177,6 +198,11 @@ export class AuthCoordinator {
     const hadUser = this.activeUserId !== null || isVerifiedAuth(this.snapshot.auth);
     this.activeUserId = null;
     this.listVersion += 1;
+    this.googleSignInInFlight = false;
+    if (clearIntent) {
+      clearPendingGoogleOAuth();
+      this.pendingOAuthState = null;
+    }
     this.emit({
       auth: nextAuth,
       signOutError: null,
@@ -255,6 +281,37 @@ export class AuthCoordinator {
   }
 
   async restoreSession(): Promise<void> {
+    if (!this.oauthCallbackChecked) {
+      this.oauthCallbackChecked = true;
+      const callback = inspectOAuthCallback();
+      if (this.client.isGoogleSignInEnabled()) {
+        const pending = consumePendingGoogleOAuth();
+        if (callback.kind === 'verifier' && pending) {
+          this.pendingOAuthState = { kind: 'verifier', intent: pending.intent };
+        } else if (callback.kind !== 'none') {
+          stripOAuthCallbackParams();
+          const cancelled = callback.kind === 'error' && callback.cancelled;
+          this.emit({
+            oauthNotice: {
+              kind: cancelled ? 'cancelled' : 'error',
+              message: cancelled
+                ? 'Google sign-in was cancelled. You can try again or use your email and password.'
+                : 'Google sign-in did not complete. Please try again or use your email and password.',
+            },
+          });
+        } else if (pending) {
+          // Back and ordinary reloads can restore a cookie from another account.
+          // Only a verifier return may resume a draft automatically.
+          this.pendingOAuthState = { kind: 'return', intent: null };
+        }
+      } else if (callback.kind === 'verifier') {
+        // A rollout may have been disabled while Google was open.
+        stripOAuthCallbackParams();
+        clearPendingGoogleOAuth();
+      }
+    }
+
+    const activeOAuth = this.pendingOAuthState;
     const { id, signal } = this.beginAuthAttempt();
     const preservedSource = this.snapshot.authModalSource;
     this.emit({
@@ -263,25 +320,46 @@ export class AuthCoordinator {
       signOutError: null,
     });
 
-    const result = await this.client.authenticate({ kind: 'restore' }, { signal, attemptId: id });
+    const authIntent =
+      activeOAuth?.kind === 'verifier'
+        ? { kind: 'google_callback' as const }
+        : { kind: 'restore' as const };
+
+    const result = await this.client.authenticate(authIntent, { signal, attemptId: id });
     if (id !== this.attemptId) return;
     this.authInFlight = false;
+    this.pendingOAuthState = null;
 
     if (result.status === 'guest') {
+      if (activeOAuth?.kind === 'return') {
+        clearPendingGoogleOAuth();
+        this.emit({
+          oauthNotice: {
+            kind: 'error',
+            message: 'Google sign-in did not finish. If you didn’t cancel, check that cookies are allowed and try again.',
+          },
+        });
+        this.clearPrivateAccount({ status: 'guest' }, true);
+        return;
+      }
       this.clearPrivateAccount({ status: 'guest' }, false);
       if (this.snapshot.pendingIntent) this.openAuthModal('signup', 'space_intent');
       return;
     }
 
     if (result.status === 'verification_required') {
+      clearPendingGoogleOAuth();
       this.clearPrivateAccount({
         status: 'verification_required',
         message: result.message,
-      }, false);
+      }, activeOAuth !== null);
       return;
     }
 
     if (result.status === 'error') {
+      if (activeOAuth) {
+        clearPendingGoogleOAuth();
+      }
       if (result.code === 'ACCOUNT_CHANGED' || result.code === 'INVALID_AUTH_SUBJECT') {
         this.clearPrivateAccount({
           status: 'auth_error',
@@ -304,6 +382,7 @@ export class AuthCoordinator {
             credentialsAccepted: result.credentialsAccepted,
           },
         },
+        ...(activeOAuth ? { pendingIntent: null } : {}),
       });
       return;
     }
@@ -313,6 +392,10 @@ export class AuthCoordinator {
     const webSearchAvailable = session.web_search_available === true;
     this.handleVerifiedUserChange(session.user);
     const listVer = ++this.listVersion;
+    const restoredIntent =
+      activeOAuth?.intent && !this.snapshot.pendingIntent
+        ? activeOAuth.intent
+        : undefined;
     this.emit({
       auth: {
         status: 'verified_list_pending',
@@ -320,6 +403,8 @@ export class AuthCoordinator {
         webSearchAvailable,
       },
       signOutError: null,
+      ...(activeOAuth ? { oauthNotice: null } : {}),
+      ...(restoredIntent ? { pendingIntent: restoredIntent } : {}),
     });
     markAuthTiming('aura:auth:verified_shown');
 
@@ -416,8 +501,23 @@ export class AuthCoordinator {
       authModalOpen: true,
       authModalMode: mode,
       authModalSource: source,
+      oauthNotice: null,
       ...(pendingIntent !== undefined ? { pendingIntent } : {}),
     });
+  }
+
+  dismissOAuthNotice(): void {
+    if (!this.snapshot.oauthNotice) return;
+    this.emit({ oauthNotice: null });
+  }
+
+  resetGoogleSignInPending(): void {
+    if (!this.googleSignInInFlight) return;
+    this.authController?.abort();
+    this.attemptId += 1;
+    this.authInFlight = false;
+    this.googleSignInInFlight = false;
+    clearPendingGoogleOAuth();
   }
 
   setAuthModalMode(mode: 'signin' | 'signup'): void {
@@ -433,13 +533,16 @@ export class AuthCoordinator {
    */
   dismissAuthModal(): void {
     const postWasInFlight = this.credentialPostInFlight;
-    if (this.authInFlight && this.snapshot.authModalOpen) {
+    if ((this.authInFlight || this.googleSignInInFlight) && this.snapshot.authModalOpen) {
       this.attemptId += 1;
       this.authController?.abort();
       this.authController = null;
       this.authInFlight = false;
       this.credentialPostInFlight = false;
+      this.googleSignInInFlight = false;
     }
+    clearPendingGoogleOAuth();
+    this.pendingOAuthState = null;
     this.emit({
       authModalOpen: false,
       pendingIntent: null,
@@ -450,15 +553,86 @@ export class AuthCoordinator {
     }
   }
 
+  async startGoogleSignIn(): Promise<SubmitCredentialsResult> {
+    if (!this.client.isGoogleSignInEnabled()) {
+      return {
+        ok: false,
+        error: {
+          code: 'GOOGLE_SIGN_IN_DISABLED',
+          message: 'Google sign-in is not available right now.',
+          retryable: false,
+        },
+      };
+    }
+    if (this.credentialPostInFlight || this.googleSignInInFlight) {
+      return { ok: false };
+    }
+
+    if (!savePendingGoogleOAuth(this.snapshot.pendingIntent)) {
+      return {
+        ok: false,
+        error: {
+          code: 'STORAGE_UNAVAILABLE',
+          message: 'Allow site storage to continue with Google, or sign in with email and password.',
+          retryable: true,
+        },
+      };
+    }
+    const { id, signal } = this.beginAuthAttempt();
+    this.googleSignInInFlight = true;
+    this.emit({ oauthNotice: null });
+
+    let result: Awaited<ReturnType<AuraApiClient['startGoogleSignIn']>>;
+    try {
+      result = await this.client.startGoogleSignIn({ signal });
+    } catch {
+      if (id !== this.attemptId) return { ok: false };
+      this.googleSignInInFlight = false;
+      this.authInFlight = false;
+      clearPendingGoogleOAuth();
+      return {
+        ok: false,
+        error: {
+          code: 'AUTH_NETWORK_ERROR',
+          message: 'Could not reach the account service. Check your connection and try again.',
+          retryable: true,
+        },
+      };
+    }
+
+    if (id !== this.attemptId) return { ok: false };
+
+    this.authInFlight = false;
+    if (!result.ok) {
+      this.googleSignInInFlight = false;
+      clearPendingGoogleOAuth();
+      if (result.superseded || !result.error) {
+        return { ok: false };
+      }
+      return {
+        ok: false,
+        error: result.error,
+      };
+    }
+
+    return { ok: true, redirecting: true };
+  }
+
   async submitCredentials(
     mode: 'signin' | 'signup',
     email: string,
     password: string,
   ): Promise<SubmitCredentialsResult> {
+    if (this.credentialPostInFlight || this.googleSignInInFlight) {
+      return { ok: false };
+    }
     const { id, signal } = this.beginAuthAttempt();
     const capturedSource = this.snapshot.authModalSource;
     const prevUserId = this.activeUserId;
     this.credentialPostInFlight = true;
+    clearPendingGoogleOAuth();
+    this.pendingOAuthState = null;
+    this.emit({ oauthNotice: null });
 
     let result: Awaited<ReturnType<AuraApiClient['authenticate']>>;
     try {
@@ -777,8 +951,11 @@ export class AuthCoordinator {
       this.authController = null;
       this.authInFlight = false;
       this.credentialPostInFlight = false;
+      this.googleSignInInFlight = false;
+      this.pendingOAuthState = null;
+      clearPendingGoogleOAuth();
       this.creatingForAttempt = null;
-      this.emit({ authModalOpen: false });
+      this.emit({ authModalOpen: false, oauthNotice: null });
       this.clearPrivateAccount({ status: 'guest' }, true);
       return true;
     } catch (err) {
@@ -800,6 +977,7 @@ export class AuthCoordinator {
     this.authController?.abort();
     this.demoController?.abort();
     this.authInFlight = false;
+    this.googleSignInInFlight = false;
     this.demoInFlight = false;
     this.listeners.clear();
   }

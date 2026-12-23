@@ -173,6 +173,7 @@ All queries still include explicit workspace/owner predicates; indexes are not a
 ## 2. Authentication and authorization
 
 - Neon Auth owns sign-up/sign-in/session lifecycle. The frontend authenticates directly against Neon Auth's configured endpoints/SDK and never persists passwords or sends passwords to FastAPI.
+- Optional [Google sign-in](docs/GOOGLE_SIGN_IN.md) uses the same Neon Auth session. Google OAuth credentials belong only in Neon provider settings. The frontend accepts a session verifier only after a recent same-tab sign-in attempt and resumes a draft once after account verification. Never link owners by email or send Google credentials to FastAPI.
 - Protected API requests use `Authorization: Bearer <Neon Auth access token>`. Backend validates signature from configured JWKS, issuer, audience, and expiry; `owner_id` is the verified `sub`. Reject a validly signed token whose `sub` equals reserved `__demo__` with `401 INVALID_AUTH_SUBJECT`. Verify the exact token/JWKS integration against current Neon Auth docs during implementation. Missing/invalid token returns `401`.
 - Every workspace/source/chunk/conversation/message/audit/file query includes owner scope. Child resource IDs alone never authorize access. Cross-owner access returns `404` to avoid existence disclosure.
 - Demo endpoints allow read-only access to seeded `is_demo=true`, `owner_id='__demo__'` workspace. No upload, mutation, delete, persisted chat, or audit creation is allowed there. Demo Q&A is nonpersistent and IP-rate-limited. Read-only demo audit GET endpoints may return pre-seeded audit results. `GET /api/demo/session` returns the demo workspace metadata.
@@ -288,6 +289,7 @@ Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `r
 | `CORS_EXPOSE_HEADERS` | `Accept-Ranges, Content-Range, Content-Length, ETag, Retry-After` | Response headers readable by cross-origin frontend |
 | `VITE_API_BASE_URL` | `http://localhost:8000/api` | Public frontend API base URL |
 | `VITE_NEON_AUTH_URL` | placeholder | Public Neon Auth endpoint for frontend SDK |
+| `VITE_GOOGLE_SIGN_IN` | `false` | Public opt-in for Google sign-in. Requires `VITE_OFFLINE_DEMO_MODE=false`, `VITE_API_BASE_URL` and `VITE_NEON_AUTH_URL` |
 | `VITE_OFFLINE_DEMO_MODE` | `true` | Frontend fixture-only demo toggle (no backend calls when true) |
 | `OFFLINE_DEMO_MODE` | `false` | Fixture-only mode; no external calls |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |

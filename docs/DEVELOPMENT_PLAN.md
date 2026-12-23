@@ -21,7 +21,7 @@ Build one demonstrable phase at a time. `CONTRACTS.md` is the API/schema/config 
 
 **Exit:** tests cover digital textbook up to configured page limit, mixed/scanned PDF within OCR cap, clean over-OCR-cap failure/recovery advice, upload/user quota, duplicate object refs, concurrent upload race, progress, stale jobs, and cross-user authorization.
 
-See the [authentication implementation plan](AUTHENTICATION_PLAN.md) and [local measurements](PERFORMANCE.md) for session restoration, personal spaces and sign-up.
+See the [authentication implementation plan](AUTHENTICATION_PLAN.md), [Google sign-in rollout plan](GOOGLE_SIGN_IN.md), and [local measurements](PERFORMANCE.md) for session restoration, Google OAuth, personal spaces and sign-up.
 
 ## Phase 2 — Embeddings and hybrid RRF retrieval
 
