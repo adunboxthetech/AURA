@@ -386,6 +386,135 @@ test('HttpAuraApiClient google_callback falls back when session.token is opaque 
   }
 });
 
+test('opaque Google callback rejects cross-account cookie switch, flags missing subject, and respects callback deadline', async (t) => {
+  // 1. Account A callback with opaque token must reject account B JWT from fallback read
+  const envSwitch = withMockWindow('https://app.example.test/?neon_auth_session_verifier=v-switch');
+  try {
+    const bobJwt = makeJwt('user-b');
+    let protectedCalls = 0;
+    const fetchMock = t.mock.method(globalThis, 'fetch', async (url: string) => {
+      if (url === `${NEON}/get-session`) {
+        return Response.json({}, { headers: { 'set-auth-jwt': bobJwt } });
+      }
+      protectedCalls += 1;
+      throw new Error(`Unexpected protected fetch: ${url}`);
+    });
+
+    const aliceDriver: GoogleAuthDriver = {
+      enabled: true,
+      getOrigin: () => 'https://app.example.test',
+      loadClient: async () => ({
+        signIn: { social: async () => ({ data: null, error: null }) },
+        getSession: async () => ({
+          data: { session: { token: 'opaque-alice' }, user: { id: 'user-a' } },
+          error: null,
+        }),
+      }),
+    };
+    const switchClient = new HttpAuraApiClient(API, NEON, { googleAuth: aliceDriver });
+    const switchRes = await switchClient.authenticate({ kind: 'google_callback' });
+    assert.equal(switchRes.status, 'error');
+    if (switchRes.status === 'error') {
+      assert.equal(switchRes.code, 'ACCOUNT_CHANGED');
+      assert.equal(switchRes.retryable, false);
+    }
+    assert.equal(protectedCalls, 0);
+    fetchMock.mock.restore();
+  } finally {
+    envSwitch.restore();
+  }
+
+  // 2. Missing callback user ID allows sign-in but disables automatic draft resume
+  const envUnbound = withMockWindow('https://app.example.test/?neon_auth_session_verifier=v-unbound');
+  try {
+    const jwt = makeJwt('user-unbound');
+    const fetchMock = t.mock.method(globalThis, 'fetch', async (url: string) => {
+      if (url === `${NEON}/get-session`) {
+        return Response.json({}, { headers: { 'set-auth-jwt': jwt } });
+      }
+      if (url === `${API}/auth/session`) {
+        return Response.json({ user: { id: 'user-unbound', email: 'u@uni.edu' } });
+      }
+      if (url === `${API}/workspaces`) {
+        return Response.json({ items: [] });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const unboundDriver: GoogleAuthDriver = {
+      enabled: true,
+      getOrigin: () => 'https://app.example.test',
+      loadClient: async () => ({
+        signIn: { social: async () => ({ data: null, error: null }) },
+        getSession: async () => ({
+          data: { session: { token: 'opaque-no-user' } },
+          error: null,
+        }),
+      }),
+    };
+    const unboundClient = new HttpAuraApiClient(API, NEON, { googleAuth: unboundDriver });
+    const unboundRes = await unboundClient.authenticate({ kind: 'google_callback' });
+    assert.equal(unboundRes.status, 'verified');
+    if (unboundRes.status === 'verified') {
+      assert.equal(unboundRes.allowDraftResume, false);
+      assert.deepEqual(await unboundRes.spaces, { status: 'ok', items: [] });
+    }
+    fetchMock.mock.restore();
+  } finally {
+    envUnbound.restore();
+  }
+
+  // 3. Slow cookie fallback exchange is cut off by callbackSignal deadline
+  const envTimeout = withMockWindow('https://app.example.test/?neon_auth_session_verifier=v-timeout');
+  try {
+    let sawAbortedSignal = false;
+    let protectedCalls = 0;
+    const fetchMock = t.mock.method(globalThis, 'fetch', async (url: string, options?: RequestInit) => {
+      if (url === `${NEON}/get-session`) {
+        return await new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(
+            () => resolve(Response.json({}, { headers: { 'set-auth-jwt': makeJwt('user-late') } })),
+            80,
+          );
+          options?.signal?.addEventListener('abort', () => {
+            sawAbortedSignal = true;
+            clearTimeout(timer);
+            reject(options.signal?.reason ?? new DOMException('Timed out', 'AbortError'));
+          });
+        });
+      }
+      protectedCalls += 1;
+      throw new Error(`Unexpected fetch after deadline: ${url}`);
+    });
+
+    const slowFallbackDriver: GoogleAuthDriver = {
+      enabled: true,
+      getOrigin: () => 'https://app.example.test',
+      loadClient: async () => ({
+        signIn: { social: async () => ({ data: null, error: null }) },
+        getSession: async () => ({
+          data: { session: { token: 'opaque-slow' }, user: { id: 'user-late' } },
+          error: null,
+        }),
+      }),
+    };
+    const timeoutClient = new HttpAuraApiClient(API, NEON, {
+      googleAuth: slowFallbackDriver,
+      authTimeoutMs: 25,
+    });
+    const timeoutRes = await timeoutClient.authenticate({ kind: 'google_callback' });
+    assert.equal(timeoutRes.status, 'error');
+    if (timeoutRes.status === 'error') {
+      assert.equal(timeoutRes.code, 'AUTH_TIMEOUT');
+    }
+    assert.equal(sawAbortedSignal, true);
+    assert.equal(protectedCalls, 0);
+    fetchMock.mock.restore();
+  } finally {
+    envTimeout.restore();
+  }
+});
+
 test('HttpAuraApiClient google_callback handles blocked cookies cleanly and OfflineDemoApiClient stays isolated', async () => {
   const env = withMockWindow('https://app.example.test/?neon_auth_session_verifier=v-blocked');
   try {

@@ -304,8 +304,9 @@ export class AuthCoordinator {
           // Only a verifier return may resume a draft automatically.
           this.pendingOAuthState = { kind: 'return', intent: null };
         }
-      } else if (callback.kind === 'verifier') {
+      } else if (callback.kind !== 'none') {
         // A rollout may have been disabled while Google was open.
+        // Discard recognized callback params and pending state without redeeming them.
         stripOAuthCallbackParams();
         clearPendingGoogleOAuth();
       }
@@ -392,8 +393,10 @@ export class AuthCoordinator {
     const webSearchAvailable = session.web_search_available === true;
     this.handleVerifiedUserChange(session.user);
     const listVer = ++this.listVersion;
+    const allowDraftResume = result.allowDraftResume !== false;
+    const dropPendingIntent = activeOAuth !== null && !allowDraftResume;
     const restoredIntent =
-      activeOAuth?.intent && !this.snapshot.pendingIntent
+      allowDraftResume && activeOAuth?.intent && !this.snapshot.pendingIntent
         ? activeOAuth.intent
         : undefined;
     this.emit({
@@ -404,7 +407,11 @@ export class AuthCoordinator {
       },
       signOutError: null,
       ...(activeOAuth ? { oauthNotice: null } : {}),
-      ...(restoredIntent ? { pendingIntent: restoredIntent } : {}),
+      ...(dropPendingIntent
+        ? { pendingIntent: null }
+        : restoredIntent
+          ? { pendingIntent: restoredIntent }
+          : {}),
     });
     markAuthTiming('aura:auth:verified_shown');
 
@@ -518,6 +525,8 @@ export class AuthCoordinator {
     this.authInFlight = false;
     this.googleSignInInFlight = false;
     clearPendingGoogleOAuth();
+    this.pendingOAuthState = null;
+    this.emit({ pendingIntent: null, createError: null });
   }
 
   setAuthModalMode(mode: 'signin' | 'signup'): void {

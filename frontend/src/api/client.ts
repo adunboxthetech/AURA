@@ -144,6 +144,8 @@ export type AuthAttemptResult =
       /** Already-dispatched workspace list promise, settled into SpacesLoadResult immediately. */
       spaces: Promise<SpacesLoadResult>;
       attemptId: number;
+      /** False when an opaque Google callback could not verify a bound user subject. */
+      allowDraftResume?: boolean;
     };
 
 export interface GetWorkspaceOptions {
@@ -1209,6 +1211,7 @@ export class HttpAuraApiClient implements AuraApiClient {
     const isSignup = intent.kind === 'signup';
     let attemptGen = this.authGeneration;
     let credentialsAccepted = false;
+    let allowDraftResume = true;
     let token: string | null = null;
 
     if (isGoogleCallback) {
@@ -1275,8 +1278,24 @@ export class HttpAuraApiClient implements AuraApiClient {
         if (isJwt(sdkToken)) {
           token = sdkToken;
         } else if (sdkRes?.data?.session) {
-          const exchange = await this.acquireJwtFromCookie(signal);
-          if (attemptGen !== this.authGeneration) {
+          const rawCallbackUserId = sdkRes.data.user?.id;
+          const callbackUserId =
+            typeof rawCallbackUserId === 'string' && rawCallbackUserId.trim().length > 0
+              ? rawCallbackUserId.trim()
+              : null;
+          if (callbackUserId === RESERVED_DEMO_OWNER_ID) {
+            return {
+              status: 'error',
+              code: 'INVALID_AUTH_SUBJECT',
+              message: 'This account cannot be used with AURA.',
+              retryable: false,
+            };
+          }
+          const exchange = await raceWithSignal(
+            this.acquireJwtFromCookie(callbackSignal),
+            callbackSignal,
+          );
+          if (attemptGen !== this.authGeneration || signal?.aborted) {
             callbackAborted = true;
             return {
               status: 'error',
@@ -1296,6 +1315,17 @@ export class HttpAuraApiClient implements AuraApiClient {
               message: 'We couldn’t finish Google sign-in. Check that cookies are allowed and try again.',
               retryable: true,
             };
+          }
+          if (callbackUserId && extractJwtSub(exchange.token) !== callbackUserId) {
+            return {
+              status: 'error',
+              code: 'ACCOUNT_CHANGED',
+              message: 'Your session changed in another tab. Please try signing in again.',
+              retryable: false,
+            };
+          }
+          if (!callbackUserId) {
+            allowDraftResume = false;
           }
           token = exchange.token;
         } else {
@@ -1634,6 +1664,7 @@ export class HttpAuraApiClient implements AuraApiClient {
         session,
         spaces,
         attemptId,
+        ...(allowDraftResume ? {} : { allowDraftResume: false }),
       };
     } catch (err) {
       markAuthTiming('aura:auth:session_end');
