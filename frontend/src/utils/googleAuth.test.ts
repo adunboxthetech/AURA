@@ -7,6 +7,7 @@ import {
   PENDING_GOOGLE_OAUTH_TTL_MS,
   clearPendingGoogleOAuth,
   consumePendingGoogleOAuth,
+  extractSdkHttpError,
   getTrustedOAuthCallbacks,
   inspectOAuthCallback,
   isGoogleSignInEnabled,
@@ -15,6 +16,7 @@ import {
   type GoogleAuthDriver,
   type NeonOAuthSdkClient,
 } from './googleAuth';
+import { createGoogleAuthClient } from './googleAuthSdk';
 
 const API = 'https://api.example.test/api';
 const NEON = 'https://auth.example.test/neondb/auth';
@@ -49,8 +51,10 @@ function makeMemoryStorage(): Storage {
   };
 }
 
-function withMockWindow(url: string) {
+function withMockWindow(url: string, options?: { browserGlobals?: boolean }) {
   const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevHistory = (globalThis as { history?: unknown }).history;
   const historyCalls: string[] = [];
   const fakeWindow = {
     location: {
@@ -72,11 +76,19 @@ function withMockWindow(url: string) {
     },
   };
   (globalThis as { window?: unknown }).window = fakeWindow;
+  if (options?.browserGlobals) {
+    (globalThis as { document?: unknown }).document = {};
+    (globalThis as { history?: unknown }).history = fakeWindow.history;
+  }
   return {
     fakeWindow,
     historyCalls,
     restore: () => {
       (globalThis as { window?: unknown }).window = prevWindow;
+      if (options?.browserGlobals) {
+        (globalThis as { document?: unknown }).document = prevDocument;
+        (globalThis as { history?: unknown }).history = prevHistory;
+      }
     },
   };
 }
@@ -402,4 +414,240 @@ test('HttpAuraApiClient google_callback handles blocked cookies cleanly and Offl
   } finally {
     env.restore();
   }
+});
+
+test('extractSdkHttpError prefers raw nested error status/code and ignores non-HTTP failures', () => {
+  assert.deepEqual(
+    extractSdkHttpError({
+      status: 401,
+      code: 'bad_jwt',
+      error: { status: 403, code: 'INVALID_ORIGIN', message: 'RAW' },
+    }),
+    { status: 403, code: 'INVALID_ORIGIN' },
+  );
+  assert.deepEqual(
+    extractSdkHttpError({ status: 429, code: 'over_request_rate_limit' }),
+    { status: 429, code: 'over_request_rate_limit' },
+  );
+  assert.deepEqual(
+    extractSdkHttpError({ status: 503, code: 'feature_not_supported', error: { status: 503 } }),
+    { status: 503, code: 'feature_not_supported' },
+  );
+  assert.equal(extractSdkHttpError(new TypeError('Failed to fetch')), null);
+  assert.equal(extractSdkHttpError(new Error('offline')), null);
+  assert.equal(extractSdkHttpError({ code: 'ENOENT' }), null);
+  assert.equal(extractSdkHttpError({ status: 0, statusText: 'Fetch Error' }), null);
+  assert.equal(extractSdkHttpError({ status: 200 }), null);
+  assert.equal(extractSdkHttpError(null), null);
+});
+
+test('real @neon/auth SDK thrown HTTP errors are normalized in startGoogleSignIn and google_callback', async (t) => {
+  const realDriver = (baseUrl: string): GoogleAuthDriver => ({
+    enabled: true,
+    getOrigin: () => 'https://studywithaura.vercel.app',
+    loadClient: async () => createGoogleAuthClient(baseUrl),
+  });
+
+  // 1. startGoogleSignIn with real SDK throwing AuthApiError / AuthError
+  const startCases: Array<{
+    name: string;
+    neonUrl: string;
+    status: number;
+    body: Record<string, unknown>;
+    expectedCode: string;
+    expectedRetryable: boolean;
+  }> = [
+    {
+      name: '403 INVALID_ORIGIN',
+      neonUrl: 'https://auth-start-403.example.test/neondb/auth',
+      status: 403,
+      body: { code: 'INVALID_ORIGIN', message: 'RAW START ORIGIN MSG' },
+      expectedCode: 'INVALID_ORIGIN',
+      expectedRetryable: false,
+    },
+    {
+      name: '429 rate limit',
+      neonUrl: 'https://auth-start-429.example.test/neondb/auth',
+      status: 429,
+      body: { message: 'RAW START RATE MSG' },
+      expectedCode: 'AUTH_RATE_LIMITED',
+      expectedRetryable: true,
+    },
+    {
+      name: '503 AuthError',
+      neonUrl: 'https://auth-start-503.example.test/neondb/auth',
+      status: 503,
+      body: { message: 'RAW START 503 MSG' },
+      expectedCode: 'AUTH_UNAVAILABLE',
+      expectedRetryable: true,
+    },
+  ];
+
+  let nextResponse: () => Promise<Response> = async () => Response.json({}, { status: 500 });
+  t.mock.method(globalThis, 'fetch', async () => nextResponse());
+
+  const startEnv = withMockWindow('https://studywithaura.vercel.app/');
+  t.after(startEnv.restore);
+
+  for (const tc of startCases) {
+    nextResponse = async () => Response.json(tc.body, { status: tc.status });
+    const client = new HttpAuraApiClient(API, tc.neonUrl, { googleAuth: realDriver(tc.neonUrl) });
+    const res = await client.startGoogleSignIn();
+    assert.equal(res.ok, false, tc.name);
+    if (!res.ok) {
+      assert.equal(res.error?.code, tc.expectedCode, tc.name);
+      assert.equal(res.error?.retryable, tc.expectedRetryable, tc.name);
+      assert.doesNotMatch(res.error?.message ?? '', /RAW START/, tc.name);
+    }
+  }
+
+  // Real network failure still maps to AUTH_NETWORK_ERROR
+  nextResponse = async () => {
+    throw new TypeError('Failed to fetch');
+  };
+  const netClient = new HttpAuraApiClient(API, 'https://auth-start-net.example.test/neondb/auth', {
+    googleAuth: realDriver('https://auth-start-net.example.test/neondb/auth'),
+  });
+  const netRes = await netClient.startGoogleSignIn();
+  assert.equal(netRes.ok, false);
+  if (!netRes.ok) {
+    assert.equal(netRes.error?.code, 'AUTH_NETWORK_ERROR');
+    assert.equal(netRes.error?.retryable, true);
+  }
+  startEnv.restore();
+
+  // 2. google_callback with real SDK throwing AuthApiError / AuthError
+  const cbCases: Array<{
+    name: string;
+    neonUrl: string;
+    status: number;
+    body: Record<string, unknown>;
+    expectedCode: string;
+    expectedRetryable: boolean;
+  }> = [
+    {
+      name: '401 invalid verifier',
+      neonUrl: 'https://auth-cb-401.example.test/neondb/auth',
+      status: 401,
+      body: { code: 'VERIFICATION_NOT_FOUND', message: 'RAW CB 401 MSG' },
+      expectedCode: 'OAUTH_CALLBACK_INVALID',
+      expectedRetryable: true,
+    },
+    {
+      name: '403 INVALID_ORIGIN',
+      neonUrl: 'https://auth-cb-403.example.test/neondb/auth',
+      status: 403,
+      body: { code: 'INVALID_ORIGIN', message: 'RAW CB 403 MSG' },
+      expectedCode: 'INVALID_ORIGIN',
+      expectedRetryable: false,
+    },
+    {
+      name: '429 rate limit',
+      neonUrl: 'https://auth-cb-429.example.test/neondb/auth',
+      status: 429,
+      body: { message: 'RAW CB 429 MSG' },
+      expectedCode: 'AUTH_RATE_LIMITED',
+      expectedRetryable: true,
+    },
+    {
+      name: '500 AuthError',
+      neonUrl: 'https://auth-cb-500.example.test/neondb/auth',
+      status: 500,
+      body: { message: 'RAW CB 500 MSG' },
+      expectedCode: 'AUTH_UNAVAILABLE',
+      expectedRetryable: true,
+    },
+  ];
+
+  for (const tc of cbCases) {
+    const cbEnv = withMockWindow(
+      'https://studywithaura.vercel.app/?neon_auth_session_verifier=v-sdk-err',
+      { browserGlobals: true },
+    );
+    try {
+      nextResponse = async () => Response.json(tc.body, { status: tc.status });
+      const client = new HttpAuraApiClient(API, tc.neonUrl, { googleAuth: realDriver(tc.neonUrl) });
+      const res = await client.authenticate({ kind: 'google_callback' });
+      assert.equal(res.status, 'error', tc.name);
+      if (res.status === 'error') {
+        assert.equal(res.code, tc.expectedCode, tc.name);
+        assert.equal(res.httpStatus, tc.status, tc.name);
+        assert.equal(res.retryable, tc.expectedRetryable, tc.name);
+        assert.doesNotMatch(res.message, /RAW CB/, tc.name);
+      }
+      assert.equal(cbEnv.fakeWindow.location.search, '', tc.name);
+    } finally {
+      cbEnv.restore();
+    }
+  }
+
+  // Real network failure on callback still maps to AUTH_NETWORK_ERROR
+  const cbNetEnv = withMockWindow(
+    'https://studywithaura.vercel.app/?neon_auth_session_verifier=v-sdk-net',
+    { browserGlobals: true },
+  );
+  try {
+    nextResponse = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    const client = new HttpAuraApiClient(API, 'https://auth-cb-net.example.test/neondb/auth', {
+      googleAuth: realDriver('https://auth-cb-net.example.test/neondb/auth'),
+    });
+    const res = await client.authenticate({ kind: 'google_callback' });
+    assert.equal(res.status, 'error');
+    if (res.status === 'error') {
+      assert.equal(res.code, 'AUTH_NETWORK_ERROR');
+      assert.equal(res.retryable, true);
+    }
+  } finally {
+    cbNetEnv.restore();
+  }
+});
+
+test('real @neon/auth SDK successful google_callback exchanges verifier and overlaps protected reads', async (t) => {
+  const neonUrl = 'https://auth-cb-ok.example.test/neondb/auth';
+  const jwt = makeJwt('user-real-sdk-1');
+  const env = withMockWindow(
+    'https://studywithaura.vercel.app/?neon_auth_session_verifier=v-sdk-ok',
+    { browserGlobals: true },
+  );
+  t.after(env.restore);
+
+  const started: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, options?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    started.push(url);
+    if (url.startsWith(`${neonUrl}/get-session`)) {
+      assert.equal(new URL(url).searchParams.get('neon_auth_session_verifier'), 'v-sdk-ok');
+      return Response.json(
+        { session: { token: 'opaque-id' }, user: { id: 'user-real-sdk-1', email: 'r@uni.edu' } },
+        { status: 200, headers: { 'set-auth-jwt': jwt } },
+      );
+    }
+    assert.equal(new Headers(options?.headers).get('Authorization'), `Bearer ${jwt}`);
+    if (url === `${API}/auth/session`) {
+      return Response.json({ user: { id: 'user-real-sdk-1', email: 'r@uni.edu' }, web_search_available: false });
+    }
+    if (url === `${API}/workspaces`) {
+      return Response.json({ items: [] });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const client = new HttpAuraApiClient(API, neonUrl, {
+    googleAuth: {
+      enabled: true,
+      getOrigin: () => 'https://studywithaura.vercel.app',
+      loadClient: async () => createGoogleAuthClient(neonUrl),
+    },
+  });
+  const res = await client.authenticate({ kind: 'google_callback' });
+  assert.equal(res.status, 'verified');
+  assert.equal(env.fakeWindow.location.search, '');
+  if (res.status === 'verified') {
+    assert.equal(res.session.user.id, 'user-real-sdk-1');
+    assert.deepEqual(await res.spaces, { status: 'ok', items: [] });
+  }
+  assert.ok(started.some((u) => u.startsWith(`${neonUrl}/get-session`)));
+  assert.deepEqual(started.slice(1), [`${API}/auth/session`, `${API}/workspaces`]);
 });

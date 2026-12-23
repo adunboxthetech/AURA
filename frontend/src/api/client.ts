@@ -3,9 +3,11 @@ import { persist, reusable, type Job, type Plan } from './resume';
 import { markAuthTiming } from '../utils/authTiming';
 import {
   createLazyGoogleAuthDriver,
+  extractSdkHttpError,
   getTrustedOAuthCallbacks,
   stripOAuthCallbackParams,
   type GoogleAuthDriver,
+  type NormalizedSdkHttpError,
 } from '../utils/googleAuth';
 import { MAX_UPLOAD_PARTS, partConcurrency, partCount, transportBody } from './uploadTransport';
 import type {
@@ -477,6 +479,79 @@ export class HttpAuraApiClient implements AuraApiClient {
     return this.googleAuth.enabled;
   }
 
+  private mapGoogleStartHttpError(
+    httpErr: NormalizedSdkHttpError,
+  ): Extract<GoogleSignInStartResult, { ok: false }> {
+    if (httpErr.status === 403 && httpErr.code === 'INVALID_ORIGIN') {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_ORIGIN',
+          message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
+          retryable: false,
+        },
+      };
+    }
+    if (httpErr.status === 429) {
+      return {
+        ok: false,
+        error: {
+          code: 'AUTH_RATE_LIMITED',
+          message: 'Too many attempts. Please wait a moment and try again.',
+          retryable: true,
+        },
+      };
+    }
+    return {
+      ok: false,
+      error: {
+        code: 'AUTH_UNAVAILABLE',
+        message: 'Could not start Google sign-in. Please try again or use your email and password.',
+        retryable: true,
+      },
+    };
+  }
+
+  private mapGoogleCallbackHttpError(
+    httpErr: NormalizedSdkHttpError,
+  ): Extract<AuthAttemptResult, { status: 'error' }> {
+    const { status, code } = httpErr;
+    if (status === 403 && code === 'INVALID_ORIGIN') {
+      return {
+        status: 'error',
+        code: 'INVALID_ORIGIN',
+        message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
+        retryable: false,
+        httpStatus: 403,
+      };
+    }
+    if (status === 429) {
+      return {
+        status: 'error',
+        code: 'AUTH_RATE_LIMITED',
+        message: 'Too many requests right now. Please wait a moment and try again.',
+        retryable: true,
+        httpStatus: 429,
+      };
+    }
+    if (status !== undefined && status >= 500) {
+      return {
+        status: 'error',
+        code: 'AUTH_UNAVAILABLE',
+        message: 'The account service is temporarily unavailable. Please try again.',
+        retryable: true,
+        httpStatus: status,
+      };
+    }
+    return {
+      status: 'error',
+      code: 'OAUTH_CALLBACK_INVALID',
+      message: 'Your Google sign-in attempt expired or was already used. Please try again.',
+      retryable: true,
+      httpStatus: status,
+    };
+  }
+
   async startGoogleSignIn(options?: {
     signal?: AbortSignal;
   }): Promise<GoogleSignInStartResult> {
@@ -534,36 +609,12 @@ export class HttpAuraApiClient implements AuraApiClient {
       }
 
       if (result?.error) {
-        const status = result.error.status;
-        const code = result.error.code;
-        if (status === 403 && code === 'INVALID_ORIGIN') {
-          return {
-            ok: false,
-            error: {
-              code: 'INVALID_ORIGIN',
-              message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
-              retryable: false,
-            },
-          };
-        }
-        if (status === 429) {
-          return {
-            ok: false,
-            error: {
-              code: 'AUTH_RATE_LIMITED',
-              message: 'Too many attempts. Please wait a moment and try again.',
-              retryable: true,
-            },
-          };
-        }
-        return {
-          ok: false,
-          error: {
-            code: 'AUTH_UNAVAILABLE',
-            message: 'Could not start Google sign-in. Please try again or use your email and password.',
-            retryable: true,
+        return this.mapGoogleStartHttpError(
+          extractSdkHttpError(result.error) ?? {
+            status: result.error.status,
+            code: result.error.code,
           },
-        };
+        );
       }
 
       const url = result?.data?.url;
@@ -599,6 +650,10 @@ export class HttpAuraApiClient implements AuraApiClient {
             retryable: true,
           },
         };
+      }
+      const httpErr = extractSdkHttpError(err);
+      if (httpErr) {
+        return this.mapGoogleStartHttpError(httpErr);
       }
       return {
         ok: false,
@@ -1208,42 +1263,12 @@ export class HttpAuraApiClient implements AuraApiClient {
         }
 
         if (sdkRes?.error) {
-          const status = sdkRes.error.status;
-          const code = sdkRes.error.code;
-          if (status === 403 && code === 'INVALID_ORIGIN') {
-            return {
-              status: 'error',
-              code: 'INVALID_ORIGIN',
-              message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
-              retryable: false,
-              httpStatus: 403,
-            };
-          }
-          if (status === 429) {
-            return {
-              status: 'error',
-              code: 'AUTH_RATE_LIMITED',
-              message: 'Too many requests right now. Please wait a moment and try again.',
-              retryable: true,
-              httpStatus: 429,
-            };
-          }
-          if (status !== undefined && status >= 500) {
-            return {
-              status: 'error',
-              code: 'AUTH_UNAVAILABLE',
-              message: 'The account service is temporarily unavailable. Please try again.',
-              retryable: true,
-              httpStatus: status,
-            };
-          }
-          return {
-            status: 'error',
-            code: 'OAUTH_CALLBACK_INVALID',
-            message: 'Your Google sign-in attempt expired or was already used. Please try again.',
-            retryable: true,
-            httpStatus: status,
-          };
+          return this.mapGoogleCallbackHttpError(
+            extractSdkHttpError(sdkRes.error) ?? {
+              status: sdkRes.error.status,
+              code: sdkRes.error.code,
+            },
+          );
         }
 
         const sdkToken = sdkRes?.data?.session?.token;
@@ -1299,6 +1324,10 @@ export class HttpAuraApiClient implements AuraApiClient {
             message: 'Checking your account timed out. Please try again.',
             retryable: true,
           };
+        }
+        const httpErr = extractSdkHttpError(err);
+        if (httpErr) {
+          return this.mapGoogleCallbackHttpError(httpErr);
         }
         return {
           status: 'error',

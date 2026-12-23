@@ -46,6 +46,47 @@ export interface NeonOAuthSdkResult<T> {
   } | null;
 }
 
+export interface NormalizedSdkHttpError {
+  status?: number;
+  code?: string;
+}
+
+function asHttpStatus(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 400 && value <= 599
+    ? Math.trunc(value)
+    : undefined;
+}
+
+function asErrorCode(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+/**
+ * Extracts HTTP status and provider error code from either a thrown
+ * `@neon/auth` error (`AuthApiError` / `AuthError` carrying raw response fields
+ * under `.error`) or a returned `{ error }` object, without exposing raw
+ * server messages. Returns null for network or non-HTTP failures.
+ */
+export function extractSdkHttpError(err: unknown): NormalizedSdkHttpError | null {
+  if (!err || typeof err !== 'object' || Array.isArray(err)) return null;
+  const record = err as {
+    status?: unknown;
+    code?: unknown;
+    error?: unknown;
+  };
+  const nested =
+    record.error && typeof record.error === 'object' && !Array.isArray(record.error)
+      ? (record.error as { status?: unknown; code?: unknown })
+      : null;
+
+  // Prefer raw response fields under `.error` attached by `@neon/auth`'s
+  // createHttpResponseError over Supabase-normalized top-level fields.
+  const status = asHttpStatus(nested?.status) ?? asHttpStatus(record.status);
+  const code = asErrorCode(nested?.code) ?? asErrorCode(record.code);
+  if (status === undefined) return null;
+  return { status, code };
+}
+
 export interface NeonOAuthSdkClient {
   signIn: {
     social: (input: {
