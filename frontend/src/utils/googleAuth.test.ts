@@ -10,6 +10,7 @@ import {
   extractSdkHttpError,
   getTrustedOAuthCallbacks,
   inspectOAuthCallback,
+  isAccountNotLinkedErrorCode,
   isGoogleSignInEnabled,
   resolveGoogleOAuthRedirectUrl,
   savePendingGoogleOAuth,
@@ -1004,4 +1005,119 @@ test('real @neon/auth SDK google_callback falls back to cookie JWT exchange when
   assert.equal(calls[1].url, `${neonUrl}/get-session`);
   assert.equal(calls[1].credentials, 'include');
   assert.deepEqual(calls.slice(2).map((c) => c.url), [`${API}/auth/session`, `${API}/workspaces`]);
+});
+
+test('account_not_linked is tightly allowlisted across URL inspection and returned/thrown SDK callback errors', async (t) => {
+  assert.equal(isAccountNotLinkedErrorCode('account_not_linked'), true);
+  assert.equal(isAccountNotLinkedErrorCode('  ACCOUNT_NOT_LINKED  '), true);
+  assert.equal(isAccountNotLinkedErrorCode('account_not_linked_extra'), false);
+  assert.equal(isAccountNotLinkedErrorCode('account not linked'), false);
+  assert.equal(isAccountNotLinkedErrorCode(''), false);
+  assert.equal(isAccountNotLinkedErrorCode(null), false);
+
+  assert.deepEqual(
+    inspectOAuthCallback('?error=account_not_linked&error_description=alice@example.com&neon_auth_session_verifier=should-ignore'),
+    { kind: 'error', cancelled: false, category: 'account_not_linked' },
+  );
+  assert.deepEqual(
+    inspectOAuthCallback('?error=%20ACCOUNT_NOT_LINKED%20&error_description=raw-secret'),
+    { kind: 'error', cancelled: false, category: 'account_not_linked' },
+  );
+  assert.deepEqual(
+    inspectOAuthCallback('?error=account_not_linked_extra&error_description=raw'),
+    { kind: 'error', cancelled: false },
+  );
+
+  // Returned SDK error (with and without HTTP status) and thrown AuthApiError-like error
+  const variants: Array<{
+    name: string;
+    setup: () => NeonOAuthSdkClient['getSession'];
+    expectedCode: string;
+    expectedRetryable: boolean;
+  }> = [
+    {
+      name: 'returned 403 account_not_linked',
+      setup: () => async () => ({
+        data: null,
+        error: { status: 403, code: 'ACCOUNT_NOT_LINKED', message: 'alice@example.com raw token' },
+      }),
+      expectedCode: 'ACCOUNT_NOT_LINKED',
+      expectedRetryable: false,
+    },
+    {
+      name: 'returned statusless account_not_linked',
+      setup: () => async () => ({
+        data: null,
+        error: { code: 'account_not_linked', message: 'raw secret' },
+      }),
+      expectedCode: 'ACCOUNT_NOT_LINKED',
+      expectedRetryable: false,
+    },
+    {
+      name: 'thrown nested error account_not_linked',
+      setup: () => async () => {
+        throw Object.assign(new Error('outer raw msg'), {
+          status: 400,
+          code: 'oauth_error',
+          error: { status: 409, code: 'account_not_linked', message: 'secret@example.com' },
+        });
+      },
+      expectedCode: 'ACCOUNT_NOT_LINKED',
+      expectedRetryable: false,
+    },
+    {
+      name: 'returned 503 with account_not_linked code stays outage error',
+      setup: () => async () => ({
+        data: null,
+        error: { status: 503, code: 'account_not_linked', message: 'outage detail' },
+      }),
+      expectedCode: 'AUTH_UNAVAILABLE',
+      expectedRetryable: true,
+    },
+    {
+      name: 'returned 429 with account_not_linked code stays rate limited',
+      setup: () => async () => ({
+        data: null,
+        error: { status: 429, code: 'account_not_linked', message: 'rate limit detail' },
+      }),
+      expectedCode: 'AUTH_RATE_LIMITED',
+      expectedRetryable: true,
+    },
+    {
+      name: 'near-miss error code stays generic invalid callback',
+      setup: () => async () => ({
+        data: null,
+        error: { status: 400, code: 'account_not_linked_extra', message: 'raw' },
+      }),
+      expectedCode: 'OAUTH_CALLBACK_INVALID',
+      expectedRetryable: true,
+    },
+  ];
+
+  for (const variant of variants) {
+    const env = withMockWindow('https://app.example.test/?neon_auth_session_verifier=v-link');
+    try {
+      const client = new HttpAuraApiClient(API, NEON, {
+        googleAuth: {
+          enabled: true,
+          getOrigin: () => 'https://app.example.test',
+          loadClient: async () => ({
+            signIn: { social: async () => ({ data: null, error: null }) },
+            getSession: variant.setup(),
+          }),
+        },
+      });
+      const res = await client.authenticate({ kind: 'google_callback' });
+      assert.equal(res.status, 'error', variant.name);
+      if (res.status === 'error') {
+        assert.equal(res.code, variant.expectedCode, variant.name);
+        assert.equal(res.retryable, variant.expectedRetryable, variant.name);
+        assert.doesNotMatch(res.message, /alice@example\.com|secret@example\.com|raw|account_not_linked|token/i, variant.name);
+      }
+      assert.equal(env.fakeWindow.location.search, '', variant.name);
+    } finally {
+      env.restore();
+    }
+  }
+  t.mock.restoreAll();
 });

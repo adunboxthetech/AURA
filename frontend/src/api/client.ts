@@ -5,6 +5,7 @@ import {
   createLazyGoogleAuthDriver,
   extractSdkHttpError,
   getTrustedOAuthCallbacks,
+  isAccountNotLinkedErrorCode,
   resolveGoogleOAuthRedirectUrl,
   stripOAuthCallbackParams,
   type GoogleAuthDriver,
@@ -543,6 +544,16 @@ export class HttpAuraApiClient implements AuraApiClient {
         code: 'AUTH_UNAVAILABLE',
         message: 'The account service is temporarily unavailable. Please try again.',
         retryable: true,
+        httpStatus: status,
+      };
+    }
+    if (isAccountNotLinkedErrorCode(code)) {
+      return {
+        status: 'error',
+        code: 'ACCOUNT_NOT_LINKED',
+        message:
+          'This Google account could not be linked automatically. Sign in with your email and password to keep your existing spaces.',
+        retryable: false,
         httpStatus: status,
       };
     }

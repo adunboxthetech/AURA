@@ -12,6 +12,7 @@ export const PENDING_GOOGLE_OAUTH_KEY = 'aura:oauth_pending';
 export const PENDING_GOOGLE_OAUTH_TTL_MS = 10 * 60 * 1000;
 const MAX_CLOCK_SKEW_MS = 60 * 1000;
 export const NEON_SOCIAL_INIT_PATH_SUFFIX = '/sign-in/social/init';
+export const ACCOUNT_NOT_LINKED_ERROR_CODE = 'account_not_linked';
 
 export const OAUTH_CALLBACK_PARAMS = [
   'neon_auth_session_verifier',
@@ -32,11 +33,20 @@ export interface PendingGoogleOAuthRecord {
   intent: PendingGoogleSpaceIntent | null;
 }
 
+export type OAuthCallbackErrorCategory = 'account_not_linked';
+
 export type OAuthCallbackInspection =
   | { kind: 'none' }
   | { kind: 'verifier' }
-  | { kind: 'error'; cancelled: boolean }
+  | { kind: 'error'; cancelled: boolean; category?: OAuthCallbackErrorCategory }
   | { kind: 'incomplete' };
+
+export function isAccountNotLinkedErrorCode(code: unknown): boolean {
+  return (
+    typeof code === 'string' &&
+    code.trim().toLowerCase() === ACCOUNT_NOT_LINKED_ERROR_CODE
+  );
+}
 
 export interface NeonOAuthSdkResult<T> {
   data?: T | null;
@@ -337,6 +347,9 @@ export function inspectOAuthCallback(
       rawCode === 'cancelled' ||
       rawCode === 'canceled' ||
       rawCode === 'user_cancelled';
+    if (isAccountNotLinkedErrorCode(rawCode)) {
+      return { kind: 'error', cancelled: false, category: 'account_not_linked' };
+    }
     return { kind: 'error', cancelled };
   }
 

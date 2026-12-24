@@ -1733,6 +1733,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
             onModeChange={handleAuthModeChange}
             isOfflineDemo={apiClient.isOfflineDemo}
             googleSignInEnabled={googleSignInEnabled}
+            preferEmailSignIn={authSnapshot.authModalSource === 'oauth_recovery'}
             verificationMessage={
               authState.status === 'verification_required' ? authState.message : null
             }

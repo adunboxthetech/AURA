@@ -303,29 +303,47 @@ export const SpacesHome = memo(function SpacesHome({
               <div className="relative">
                 <Squircle
                   radius={16}
-                  surface="card"
+                  surface={oauthNotice.kind === 'account_not_linked' ? 'accent' : 'card'}
                   role="alert"
-                  className="px-4 py-3 bg-white dark:bg-[#09090B] flex flex-wrap items-center justify-between gap-3 text-xs text-[#3F3F46] dark:text-[#D4D4D8]"
+                  className={`px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+                    oauthNotice.kind === 'account_not_linked'
+                      ? 'bg-[#E2A44D]/12 text-[#3F2A0A] dark:text-[#F6DFB7]'
+                      : 'bg-white dark:bg-[#09090B] text-[#3F3F46] dark:text-[#D4D4D8]'
+                  }`}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <AlertCircle className="w-4 h-4 text-[#A66A14] dark:text-[#E2A44D] shrink-0" aria-hidden="true" />
-                    <span>{oauthNotice.message}</span>
+                  <div className="flex items-start gap-2.5 min-w-0 max-w-2xl">
+                    <AlertCircle className="w-4 h-4 mt-0.5 text-[#A66A14] dark:text-[#E2A44D] shrink-0" aria-hidden="true" />
+                    <div className="space-y-1 min-w-0">
+                      <p className={oauthNotice.kind === 'account_not_linked' ? 'font-medium leading-relaxed' : 'leading-relaxed'}>
+                        {oauthNotice.message}
+                      </p>
+                      {oauthNotice.detail && (
+                        <p className="text-[11px] leading-relaxed text-[#5F461B] dark:text-[#D9C7A8]">
+                          {oauthNotice.detail}
+                        </p>
+                      )}
+                    </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => onOpenAuthModal('signin', 'header')}
+                      onClick={() =>
+                        onOpenAuthModal(
+                          'signin',
+                          oauthNotice.kind === 'account_not_linked' ? 'oauth_recovery' : 'header',
+                        )
+                      }
                       onPointerEnter={onPreloadAuthModal}
-                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity"
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
                     >
-                      Sign in
+                      {oauthNotice.kind === 'account_not_linked' ? 'Sign in with email' : 'Sign in'}
                     </button>
                     {onDismissOAuthNotice && (
                       <button
                         type="button"
                         onClick={onDismissOAuthNotice}
                         aria-label="Dismiss sign-in notice"
-                        className="p-1 rounded-lg text-[#71717A] hover:text-[#141518] dark:hover:text-white"
+                        className="p-1 rounded-lg text-[#71717A] hover:text-[#141518] dark:hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
                       >
                         <X className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>

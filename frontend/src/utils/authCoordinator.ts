@@ -57,12 +57,26 @@ export interface CreateSpaceErrorState {
   uncertain: boolean;
 }
 
-export type AuthModalSource = 'header' | 'space_intent' | 'demo' | 'guest_prompt';
+export type AuthModalSource =
+  | 'header'
+  | 'space_intent'
+  | 'demo'
+  | 'guest_prompt'
+  | 'oauth_recovery';
 
 export interface OAuthNoticeState {
-  kind: 'cancelled' | 'error';
+  kind: 'cancelled' | 'error' | 'account_not_linked';
   message: string;
+  detail?: string;
 }
+
+const ACCOUNT_NOT_LINKED_NOTICE: OAuthNoticeState = {
+  kind: 'account_not_linked',
+  message:
+    'This Google account could not be linked automatically. Sign in with your email and password to keep your existing spaces.',
+  detail:
+    'Retrying Google here may reuse the same account. To pick a different Google account, use a private window or another browser profile.',
+};
 
 export interface AuthCoordinatorSnapshot {
   auth: AuthUiState;
@@ -290,15 +304,28 @@ export class AuthCoordinator {
           this.pendingOAuthState = { kind: 'verifier', intent: pending.intent };
         } else if (callback.kind !== 'none') {
           stripOAuthCallbackParams();
-          const cancelled = callback.kind === 'error' && callback.cancelled;
-          this.emit({
-            oauthNotice: {
-              kind: cancelled ? 'cancelled' : 'error',
-              message: cancelled
-                ? 'Google sign-in was cancelled. You can try again or use your email and password.'
-                : 'Google sign-in did not complete. Please try again or use your email and password.',
-            },
-          });
+          if (
+            callback.kind === 'error' &&
+            callback.category === 'account_not_linked' &&
+            pending
+          ) {
+            this.emit({
+              oauthNotice: ACCOUNT_NOT_LINKED_NOTICE,
+              pendingIntent: null,
+              createError: null,
+            });
+          } else {
+            const cancelled = callback.kind === 'error' && callback.cancelled;
+            this.emit({
+              oauthNotice: {
+                kind: cancelled ? 'cancelled' : 'error',
+                message: cancelled
+                  ? 'Google sign-in was cancelled. You can try again or use your email and password.'
+                  : 'Google sign-in did not complete. Please try again or use your email and password.',
+              },
+              ...(pending ? { pendingIntent: null } : {}),
+            });
+          }
         } else if (pending) {
           // Back and ordinary reloads can restore a cookie from another account.
           // Only a verifier return may resume a draft automatically.
@@ -361,6 +388,11 @@ export class AuthCoordinator {
       if (activeOAuth) {
         clearPendingGoogleOAuth();
       }
+      if (activeOAuth?.kind === 'verifier' && result.code === 'ACCOUNT_NOT_LINKED') {
+        this.emit({ oauthNotice: ACCOUNT_NOT_LINKED_NOTICE });
+        this.clearPrivateAccount({ status: 'guest' }, true);
+        return;
+      }
       if (result.code === 'ACCOUNT_CHANGED' || result.code === 'INVALID_AUTH_SUBJECT') {
         this.clearPrivateAccount({
           status: 'auth_error',
@@ -399,6 +431,8 @@ export class AuthCoordinator {
       allowDraftResume && activeOAuth?.intent && !this.snapshot.pendingIntent
         ? activeOAuth.intent
         : undefined;
+    const clearOAuthNotice =
+      activeOAuth !== null || this.snapshot.oauthNotice?.kind === 'account_not_linked';
     this.emit({
       auth: {
         status: 'verified_list_pending',
@@ -406,7 +440,7 @@ export class AuthCoordinator {
         webSearchAvailable,
       },
       signOutError: null,
-      ...(activeOAuth ? { oauthNotice: null } : {}),
+      ...(clearOAuthNotice ? { oauthNotice: null } : {}),
       ...(dropPendingIntent
         ? { pendingIntent: null }
         : restoredIntent
@@ -506,10 +540,14 @@ export class AuthCoordinator {
     }
     this.emit({
       authModalOpen: true,
-      authModalMode: mode,
+      authModalMode: source === 'oauth_recovery' ? 'signin' : mode,
       authModalSource: source,
       oauthNotice: null,
-      ...(pendingIntent !== undefined ? { pendingIntent } : {}),
+      ...(source === 'oauth_recovery'
+        ? { pendingIntent: null, createError: null }
+        : pendingIntent !== undefined
+          ? { pendingIntent }
+          : {}),
     });
   }
 
@@ -554,6 +592,7 @@ export class AuthCoordinator {
     this.pendingOAuthState = null;
     this.emit({
       authModalOpen: false,
+      authModalSource: 'header',
       pendingIntent: null,
       createError: null,
     });
@@ -721,6 +760,7 @@ export class AuthCoordinator {
         webSearchAvailable,
       },
       authModalOpen: false,
+      authModalSource: 'header',
       signOutError: null,
       ...(accountSwitched ? { pendingIntent: null, createError: null } : {}),
     });
