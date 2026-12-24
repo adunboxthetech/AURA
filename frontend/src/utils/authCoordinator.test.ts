@@ -10,6 +10,7 @@ import type { Workspace } from '../types/contracts';
 import { AuthCoordinator } from './authCoordinator';
 import {
   PENDING_GOOGLE_OAUTH_KEY,
+  PENDING_GOOGLE_OAUTH_TTL_MS,
   savePendingGoogleOAuth,
 } from './googleAuth';
 
@@ -899,6 +900,260 @@ test('dismissing modal during Google sign-in cancels attempt and clears pending 
     assert.equal(env.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
     assert.equal(coord.getSnapshot().pendingIntent, null);
     assert.equal(coord.getSnapshot().authModalOpen, false);
+  } finally {
+    env.restore();
+  }
+});
+
+test('same-tab account_not_linked strips params, drops draft, recovers to original password owner, and resets on refresh', async () => {
+  const callbackUrl =
+    'https://app.example.test/?error=account_not_linked&error_description=student%40uni.edu+raw+token&keep=1#home';
+  const env = withFakeBrowser(callbackUrl);
+  try {
+    savePendingGoogleOAuth(
+      { kind: 'new_space', name: 'Abandoned Draft Space' },
+      Date.now(),
+      env.fakeWindow.sessionStorage as unknown as Storage,
+    );
+    const created: string[] = [];
+    const existingSpace = makeWs('ws-existing-1', 'Existing DBMS Notes');
+    const client = createFakeClient({
+      isGoogleSignInEnabled: () => true,
+      authenticate: async (intent) => {
+        if (intent.kind === 'signin') {
+          return {
+            status: 'verified',
+            session: { user: { id: 'owner-password-1', email: 'student@uni.edu' }, web_search_available: false },
+            spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [existingSpace] }),
+            attemptId: 2,
+          };
+        }
+        return { status: 'guest' };
+      },
+      createWorkspace: async (name) => {
+        created.push(name);
+        return makeWs('ws-abandoned', name);
+      },
+    });
+
+    const coord = new AuthCoordinator(client);
+    coord.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(env.fakeWindow.location.href, 'https://app.example.test/?keep=1#home');
+    assert.equal(env.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
+    assert.equal(coord.getSnapshot().auth.status, 'guest');
+    assert.equal(coord.getSnapshot().pendingIntent, null);
+    const notice = coord.getSnapshot().oauthNotice;
+    assert.equal(notice?.kind, 'account_not_linked');
+    assert.match(notice?.message ?? '', /email and password/i);
+    assert.match(notice?.detail ?? '', /private window|browser profile/i);
+    assert.doesNotMatch(`${notice?.message ?? ''} ${notice?.detail ?? ''}`, /account_not_linked|student@uni\.edu|token|raw/i);
+
+    // Clicking recovery CTA opens signin in oauth_recovery mode with no pending draft
+    coord.openAuthModal('signin', 'oauth_recovery');
+    assert.equal(coord.getSnapshot().authModalOpen, true);
+    assert.equal(coord.getSnapshot().authModalMode, 'signin');
+    assert.equal(coord.getSnapshot().authModalSource, 'oauth_recovery');
+    assert.equal(coord.getSnapshot().oauthNotice, null);
+    assert.equal(coord.getSnapshot().pendingIntent, null);
+
+    // Submitting password restores original owner and spaces without creating abandoned draft
+    const res = await coord.submitCredentials('signin', 'student@uni.edu', 'correct-password');
+    assert.equal(res.ok, true);
+    await new Promise((r) => setTimeout(r, 20));
+    const auth = coord.getSnapshot().auth;
+    assert.equal(auth.status, 'verified_ready');
+    if (auth.status === 'verified_ready') {
+      assert.equal(auth.user.id, 'owner-password-1');
+      assert.deepEqual(auth.spaces.map((s) => s.id), ['ws-existing-1']);
+    }
+    assert.deepEqual(created, []);
+    assert.equal(coord.getSnapshot().authModalSource, 'header');
+  } finally {
+    env.restore();
+  }
+
+  // Hard refresh after stripping URL params produces clean guest state with no error notice
+  const refreshEnv = withFakeBrowser('https://app.example.test/?keep=1#home');
+  try {
+    const coord = new AuthCoordinator(createFakeClient({ isGoogleSignInEnabled: () => true }));
+    coord.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(coord.getSnapshot().auth.status, 'guest');
+    assert.equal(coord.getSnapshot().oauthNotice, null);
+    assert.equal(coord.getSnapshot().pendingIntent, null);
+  } finally {
+    refreshEnv.restore();
+  }
+});
+
+test('unsolicited or expired account_not_linked falls back to generic notice and never reveals linking context', async () => {
+  const cases = [
+    {
+      name: 'missing pending marker',
+      setup: (_s: Storage) => {},
+    },
+    {
+      name: 'expired pending marker',
+      setup: (s: Storage) => {
+        savePendingGoogleOAuth(
+          { kind: 'new_space', name: 'Stale Draft' },
+          Date.now() - PENDING_GOOGLE_OAUTH_TTL_MS - 5_000,
+          s,
+        );
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    const env = withFakeBrowser('https://app.example.test/?error=account_not_linked&error_description=LEAK@uni.edu');
+    try {
+      c.setup(env.fakeWindow.sessionStorage as unknown as Storage);
+      const coord = new AuthCoordinator(createFakeClient({ isGoogleSignInEnabled: () => true }));
+      coord.startInitialLoad();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(env.fakeWindow.location.search, '', c.name);
+      assert.equal(env.store.has(PENDING_GOOGLE_OAUTH_KEY), false, c.name);
+      assert.equal(coord.getSnapshot().oauthNotice?.kind, 'error', c.name);
+      assert.equal(coord.getSnapshot().oauthNotice?.detail, undefined, c.name);
+      assert.match(coord.getSnapshot().oauthNotice?.message ?? '', /Google sign-in did not complete/, c.name);
+      assert.doesNotMatch(coord.getSnapshot().oauthNotice?.message ?? '', /linked|LEAK@uni\.edu|account_not_linked/i, c.name);
+    } finally {
+      env.restore();
+    }
+  }
+});
+
+test('existing authenticated session clears account_not_linked notice without dropping session', async () => {
+  const env = withFakeBrowser('https://app.example.test/?error=account_not_linked&error_description=raw');
+  try {
+    savePendingGoogleOAuth(
+      { kind: 'new_space', name: 'Should Not Create' },
+      Date.now(),
+      env.fakeWindow.sessionStorage as unknown as Storage,
+    );
+    const existingSpace = makeWs('ws-signed-in', 'My Existing Course');
+    const created: string[] = [];
+    const coord = new AuthCoordinator(
+      createFakeClient({
+        isGoogleSignInEnabled: () => true,
+        authenticate: async () => ({
+          status: 'verified',
+          session: { user: { id: 'already-signed-in', email: 'me@uni.edu' } },
+          spaces: Promise.resolve<SpacesLoadResult>({ status: 'ok', items: [existingSpace] }),
+          attemptId: 1,
+        }),
+        createWorkspace: async (name) => {
+          created.push(name);
+          return makeWs('ws-wrong', name);
+        },
+      }),
+    );
+    coord.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(env.fakeWindow.location.search, '');
+    assert.equal(env.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
+    assert.equal(coord.getSnapshot().oauthNotice, null);
+    assert.equal(coord.getSnapshot().pendingIntent, null);
+    const auth = coord.getSnapshot().auth;
+    assert.equal(auth.status, 'verified_ready');
+    if (auth.status === 'verified_ready') {
+      assert.equal(auth.user.id, 'already-signed-in');
+      assert.deepEqual(auth.spaces.map((s) => s.id), ['ws-signed-in']);
+    }
+    assert.deepEqual(created, []);
+  } finally {
+    env.restore();
+  }
+});
+
+test('SDK ACCOUNT_NOT_LINKED on verifier callback routes to recovery notice and guest state', async () => {
+  const env = withFakeBrowser('https://app.example.test/?neon_auth_session_verifier=v-unlinked');
+  try {
+    savePendingGoogleOAuth(
+      { kind: 'new_space', name: 'SDK Unlinked Draft' },
+      Date.now(),
+      env.fakeWindow.sessionStorage as unknown as Storage,
+    );
+    const coord = new AuthCoordinator(
+      createFakeClient({
+        isGoogleSignInEnabled: () => true,
+        authenticate: async () => ({
+          status: 'error',
+          code: 'ACCOUNT_NOT_LINKED',
+          message: 'This Google account could not be linked automatically.',
+          retryable: false,
+        }),
+      }),
+    );
+    coord.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(env.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
+    assert.equal(coord.getSnapshot().auth.status, 'guest');
+    assert.equal(coord.getSnapshot().pendingIntent, null);
+    assert.equal(coord.getSnapshot().oauthNotice?.kind, 'account_not_linked');
+    assert.match(coord.getSnapshot().oauthNotice?.detail ?? '', /private window|browser profile/i);
+  } finally {
+    env.restore();
+  }
+});
+
+test('repeat account_not_linked failure recovers cleanly without leaking stale draft or getting stuck', async () => {
+  const env1 = withFakeBrowser('https://app.example.test/?error=account_not_linked');
+  try {
+    savePendingGoogleOAuth(
+      { kind: 'new_space', name: 'Draft 1' },
+      Date.now(),
+      env1.fakeWindow.sessionStorage as unknown as Storage,
+    );
+    const coord1 = new AuthCoordinator(createFakeClient({ isGoogleSignInEnabled: () => true }));
+    coord1.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(coord1.getSnapshot().oauthNotice?.kind, 'account_not_linked');
+    coord1.openAuthModal('signin', 'oauth_recovery');
+    coord1.dismissAuthModal();
+    assert.equal(coord1.getSnapshot().authModalSource, 'header');
+    assert.equal(coord1.getSnapshot().pendingIntent, null);
+  } finally {
+    env1.restore();
+  }
+
+  const env2 = withFakeBrowser('https://app.example.test/?error=account_not_linked');
+  try {
+    savePendingGoogleOAuth(
+      { kind: 'new_space', name: 'Draft 2' },
+      Date.now(),
+      env2.fakeWindow.sessionStorage as unknown as Storage,
+    );
+    const coord2 = new AuthCoordinator(createFakeClient({ isGoogleSignInEnabled: () => true }));
+    coord2.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(coord2.getSnapshot().oauthNotice?.kind, 'account_not_linked');
+    assert.equal(env2.fakeWindow.location.search, '');
+    assert.equal(env2.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
+    assert.equal(coord2.getSnapshot().pendingIntent, null);
+  } finally {
+    env2.restore();
+  }
+});
+
+test('disabled mode ignores account_not_linked notice while still stripping callback params and pending marker', async () => {
+  const env = withFakeBrowser('https://app.example.test/?error=account_not_linked&error_description=RAW');
+  try {
+    savePendingGoogleOAuth(
+      { kind: 'new_space', name: 'Disabled Draft' },
+      Date.now(),
+      env.fakeWindow.sessionStorage as unknown as Storage,
+    );
+    const coord = new AuthCoordinator(createFakeClient({ isGoogleSignInEnabled: () => false }));
+    coord.startInitialLoad();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(env.fakeWindow.location.search, '');
+    assert.equal(env.store.has(PENDING_GOOGLE_OAUTH_KEY), false);
+    assert.equal(coord.getSnapshot().oauthNotice, null);
   } finally {
     env.restore();
   }

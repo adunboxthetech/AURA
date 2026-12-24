@@ -10,7 +10,9 @@ import {
   extractSdkHttpError,
   getTrustedOAuthCallbacks,
   inspectOAuthCallback,
+  isAccountNotLinkedErrorCode,
   isGoogleSignInEnabled,
+  resolveGoogleOAuthRedirectUrl,
   savePendingGoogleOAuth,
   stripOAuthCallbackParams,
   type GoogleAuthDriver,
@@ -779,4 +781,343 @@ test('real @neon/auth SDK successful google_callback exchanges verifier and over
   }
   assert.ok(started.some((u) => u.startsWith(`${neonUrl}/get-session`)));
   assert.deepEqual(started.slice(1), [`${API}/auth/session`, `${API}/workspaces`]);
+});
+
+test('resolveGoogleOAuthRedirectUrl allows only Google OAuth or exact Neon managed init URL', () => {
+  const neon = 'https://ep-frosty.neonauth.us-east-2.aws.neon.tech/neondb/auth';
+  const initUrl = `${neon}/sign-in/social/init?state=s-1&nonce=n-2`;
+  assert.equal(resolveGoogleOAuthRedirectUrl(initUrl, neon)?.href, initUrl);
+  assert.equal(resolveGoogleOAuthRedirectUrl(initUrl, `${neon}/`)?.href, initUrl);
+  assert.equal(
+    resolveGoogleOAuthRedirectUrl(`${neon}:443/sign-in/social/init?state=s-1`, neon),
+    null,
+  );
+  assert.equal(
+    resolveGoogleOAuthRedirectUrl(
+      'https://ep-frosty.neonauth.us-east-2.aws.neon.tech:443/neondb/auth/sign-in/social/init?state=s-1',
+      neon,
+    )?.href,
+    'https://ep-frosty.neonauth.us-east-2.aws.neon.tech/neondb/auth/sign-in/social/init?state=s-1',
+  );
+  assert.equal(
+    resolveGoogleOAuthRedirectUrl(
+      'https://auth.example.test/sign-in/social/init?state=root',
+      'https://auth.example.test',
+    )?.href,
+    'https://auth.example.test/sign-in/social/init?state=root',
+  );
+  assert.equal(
+    resolveGoogleOAuthRedirectUrl('https://accounts.google.com/o/oauth2/v2/auth?client_id=1', neon)?.href,
+    'https://accounts.google.com/o/oauth2/v2/auth?client_id=1',
+  );
+
+  const rejected: Array<[string | null | undefined, string | null | undefined]> = [
+    [undefined, neon],
+    ['', neon],
+    [` ${initUrl}`, neon],
+    [`${initUrl}\n`, neon],
+    [`/neondb/auth/sign-in/social/init?state=1`, neon],
+    ['//accounts.google.com/o/oauth2/v2/auth', neon],
+    [`//ep-frosty.neonauth.us-east-2.aws.neon.tech/neondb/auth/sign-in/social/init`, neon],
+    [`http://accounts.google.com/o/oauth2/v2/auth`, neon],
+    [`http://ep-frosty.neonauth.us-east-2.aws.neon.tech/neondb/auth/sign-in/social/init`, neon],
+    ['javascript:alert(1)', neon],
+    ['data:text/html,<script>alert(1)</script>', neon],
+    ['https://user:pass@accounts.google.com/o/oauth2/v2/auth', neon],
+    ['https://:@accounts.google.com/o/oauth2/v2/auth', neon],
+    [`https://user:pass@ep-frosty.neonauth.us-east-2.aws.neon.tech/neondb/auth/sign-in/social/init`, neon],
+    [`https://user:@ep-frosty.neonauth.us-east-2.aws.neon.tech/neondb/auth/sign-in/social/init`, neon],
+    [`https://:@ep-frosty.neonauth.us-east-2.aws.neon.tech/neondb/auth/sign-in/social/init`, neon],
+    ['https://accounts.google.com\\evil', neon],
+    ['https://ep-frosty.neonauth.us-east-2.aws.neon.tech\\neondb\\auth\\sign-in\\social\\init', neon],
+    ['https://accounts.google.com.example.test/o/oauth2/v2/auth', neon],
+    ['https://accounts.google.com:8443/o/oauth2/v2/auth', neon],
+    ['https://evil.example.test/neondb/auth/sign-in/social/init', neon],
+    ['https://ep-frosty.neonauth.us-east-2.aws.neon.tech.evil.test/neondb/auth/sign-in/social/init', neon],
+    ['https://other.neonauth.us-east-2.aws.neon.tech/neondb/auth/sign-in/social/init', neon],
+    ['https://ep-frosty.neonauth.us-east-2.aws.neon.tech:8443/neondb/auth/sign-in/social/init', neon],
+    [`${neon}/sign-in/social/init/`, neon],
+    [`${neon}/sign-in/social/init/extra`, neon],
+    [`${neon}/sign-in/social/init-evil`, neon],
+    [`${neon}/sign-in/social`, neon],
+    [`${neon}/callback/google`, neon],
+    [`${neon}/sign-out`, neon],
+    ['https://ep-frosty.neonauth.us-east-2.aws.neon.tech/otherdb/auth/sign-in/social/init', neon],
+    [`${neon}//sign-in/social/init`, neon],
+    [`${neon}/sign-in/social/../social/init`, neon],
+    [`${neon}/sign-in%2fsocial/init`, neon],
+    [`${neon}/SIGN-IN/SOCIAL/INIT`, neon],
+    [initUrl, undefined],
+    [initUrl, `http://ep-frosty.neonauth.us-east-2.aws.neon.tech/neondb/auth`],
+    [initUrl, `https://user:pass@ep-frosty.neonauth.us-east-2.aws.neon.tech/neondb/auth`],
+    [initUrl, `${neon}?x=1`],
+    [initUrl, `${neon}#frag`],
+  ];
+  for (const [candidate, configuredNeon] of rejected) {
+    assert.equal(
+      resolveGoogleOAuthRedirectUrl(candidate, configuredNeon),
+      null,
+      `Expected reject for ${String(candidate)} with neon=${String(configuredNeon)}`,
+    );
+  }
+});
+
+test('real @neon/auth SDK startGoogleSignIn follows managed init redirect and rejects untrusted destinations', async (t) => {
+  const neonUrl = 'https://auth-managed-init.example.test/neondb/auth';
+  const origin = 'https://preview.example.test/';
+  const managedInitUrl = `${neonUrl}/sign-in/social/init?state=state-opaque&challenge=c-1`;
+  const env = withMockWindow(origin, { browserGlobals: true });
+  t.after(env.restore);
+
+  let nextResponseUrl = managedInitUrl;
+  const capturedRequests: Array<{ url: string; method?: string; credentials?: RequestCredentials; body?: string }> = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, options?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    capturedRequests.push({
+      url,
+      method: options?.method,
+      credentials: options?.credentials,
+      body: typeof options?.body === 'string' ? options.body : undefined,
+    });
+    return Response.json({ url: nextResponseUrl, redirect: false }, { status: 200 });
+  });
+
+  const client = new HttpAuraApiClient(API, neonUrl, {
+    googleAuth: {
+      enabled: true,
+      getOrigin: () => 'https://preview.example.test',
+      loadClient: async () => createGoogleAuthClient(neonUrl),
+    },
+  });
+
+  const ok = await client.startGoogleSignIn();
+  assert.deepEqual(ok, { ok: true });
+  assert.equal(env.fakeWindow.location.href, managedInitUrl);
+  assert.equal(capturedRequests.length, 1);
+  assert.equal(capturedRequests[0].url, `${neonUrl}/sign-in/social`);
+  assert.equal(capturedRequests[0].method, 'POST');
+  assert.equal(capturedRequests[0].credentials, 'include');
+  assert.deepEqual(JSON.parse(capturedRequests[0].body ?? '{}'), {
+    provider: 'google',
+    callbackURL: origin,
+    errorCallbackURL: origin,
+    disableRedirect: true,
+  });
+
+  const badUrls = [
+    'https://attacker.example.test/neondb/auth/sign-in/social/init?state=1',
+    `${neonUrl}/callback/google?state=1`,
+    '/neondb/auth/sign-in/social/init?state=1',
+    `http://auth-managed-init.example.test/neondb/auth/sign-in/social/init?state=1`,
+    `https://user:pass@auth-managed-init.example.test/neondb/auth/sign-in/social/init?state=1`,
+  ];
+  for (const badUrl of badUrls) {
+    env.fakeWindow.location.href = origin;
+    nextResponseUrl = badUrl;
+    const blocked = await client.startGoogleSignIn();
+    assert.equal(blocked.ok, false, badUrl);
+    if (!blocked.ok) {
+      assert.equal(blocked.error?.code, 'AUTH_UNAVAILABLE', badUrl);
+    }
+    assert.equal(env.fakeWindow.location.href, origin, badUrl);
+  }
+});
+
+test('late managed init redirect cannot navigate after cancel or timeout', async (t) => {
+  const origin = 'https://preview.example.test/';
+  const env = withMockWindow(origin);
+  t.after(env.restore);
+  const controller = new AbortController();
+  const managedInitUrl = `${NEON}/sign-in/social/init?state=late`;
+  const driver: GoogleAuthDriver = {
+    enabled: true,
+    getOrigin: () => origin,
+    loadClient: async () => ({
+      signIn: {
+        social: async () => {
+          controller.abort();
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return { data: { url: managedInitUrl, redirect: false } };
+        },
+      },
+      getSession: async () => ({ data: null }),
+    }),
+  };
+  const client = new HttpAuraApiClient(API, NEON, { googleAuth: driver, authTimeoutMs: 5 });
+  const cancelled = await client.startGoogleSignIn({ signal: controller.signal });
+  assert.deepEqual(cancelled, { ok: false, superseded: true });
+  const timedOut = await client.startGoogleSignIn();
+  assert.equal(timedOut.ok, false);
+  if (!timedOut.ok) assert.equal(timedOut.error?.code, 'AUTH_TIMEOUT');
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(env.fakeWindow.location.href, origin);
+});
+
+test('real @neon/auth SDK google_callback falls back to cookie JWT exchange when header is absent', async (t) => {
+  const neonUrl = 'https://auth-cb-opaque-real.example.test/neondb/auth';
+  const jwt = makeJwt('user-real-opaque-1');
+  const env = withMockWindow(
+    'https://studywithaura.vercel.app/?neon_auth_session_verifier=v-sdk-opaque',
+    { browserGlobals: true },
+  );
+  t.after(env.restore);
+
+  const calls: Array<{ url: string; credentials?: RequestCredentials; cache?: RequestCache }> = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, options?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    calls.push({ url, credentials: options?.credentials, cache: options?.cache });
+    if (url.startsWith(`${neonUrl}/get-session`)) {
+      if (new URL(url).searchParams.get('neon_auth_session_verifier') === 'v-sdk-opaque') {
+        return Response.json(
+          { session: { token: 'opaque-id' }, user: { id: 'user-real-opaque-1', email: 'o@uni.edu' } },
+          { status: 200 },
+        );
+      }
+      return Response.json({}, { status: 200, headers: { 'set-auth-jwt': jwt } });
+    }
+    assert.equal(new Headers(options?.headers).get('Authorization'), `Bearer ${jwt}`);
+    if (url === `${API}/auth/session`) {
+      return Response.json({ user: { id: 'user-real-opaque-1', email: 'o@uni.edu' }, web_search_available: false });
+    }
+    if (url === `${API}/workspaces`) {
+      return Response.json({ items: [] });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const client = new HttpAuraApiClient(API, neonUrl, {
+    googleAuth: {
+      enabled: true,
+      getOrigin: () => 'https://studywithaura.vercel.app',
+      loadClient: async () => createGoogleAuthClient(neonUrl),
+    },
+  });
+  const res = await client.authenticate({ kind: 'google_callback' });
+  assert.equal(res.status, 'verified');
+  assert.equal(env.fakeWindow.location.search, '');
+  if (res.status === 'verified') {
+    assert.equal(res.session.user.id, 'user-real-opaque-1');
+    assert.deepEqual(await res.spaces, { status: 'ok', items: [] });
+  }
+  assert.equal(new URL(calls[0].url).searchParams.get('neon_auth_session_verifier'), 'v-sdk-opaque');
+  assert.equal(calls[0].credentials, 'include');
+  assert.equal(calls[0].cache, 'no-store');
+  assert.equal(calls[1].url, `${neonUrl}/get-session`);
+  assert.equal(calls[1].credentials, 'include');
+  assert.deepEqual(calls.slice(2).map((c) => c.url), [`${API}/auth/session`, `${API}/workspaces`]);
+});
+
+test('account_not_linked is tightly allowlisted across URL inspection and returned/thrown SDK callback errors', async (t) => {
+  assert.equal(isAccountNotLinkedErrorCode('account_not_linked'), true);
+  assert.equal(isAccountNotLinkedErrorCode('  ACCOUNT_NOT_LINKED  '), true);
+  assert.equal(isAccountNotLinkedErrorCode('account_not_linked_extra'), false);
+  assert.equal(isAccountNotLinkedErrorCode('account not linked'), false);
+  assert.equal(isAccountNotLinkedErrorCode(''), false);
+  assert.equal(isAccountNotLinkedErrorCode(null), false);
+
+  assert.deepEqual(
+    inspectOAuthCallback('?error=account_not_linked&error_description=alice@example.com&neon_auth_session_verifier=should-ignore'),
+    { kind: 'error', cancelled: false, category: 'account_not_linked' },
+  );
+  assert.deepEqual(
+    inspectOAuthCallback('?error=%20ACCOUNT_NOT_LINKED%20&error_description=raw-secret'),
+    { kind: 'error', cancelled: false, category: 'account_not_linked' },
+  );
+  assert.deepEqual(
+    inspectOAuthCallback('?error=account_not_linked_extra&error_description=raw'),
+    { kind: 'error', cancelled: false },
+  );
+
+  // Returned SDK error (with and without HTTP status) and thrown AuthApiError-like error
+  const variants: Array<{
+    name: string;
+    setup: () => NeonOAuthSdkClient['getSession'];
+    expectedCode: string;
+    expectedRetryable: boolean;
+  }> = [
+    {
+      name: 'returned 403 account_not_linked',
+      setup: () => async () => ({
+        data: null,
+        error: { status: 403, code: 'ACCOUNT_NOT_LINKED', message: 'alice@example.com raw token' },
+      }),
+      expectedCode: 'ACCOUNT_NOT_LINKED',
+      expectedRetryable: false,
+    },
+    {
+      name: 'returned statusless account_not_linked',
+      setup: () => async () => ({
+        data: null,
+        error: { code: 'account_not_linked', message: 'raw secret' },
+      }),
+      expectedCode: 'ACCOUNT_NOT_LINKED',
+      expectedRetryable: false,
+    },
+    {
+      name: 'thrown nested error account_not_linked',
+      setup: () => async () => {
+        throw Object.assign(new Error('outer raw msg'), {
+          status: 400,
+          code: 'oauth_error',
+          error: { status: 409, code: 'account_not_linked', message: 'secret@example.com' },
+        });
+      },
+      expectedCode: 'ACCOUNT_NOT_LINKED',
+      expectedRetryable: false,
+    },
+    {
+      name: 'returned 503 with account_not_linked code stays outage error',
+      setup: () => async () => ({
+        data: null,
+        error: { status: 503, code: 'account_not_linked', message: 'outage detail' },
+      }),
+      expectedCode: 'AUTH_UNAVAILABLE',
+      expectedRetryable: true,
+    },
+    {
+      name: 'returned 429 with account_not_linked code stays rate limited',
+      setup: () => async () => ({
+        data: null,
+        error: { status: 429, code: 'account_not_linked', message: 'rate limit detail' },
+      }),
+      expectedCode: 'AUTH_RATE_LIMITED',
+      expectedRetryable: true,
+    },
+    {
+      name: 'near-miss error code stays generic invalid callback',
+      setup: () => async () => ({
+        data: null,
+        error: { status: 400, code: 'account_not_linked_extra', message: 'raw' },
+      }),
+      expectedCode: 'OAUTH_CALLBACK_INVALID',
+      expectedRetryable: true,
+    },
+  ];
+
+  for (const variant of variants) {
+    const env = withMockWindow('https://app.example.test/?neon_auth_session_verifier=v-link');
+    try {
+      const client = new HttpAuraApiClient(API, NEON, {
+        googleAuth: {
+          enabled: true,
+          getOrigin: () => 'https://app.example.test',
+          loadClient: async () => ({
+            signIn: { social: async () => ({ data: null, error: null }) },
+            getSession: variant.setup(),
+          }),
+        },
+      });
+      const res = await client.authenticate({ kind: 'google_callback' });
+      assert.equal(res.status, 'error', variant.name);
+      if (res.status === 'error') {
+        assert.equal(res.code, variant.expectedCode, variant.name);
+        assert.equal(res.retryable, variant.expectedRetryable, variant.name);
+        assert.doesNotMatch(res.message, /alice@example\.com|secret@example\.com|raw|account_not_linked|token/i, variant.name);
+      }
+      assert.equal(env.fakeWindow.location.search, '', variant.name);
+    } finally {
+      env.restore();
+    }
+  }
+  t.mock.restoreAll();
 });

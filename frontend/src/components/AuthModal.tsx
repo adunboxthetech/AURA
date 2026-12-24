@@ -11,6 +11,7 @@ export interface AuthModalProps {
   onModeChange: (mode: 'signin' | 'signup') => void;
   isOfflineDemo: boolean;
   googleSignInEnabled?: boolean;
+  preferEmailSignIn?: boolean;
   verificationMessage?: string | null;
   onClose: () => void;
   onSubmit: (
@@ -63,6 +64,7 @@ export function AuthModal({
   onModeChange,
   isOfflineDemo,
   googleSignInEnabled = false,
+  preferEmailSignIn = false,
   verificationMessage,
   onClose,
   onSubmit,
@@ -165,7 +167,9 @@ export function AuthModal({
 
   const isSignup = mode === 'signup';
   const isBusy = loading || googleLoading;
-  const showGoogleButton = Boolean(googleSignInEnabled && !isOfflineDemo && onGoogleSignIn);
+  const showGoogleButton = Boolean(
+    googleSignInEnabled && !isOfflineDemo && onGoogleSignIn && !preferEmailSignIn,
+  );
 
   const switchMode = (nextMode: 'signin' | 'signup') => {
     if (isBusy || nextMode === mode) return;
@@ -357,6 +361,25 @@ export function AuthModal({
                   <div className="flex-1 border-t border-black/[0.08] dark:border-white/[0.1]" />
                 </div>
               </>
+            )}
+
+            {preferEmailSignIn && !isSignup && (
+              <div className="relative">
+                <Squircle
+                  radius={13}
+                  surface="accent"
+                  role="status"
+                  aria-live="polite"
+                  className="px-3.5 py-2.5 text-xs text-[#5F3C0B] dark:text-[#F6DFB7] bg-[#E2A44D]/12 leading-relaxed space-y-1"
+                >
+                  <p className="font-medium">
+                    Use your email and password to sign in to your existing spaces.
+                  </p>
+                  <p className="text-[11px] opacity-90">
+                    To choose a different Google account, open AURA in a private window or another browser profile.
+                  </p>
+                </Squircle>
+              </div>
             )}
 
             {isOfflineDemo && (

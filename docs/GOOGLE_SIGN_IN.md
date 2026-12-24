@@ -30,6 +30,26 @@ Chrome checks covered both dialog modes, cancellation, blocked cookies, a draft 
 
 The sign-in marker and optional space name expire after ten minutes in tab storage. If storage is blocked, use email sign-in. After cancellation or a return without a verifier, recreate the draft manually. AURA never creates a space from an abandoned draft on reload.
 
+## Account linking rejection and recovery (`#26`)
+
+[Better Auth returns `account_not_linked`](https://www.better-auth.com/docs/reference/errors/account_not_linked) when it cannot safely associate a social login with an existing account. The exact policy that triggered the live rejection is unknown. AURA never merges owners by email or changes verification status. Although the underlying SDK includes `linkSocial()`, we could not confirm support for explicit linking in [Neon's managed service](https://neon.com/docs/auth/guides/user-management), so AURA offers password sign-in without linking accounts.
+
+AURA recognizes the exact error code case-insensitively in callback URLs and SDK errors. Rate limiting and server errors retain their existing handling. Only a recent same-tab Google attempt qualifies for the recovery banner. Callback parameters and pending drafts are cleared. An existing authenticated session keeps its spaces.
+
+**Sign in with email** opens the dialog with the email field focused and Google hidden for this attempt. Closing and reopening ordinary sign-in restores the Google button. [Neon ignores `prompt=select_account`](https://neon.com/docs/auth/guides/setup-oauth), so the UI suggests a private window or another browser profile for a different Google account. Never modify a signed redirect URL.
+
 ## Live acceptance
 
-Use synthetic accounts on a trusted origin. Check first-time Google registration, repeat sign-in after logout, cancellation, blocked cookies, and returning to a pending space. Test an existing email/password user with a matching Google address and verify the same FastAPI owner and spaces before relying on linking. If the provider refuses linking or returns another account, stop rollout and keep email sign-in available. Never reassign data by email. Check an unrelated account cannot see the first user's spaces. Verify guest demo access throughout.
+Keep production `VITE_GOOGLE_SIGN_IN=false` until these checks pass with disposable test accounts on a trusted origin.
+
+1. **New Google signup:** register a fresh disposable Google account, confirm a new owner ID and isolated empty My Spaces view.
+2. **Repeat Google sign-in:** sign out and sign back in with the same disposable Google account; confirm the same owner ID and spaces persist.
+3. **Cancellation:** cancel Google consent; confirm URL params are stripped, pending draft is discarded, generic cancelled copy appears, and guest demo stays usable.
+4. **Existing verified password account (`account_not_linked`):** start Google sign-in using a Google address matching an existing verified email/password account with an existing space and an optional pending draft. Confirm:
+   - contextual recovery banner appears with **Sign in with email** and private-window/profile instructions (no raw error code, email, or token),
+   - URL query parameters and pending draft marker are removed,
+   - hard refresh shows a clean guest state with no error loop. Repeat the Google attempt to bring back the recovery banner, then confirm the next step.
+   - choose **Sign in with email**. Check email focus and the absence of a Google retry button. After password sign-in, verify the original owner ID and spaces and that the abandoned draft was never created.
+5. **Existing unverified password account:** repeat with an unverified same-email password account; confirm no silent linking, no manual verification bypass, and unchanged ownership.
+6. **Account isolation:** sign in with an unrelated disposable account and confirm none of the first user's spaces are visible.
+7. **Storage/cookies and guest demo:** verify blocked storage prevents redirect with email fallback, blocked cookies discard drafts cleanly, and guest demo access works throughout.

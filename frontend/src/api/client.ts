@@ -5,6 +5,8 @@ import {
   createLazyGoogleAuthDriver,
   extractSdkHttpError,
   getTrustedOAuthCallbacks,
+  isAccountNotLinkedErrorCode,
+  resolveGoogleOAuthRedirectUrl,
   stripOAuthCallbackParams,
   type GoogleAuthDriver,
   type NormalizedSdkHttpError,
@@ -545,6 +547,16 @@ export class HttpAuraApiClient implements AuraApiClient {
         httpStatus: status,
       };
     }
+    if (isAccountNotLinkedErrorCode(code)) {
+      return {
+        status: 'error',
+        code: 'ACCOUNT_NOT_LINKED',
+        message:
+          'This Google account could not be linked automatically. Sign in with your email and password to keep your existing spaces.',
+        retryable: false,
+        httpStatus: status,
+      };
+    }
     return {
       status: 'error',
       code: 'OAUTH_CALLBACK_INVALID',
@@ -619,14 +631,8 @@ export class HttpAuraApiClient implements AuraApiClient {
         );
       }
 
-      const url = result?.data?.url;
-      const destination = url && URL.canParse(url) ? new URL(url) : null;
-      if (
-        destination?.protocol !== 'https:' ||
-        destination.host !== 'accounts.google.com' ||
-        destination.username ||
-        destination.password
-      ) {
+      const destination = resolveGoogleOAuthRedirectUrl(result?.data?.url, this.neonUrl);
+      if (!destination) {
         return {
           ok: false,
           error: {
