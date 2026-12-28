@@ -4,7 +4,7 @@ This is the authoritative contract for Postgres schema, REST, authentication, SS
 
 ## 1. Database schema
 
-Neon-managed auth tables live in `neon_auth` and are provisioned by Neon Auth; the app must not modify them. `owner_id` is `text NOT NULL` on every application row that has an owner. Seeded demo rows use the reserved sentinel `__demo__`; authenticated Neon Auth subjects equal to this sentinel are rejected.
+Auth tables live in `neon_auth` on managed Neon Auth (provisioned by Neon) or in `public` of a dedicated, separate auth database for self-hosted Better Auth; the application backend must not modify them. `owner_id` is `text NOT NULL` on every application row that has an owner. Seeded demo rows use the reserved sentinel `__demo__`; authenticated subjects equal to this sentinel are rejected.
 
 ### Enums
 
@@ -172,9 +172,14 @@ All queries still include explicit workspace/owner predicates; indexes are not a
 
 ## 2. Authentication and authorization
 
-- Neon Auth owns sign-up/sign-in/session lifecycle. The frontend authenticates directly against Neon Auth's configured endpoints/SDK and never persists passwords or sends passwords to FastAPI.
-- Optional [Google sign-in](docs/GOOGLE_SIGN_IN.md) uses the same Neon Auth session. Google OAuth credentials belong only in Neon provider settings. The frontend accepts a session verifier only after a recent same-tab sign-in attempt and resumes a draft once after account verification. Never link owners by email or send Google credentials to FastAPI.
-- Protected API requests use `Authorization: Bearer <Neon Auth access token>`. Backend validates signature from configured JWKS, issuer, audience, and expiry; `owner_id` is the verified `sub`. Reject a validly signed token whose `sub` equals reserved `__demo__` with `401 INVALID_AUTH_SUBJECT`. Verify the exact token/JWKS integration against current Neon Auth docs during implementation. Missing/invalid token returns `401`.
+- Manual registration collects a display name. Google supplies a name for Google accounts. Display names are presentation only. Associate a profile with a verified API session only when both user IDs match. Do not display the email or infer a display name from the email address in the collapsed account control or in greetings. When a name is unavailable, use neutral copy.
+- Account deletion requires a verified, signed-in self-hosted session and a fresh, single-use email challenge for deletion. Bind the challenge to the account and session. Do not accept a sign-in, signup or password-reset code. Do not accept a target user ID from the client. Never delete the demo owner or any other owner's records. Delete application content through the existing owner-scoped workspace API before removing the authentication identity. A failure during cleanup can leave some spaces already deleted. Keep the identity available for recovery and retry when cleanup fails.
+
+- The configured auth provider (managed Neon Auth or self-hosted Better Auth) owns sign-up/sign-in/session lifecycle. The frontend authenticates directly against the configured auth endpoints/SDK and never persists passwords or sends passwords to FastAPI.
+- Optional [Google sign-in](docs/GOOGLE_SIGN_IN.md) uses the same session. Under managed Neon Auth, Google OAuth credentials belong only in Neon provider settings; under self-hosted Better Auth, they belong only in Vercel server-only env (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`). The frontend accepts a session verifier only after a recent same-tab sign-in attempt and resumes a draft once after account verification. Never link owners by email or send Google credentials to FastAPI.
+- Self-hosted Google sign-in may use a desktop popup. Keep the provider callback on the exact same origin and verify the resulting session in the initiating tab. A popup notification cannot establish identity or authorize API access. Never send credentials, OAuth codes, or personal data across windows. Preserve full-page sign-in when popups are unavailable. Account linking remains a separate authenticated flow.
+- [Self-hosted Better Auth](docs/SELF_HOSTED_AUTH.md) (`VITE_AUTH_MODE=self_hosted`) runs Better Auth as a same-origin Vercel Node function (`frontend/api/auth.ts`, rewritten from `/api/auth/:path*`) to support `prompt=select_account`, explicit account linking (`disableImplicitLinking: true`), and `EdDSA` JWKS verification while keeping FastAPI bound to a single trusted issuer/audience/JWKS per environment. Optional email verification, account deletion and password-reset OTP delivery uses either an explicit owned-domain SMTP transport (`AUTH_EMAIL_TRANSPORT_ENABLED=true` plus `AUTH_SMTP_*`) or the explicit opt-in Brevo-verified Gmail sender (`AUTH_BREVO_VERIFIED_SENDER=true`, exact `smtp-relay.brevo.com`, TLS port `587` STARTTLS or `465` implicit only, daily cap default `80` / max `300`; provider sender verification and transactional activation required, and Brevo may temporarily rewrite `From` to `t-sender-sib.com`), sends strictly transactional messages with no marketing/tracking, fails closed with `503 EMAIL_SENDER_NOT_CONFIGURED` across all mail-sending routes when disabled or misconfigured, and enforces HMAC-keyed OTP hashing, database-backed rate limits, per-recipient cooldown/hourly caps, a UTC-day global send cap, and session revocation on password reset. The code default remains `VITE_AUTH_MODE=managed`. For production on `https://studywithaura.vercel.app` (Vercel root `frontend/`, region `sin1`), the deployed configuration is `VITE_AUTH_MODE=self_hosted`, `VITE_NEON_AUTH_URL=/api/auth`, `VITE_GOOGLE_SIGN_IN=true`, `VITE_EMAIL_PASSWORD_SIGN_IN=true`, a dedicated Singapore Neon Postgres auth database separate from the Singapore application DB and unchanged Azure Southeast Asia `aura-api-sg` backend, `NEON_AUTH_ISSUER` and `NEON_AUTH_AUDIENCE` set to `https://studywithaura.vercel.app`, `NEON_AUTH_URL` ending in `/api/auth`, `NEON_AUTH_JWKS_URL` ending in `/api/auth/jwks`, and Brevo Free verified Gmail SMTP (`587` STARTTLS, `80`/day cap). Cutover preserves `user.id` / `owner_id` verbatim, excludes old sessions (fresh sign-in required), requires OTP verification for unverified accounts, uses the Google chooser for existing linked Google accounts and explicit linking for others, and keeps the rehearsal CLI locked (see [AUTH_MIGRATION.md](docs/AUTH_MIGRATION.md) and [DEPLOYMENT.md](docs/DEPLOYMENT.md); the one-time production importer has been removed).
+- Protected API requests use `Authorization: Bearer <auth access token>`. Backend validates signature from configured JWKS, issuer, audience, and expiry; `owner_id` is the verified `sub`. Reject a validly signed token whose `sub` equals reserved `__demo__` with `401 INVALID_AUTH_SUBJECT`. Missing/invalid token returns `401`.
 - Every workspace/source/chunk/conversation/message/audit/file query includes owner scope. Child resource IDs alone never authorize access. Cross-owner access returns `404` to avoid existence disclosure.
 - Demo endpoints allow read-only access to seeded `is_demo=true`, `owner_id='__demo__'` workspace. No upload, mutation, delete, persisted chat, or audit creation is allowed there. Demo Q&A is nonpersistent and IP-rate-limited. Read-only demo audit GET endpoints may return pre-seeded audit results. `GET /api/demo/session` returns the demo workspace metadata.
 - Demo and user routes cannot be used to enumerate other workspaces. Enforce request rate limits per authenticated `owner_id`, and per IP for demo/anonymous access; return `429` and `Retry-After`.
@@ -190,6 +195,11 @@ Base path `/api`. JSON uses `application/json`; upload uses `multipart/form-data
 `details` may be included for field validation only; never include secrets, stack traces, or cross-owner existence. Rate-limit errors include HTTP `Retry-After`.
 
 ### Health and demo/auth
+
+The following two routes are served by the same-origin self-hosted auth function. They do not change the FastAPI session response. Both require JSON, a matching origin, and the session cookie. The email is a stale-account check and the server always selects the destination from the authenticated session.
+
+- `POST /api/auth/account-deletion/request` accepts `{"email":"string"}`, sends a six-digit code with a ten-minute lifetime, and returns `200 {"ok":true}`. Apply the configured mail quotas and recipient cooldown.
+- `POST /api/auth/account-deletion/confirm` accepts `{"email":"string","code":"string","confirmation":"DELETE"}`. Verify the challenge and remove the owner's private workspaces with their contents, linked sign-in records, sessions, and AURA identity. Return `200 {"ok":true}` only after successful cleanup. Never delete an external Google account.
 
 - `GET /api/health` → `200 {"status":"ok","version":"string"}`. No credentials/provider internals.
 - Neon Auth signup/signin/signout routes are provided by configured Neon Auth endpoint and client, not duplicated by FastAPI.
@@ -288,16 +298,36 @@ Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `r
 | `FRONTEND_ORIGINS` | `http://localhost:3000,http://localhost:5173,https://your-app.vercel.app` | Allowed CORS origins |
 | `CORS_EXPOSE_HEADERS` | `Accept-Ranges, Content-Range, Content-Length, ETag, Retry-After` | Response headers readable by cross-origin frontend |
 | `VITE_API_BASE_URL` | `http://localhost:8000/api` | Public frontend API base URL |
-| `VITE_NEON_AUTH_URL` | placeholder | Public Neon Auth endpoint for frontend SDK |
-| `VITE_GOOGLE_SIGN_IN` | `false` | Public opt-in for Google sign-in. Requires `VITE_OFFLINE_DEMO_MODE=false`, `VITE_API_BASE_URL` and `VITE_NEON_AUTH_URL` |
+| `VITE_NEON_AUTH_URL` | placeholder | Public auth endpoint for frontend SDK (in `self_hosted` mode set `/api/auth`; optional because it defaults to `<origin>/api/auth`) |
+| `VITE_AUTH_MODE` | `managed` | Frontend auth transport mode: `managed` (Neon Auth code default) or `self_hosted` (same-origin Better Auth; target for `https://studywithaura.vercel.app` cutover) |
+| `VITE_EMAIL_PASSWORD_SIGN_IN` | `true` | Show email/password form; set `false` for Google-only previews without SMTP |
+| `VITE_GOOGLE_SIGN_IN` | `false` | Public opt-in for Google sign-in (`true` for the authorized self-hosted production cutover). Requires `VITE_OFFLINE_DEMO_MODE=false`, `VITE_API_BASE_URL` and configured auth endpoint |
+| `BETTER_AUTH_SECRET` | placeholder | Server-only Better Auth signing/encryption secret (min 32 chars; required when self-hosted API is invoked) |
+| `BETTER_AUTH_URL` | placeholder | Server-only exact origin for self-hosted Better Auth (`https://studywithaura.vercel.app` in production; HTTPS outside localhost) |
+| `AUTH_DATABASE_URL` | placeholder | Server-only pooled Postgres URL for the dedicated self-hosted auth DB (separate Singapore Neon Postgres project in production, distinct from `DATABASE_URL`) |
+| `AUTH_TRUSTED_ORIGINS` | empty | Optional comma-separated exact origins allowed by self-hosted Better Auth (no wildcards; exclude redirect-only hosts such as `aura-coursework.vercel.app`) |
+| `AUTH_JWT_ISSUER` | empty | Optional JWT issuer origin for self-hosted Better Auth (defaults to `BETTER_AUTH_URL` origin; `https://studywithaura.vercel.app` in production) |
+| `AUTH_JWT_AUDIENCE` | empty | Optional JWT audience for self-hosted Better Auth (defaults to `BETTER_AUTH_URL` origin; `https://studywithaura.vercel.app` in production) |
+| `AUTH_ENABLE_EMAIL_PASSWORD` | `false` | Server-only toggle for self-hosted email/password auth (requires verified owned-domain SMTP sender, or opt-in Brevo-verified Gmail sender via `AUTH_BREVO_VERIFIED_SENDER=true`) |
+| `AUTH_EMAIL_TRANSPORT_ENABLED` | `false` | Explicit server-only opt-in for self-hosted SMTP delivery of verification, account deletion and password-reset OTPs (fails closed unless exact `true`, config is valid, and no unknown `AUTH_EMAIL_*`/`AUTH_SMTP_*`/`AUTH_BREVO_*` flags are present) |
+| `AUTH_BREVO_VERIFIED_SENDER` | `false` | Explicit server-only opt-in allowing a Brevo-verified `@gmail.com` `AUTH_SMTP_FROM` via exact `smtp-relay.brevo.com` on TLS port `587` (STARTTLS) or `465` (implicit) only; forbids insecure local mode, caps daily limit at `300` (default `80`), requires Brevo sender verification + transactional activation, and may temporarily rewrite `From` to `t-sender-sib.com` |
+| `AUTH_EMAIL_DAILY_LIMIT` | `80` | Server-only UTC-day global outgoing auth email cap (`1..1000` for owned-domain SMTP; `1..300` when `AUTH_BREVO_VERIFIED_SENDER=true`; default `80` leaves headroom under bounded $0 daily quotas) |
+| `AUTH_EMAIL_ALLOW_INSECURE_LOCAL_SMTP` | `false` | Local-test-only flag allowing plaintext SMTP exclusively for owned-domain mode when host is loopback and `BETTER_AUTH_URL` is local HTTP (forbidden with `AUTH_BREVO_VERIFIED_SENDER=true`) |
+| `GOOGLE_CLIENT_ID` | placeholder | Server-only Google OAuth Web client ID for self-hosted Better Auth |
+| `GOOGLE_CLIENT_SECRET` | placeholder | Server-only Google OAuth Web client secret for self-hosted Better Auth |
+| `AUTH_SMTP_HOST` | empty | Optional server-only SMTP hostname for self-hosted verification, account deletion and password-reset OTP delivery (must be exact `smtp-relay.brevo.com` when `AUTH_BREVO_VERIFIED_SENDER=true`) |
+| `AUTH_SMTP_PORT` | empty | Optional server-only SMTP port (`465` implicit TLS, `587` mandatory STARTTLS; exact `587` or `465` only when `AUTH_BREVO_VERIFIED_SENDER=true`; port `25` rejected outside loopback) |
+| `AUTH_SMTP_USER` | empty | Optional server-only SMTP username |
+| `AUTH_SMTP_PASS` | empty | Optional server-only SMTP password |
+| `AUTH_SMTP_FROM` | empty | Optional server-only sender address: owned-domain sender by default (rejects consumer webmail and sandbox/rewrite domains including `resend.dev`, `brevosend.com`, and `t-sender-sib.com`), or a Brevo-verified `@gmail.com` address only when `AUTH_BREVO_VERIFIED_SENDER=true` |
 | `VITE_OFFLINE_DEMO_MODE` | `true` | Frontend fixture-only demo toggle (no backend calls when true) |
 | `OFFLINE_DEMO_MODE` | `false` | Fixture-only mode; no external calls |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 | `DATABASE_URL` | placeholder asyncpg URL | Neon Postgres connection string |
-| `NEON_AUTH_URL` | placeholder | Neon Auth base URL |
-| `NEON_AUTH_ISSUER` | placeholder | Expected token issuer |
-| `NEON_AUTH_AUDIENCE` | placeholder | Expected API audience |
-| `NEON_AUTH_JWKS_URL` | placeholder | Signing key set for token validation |
+| `NEON_AUTH_URL` | placeholder | Auth base URL (for self-hosted production cutover, `https://studywithaura.vercel.app/api/auth`) |
+| `NEON_AUTH_ISSUER` | placeholder | Expected token issuer origin (`https://studywithaura.vercel.app` for self-hosted production cutover) |
+| `NEON_AUTH_AUDIENCE` | placeholder | Expected API audience (`https://studywithaura.vercel.app` for self-hosted production cutover) |
+| `NEON_AUTH_JWKS_URL` | placeholder | Signing key set URL (for self-hosted production cutover, `https://studywithaura.vercel.app/api/auth/jwks`) |
 | `OBJECT_STORAGE_ENDPOINT` | placeholder | S3-compatible endpoint |
 | `OBJECT_STORAGE_REGION` | placeholder | Storage region/required SDK value |
 | `OBJECT_STORAGE_BUCKET` | `coursework-pdfs` | Private bucket |
