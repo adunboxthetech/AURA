@@ -13,6 +13,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -39,6 +40,7 @@ import type {
   SourceDocument,
 } from '../types/contracts';
 import { DEMO_SUGGESTED_QUESTIONS } from '../api/mockAdapter';
+import { getFirstName } from '../utils/displayName';
 import { isSourceSearchable } from '../utils/validation';
 import {
   detectSubjectArtwork,
@@ -197,6 +199,7 @@ interface ChatPanelProps {
   theme: 'dark' | 'light';
   workspaceName: string | null;
   isDemoWorkspace: boolean;
+  userFirstName?: string | null;
   sources: SourceDocument[];
   /** null means all ready sources are included; array means explicit selection */
   selectedSourceIds: string[] | null;
@@ -340,6 +343,7 @@ export const ChatPanel = memo(function ChatPanel({
   theme,
   workspaceName,
   isDemoWorkspace,
+  userFirstName = null,
   sources,
   selectedSourceIds,
   conversations,
@@ -451,6 +455,9 @@ export const ChatPanel = memo(function ChatPanel({
     : unreadable ? 'Try a clearer scan or choose different pages from the original PDF.'
     : 'Chat uses your selected documents and links answers to their pages.';
   const canChat = activeSourceCount > 0 || canUseWebOnly;
+  const safeFirstName = !isDemoWorkspace && !loadingSources
+    ? getFirstName({ name: userFirstName, email: null })
+    : null;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -528,7 +535,7 @@ export const ChatPanel = memo(function ChatPanel({
               onChange={(e) => {
                 if (e.target.value) onSelectConversation(e.target.value);
               }}
-              className="max-w-[180px] text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] bg-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.07] rounded-lg px-2 py-1 focus:outline-none truncate cursor-pointer"
+              className="min-w-0 max-w-[180px] text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] bg-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.07] rounded-lg px-2 py-1 focus:outline-none truncate cursor-pointer"
             >
               {conversations.length === 0 ? (
                 <option value="" className="dark:bg-[#0A0A0B]">
@@ -571,11 +578,12 @@ export const ChatPanel = memo(function ChatPanel({
           <button
             type="button"
             onClick={onNewConversation}
+            aria-label="New Chat"
             disabled={isStreaming}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[#52525B] dark:text-[#A1A1AA] hover:text-[#141518] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.08] rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-40"
           >
             <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
-            New Chat
+            <span className="hidden min-[375px]:inline">New Chat</span>
           </button>
           <StudioSettings webAvailable={webAvailable}
             key={workspaceId}
@@ -615,7 +623,7 @@ export const ChatPanel = memo(function ChatPanel({
                 aria-hidden="true"
                 data-testid="chat-subject-artwork"
                 data-subject={subjectArtwork.domain}
-                className="flex-1 min-h-[110px] max-h-[268px] w-full flex items-center justify-center select-none pointer-events-none"
+                className="flex-1 min-h-[110px] [@media(max-height:640px)]:min-h-[72px] max-h-[268px] w-full flex items-center justify-center select-none pointer-events-none"
               >
                 <motion.div
                   layoutId="aura-subject-sculpture"
@@ -688,7 +696,18 @@ export const ChatPanel = memo(function ChatPanel({
 
               {/* Clean High-Contrast Typography & Suggestions Tightly Anchored Beneath Sculpture */}
               <div className="w-full -mt-3 sm:-mt-2.5 space-y-2.5 sm:space-y-3 shrink-0 pb-1">
-                <div className="space-y-0.5">
+                <div className="space-y-0.5 min-w-0">
+                  {safeFirstName && (
+                    <p
+                      data-testid="chat-welcome-name"
+                      className="text-[11px] font-medium tracking-wide text-[#8F5B12] dark:text-[#E2A44D]/90 truncate max-w-full"
+                    >
+                      Ready to study,{' '}
+                      <span className="font-serif italic text-[13px]">
+                        {safeFirstName}?
+                      </span>
+                    </p>
+                  )}
                   <h2 className="font-serif text-[25px] sm:text-[29px] leading-[1.1] font-medium tracking-tight text-[#111215] dark:text-[#FAFAFA] text-balance">
                     {activeSourceCount ? 'Ask your sources' : emptyTitle}
                   </h2>

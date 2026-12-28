@@ -10,6 +10,7 @@ export type AuthTimingMark =
   | 'aura:auth:start'
   | 'aura:auth:provider_start'
   | 'aura:auth:bearer_ready'
+  | 'aura:auth:cookie_confirmed'
   | 'aura:auth:session_start'
   | 'aura:auth:session_end'
   | 'aura:auth:workspaces_start'

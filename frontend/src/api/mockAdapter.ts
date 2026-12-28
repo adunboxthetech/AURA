@@ -24,6 +24,10 @@ import type {
 } from '../types/contracts';
 import { getGeneratedDemoPdfs } from '../utils/samplePdfs';
 import {
+  normalizeVerifiedDisplayName,
+  validateDisplayNameInput,
+} from '../utils/displayName';
+import {
   OCR_PAGE_LIMIT_RECOVERY_MESSAGE,
   chunkStreamTokens,
   resolveSelectedReadySources,
@@ -35,8 +39,11 @@ import {
   type AuthAttemptResult,
   type AuthIntent,
   type AuthenticateOptions,
+  type EmailVerificationActionResult,
+  type EmailVerificationStatusResult,
   type GetWorkspaceOptions,
   type GoogleSignInStartResult,
+  type LinkedAccountsResult,
   type SpacesLoadResult,
   type UploadSourceOptions,
 } from './client';
@@ -431,6 +438,71 @@ export class OfflineDemoApiClient implements AuraApiClient {
     };
   }
 
+  async listLinkedAccounts(): Promise<LinkedAccountsResult> {
+    return {
+      status: 'unsupported',
+      message: 'Google connection is disabled in offline demo mode.',
+    };
+  }
+
+  async startGoogleAccountLink(): Promise<GoogleSignInStartResult> {
+    return {
+      ok: false,
+      error: {
+        code: 'GOOGLE_SIGN_IN_DISABLED',
+        message: 'Google connection is disabled in offline demo mode.',
+        retryable: false,
+      },
+    };
+  }
+
+  isEmailVerificationEnabled(): boolean {
+    return false;
+  }
+
+  async getEmailVerificationStatus(): Promise<EmailVerificationStatusResult> {
+    return {
+      status: 'unsupported',
+      message: 'Email verification is disabled in offline demo mode.',
+    };
+  }
+
+  async sendEmailVerificationCode(): Promise<EmailVerificationActionResult> {
+    return {
+      ok: false,
+      code: 'EMAIL_VERIFICATION_UNSUPPORTED',
+      message: 'Email verification is disabled in offline demo mode.',
+      retryable: false,
+    };
+  }
+
+  async verifyEmailCode(): Promise<EmailVerificationActionResult> {
+    return {
+      ok: false,
+      code: 'EMAIL_VERIFICATION_UNSUPPORTED',
+      message: 'Email verification is disabled in offline demo mode.',
+      retryable: false,
+    };
+  }
+
+  async requestPasswordResetCode(): Promise<EmailVerificationActionResult> {
+    return {
+      ok: false,
+      code: 'PASSWORD_RESET_UNSUPPORTED',
+      message: 'Password reset is disabled in offline demo mode.',
+      retryable: false,
+    };
+  }
+
+  async resetPasswordWithCode(): Promise<EmailVerificationActionResult> {
+    return {
+      ok: false,
+      code: 'PASSWORD_RESET_UNSUPPORTED',
+      message: 'Password reset is disabled in offline demo mode.',
+      retryable: false,
+    };
+  }
+
   async authenticate(
     intent: AuthIntent,
     options?: AuthenticateOptions,
@@ -475,7 +547,7 @@ export class OfflineDemoApiClient implements AuraApiClient {
       const session =
         intent.kind === 'signin'
           ? await this.signInWithEmail(intent.email, intent.password)
-          : await this.signUpWithEmail(intent.email, intent.password);
+          : await this.signUpWithEmail(intent.email, intent.password, intent.name);
       const spaces: Promise<SpacesLoadResult> = this.listWorkspaces().then(
         (res): SpacesLoadResult => ({ status: 'ok', items: res.items }),
         (): SpacesLoadResult => ({
@@ -510,7 +582,11 @@ export class OfflineDemoApiClient implements AuraApiClient {
     }
   }
 
-  async signInWithEmail(email: string, _password: string): Promise<AuthSessionResponse> {
+  async signInWithEmail(
+    email: string,
+    _password: string,
+    name?: string,
+  ): Promise<AuthSessionResponse> {
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       throw new ApiClientError(422, {
@@ -520,9 +596,11 @@ export class OfflineDemoApiClient implements AuraApiClient {
         request_id: makeUuid(),
       });
     }
+    const normalizedName = normalizeVerifiedDisplayName(name, cleanEmail);
     this.authUser = {
       id: 'usr-neon-demo-01',
       email: cleanEmail,
+      ...(normalizedName ? { name: normalizedName } : {}),
     };
 
     // Provision a starter owned workspace on first sign-in so user can test uploads & audits immediately
@@ -615,8 +693,52 @@ export class OfflineDemoApiClient implements AuraApiClient {
     return { user: { ...this.authUser } };
   }
 
-  async signUpWithEmail(email: string, password: string): Promise<AuthSessionResponse> {
+  async signUpWithEmail(
+    email: string,
+    password: string,
+    name?: string,
+  ): Promise<AuthSessionResponse> {
+    if (name !== undefined) {
+      const checked = validateDisplayNameInput(name);
+      if (!checked.ok) {
+        throw new ApiClientError(422, {
+          code: 'INVALID_NAME',
+          message: checked.message,
+          retryable: false,
+          request_id: makeUuid(),
+        });
+      }
+      return this.signInWithEmail(email, password, checked.value);
+    }
     return this.signInWithEmail(email, password);
+  }
+
+  async updateDisplayName(name: string) {
+    const checked = validateDisplayNameInput(name, {
+      emptyMessage: 'Enter a name to save.',
+    });
+    if (!checked.ok) {
+      return {
+        ok: false as const,
+        code: 'INVALID_NAME',
+        message: checked.message,
+        retryable: false,
+      };
+    }
+    if (!this.authUser) {
+      return {
+        ok: false as const,
+        code: 'UNAUTHENTICATED',
+        message: 'Sign in again to update your name.',
+        retryable: false,
+      };
+    }
+    this.authUser = { ...this.authUser, name: checked.value };
+    return { ok: true as const, message: 'Name updated.', name: checked.value };
+  }
+
+  clearLocalSession(): void {
+    this.authUser = null;
   }
 
   async signOut(): Promise<void> {

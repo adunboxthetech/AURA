@@ -28,6 +28,7 @@ import type {
   Workspace,
 } from '../types/contracts';
 import { AuthModalFallback } from '../components/AuthModalFallback';
+import { prepareAuthConnection } from '../utils/prepareAuthConnection';
 import { DeleteDialog, type DeleteRequest } from '../components/DeleteDialog';
 import {
   DraggableSegmentedControl,
@@ -45,6 +46,7 @@ import {
   type PendingSpaceIntent,
 } from '../utils/authCoordinator';
 import { isProcessing, startSourcePolling } from '../utils/sourcePolling';
+import { getFirstName } from '../utils/displayName';
 import { formatUploadProgressLabel } from '../utils/pdfScanInspect';
 import { isSourceSearchable } from '../utils/validation';
 import { warmAllStudioArtworks } from '../utils/subjectArtwork';
@@ -279,7 +281,29 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
   const signOutError = authSnapshot.signOutError;
   const createSpaceError = authSnapshot.createError;
   const oauthNotice = authSnapshot.oauthNotice;
+  const googlePopup = authSnapshot.googlePopup;
+  const googlePopupNotice = authSnapshot.googlePopupNotice;
+  const linkedAccounts = authSnapshot.linkedAccounts;
+  const emailVerification = authSnapshot.emailVerification;
+  const verificationSending = authSnapshot.verificationSending;
+  const verificationVerifying = authSnapshot.verificationVerifying;
+  const verificationNotice = authSnapshot.verificationNotice;
+  const verificationMode = authSnapshot.verificationMode;
+  const passwordResetMode = authSnapshot.passwordResetMode;
+  const passwordResetSending = authSnapshot.passwordResetSending;
+  const passwordResetSubmitting = authSnapshot.passwordResetSubmitting;
+  const passwordResetNotice = authSnapshot.passwordResetNotice;
+  const googleLinkPending = authSnapshot.googleLinkPending;
+  const googleLinkError = authSnapshot.googleLinkError;
+  const authMode = apiClient.getAuthMode?.() ?? 'managed';
   const googleSignInEnabled = apiClient.isGoogleSignInEnabled();
+  const emailVerificationEnabled = apiClient.isEmailVerificationEnabled();
+  const passwordResetEnabled = Boolean(
+    !apiClient.isOfflineDemo &&
+      apiClient.getAuthMode?.() === 'self_hosted' &&
+      (apiClient.isEmailPasswordEnabled?.() ?? true) &&
+      emailVerificationEnabled,
+  );
 
   const demoAccountAction = authState.status === 'guest' || authState.status === 'verification_required'
     ? 'Sign in' : 'My spaces';
@@ -306,6 +330,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
   }, [activeWorkspaceId, demoWorkspace, ownedWorkspaces]);
 
   const isDemoWorkspace = Boolean(activeWorkspace?.is_demo ?? true);
+  const verifiedFirstName = !isDemoWorkspace && user ? getFirstName(user) : null;
 
   useEffect(() => {
     if (isDemoWorkspace) {
@@ -314,7 +339,10 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
     }
   }, [isDemoWorkspace]);
 
-  const accountLoading = authState.status === 'checking' || authState.status === 'verified_list_pending';
+  const accountLoading =
+    authState.status === 'checking' ||
+    authState.status === 'session_pending_verification' ||
+    authState.status === 'verified_list_pending';
   /* Eagerly decode studio artworks & warm secondary chunks while idle (sample PDFs strictly offline only) */
   useEffect(() => {
     if (accountLoading && !apiClient.isOfflineDemo) return;
@@ -610,13 +638,75 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
 
   /* Auth Handlers */
   const handleAuthSubmit = useCallback(
-    (email: string, password: string, mode: 'signin' | 'signup') =>
-      coordinator.submitCredentials(mode, email, password),
+    (email: string, password: string, mode: 'signin' | 'signup', name?: string) =>
+      coordinator.submitCredentials(mode, email, password, name),
     [coordinator],
   );
 
+  const handleUpdateDisplayName = useCallback(
+    (name: string) => coordinator.updateDisplayName(name),
+    [coordinator],
+  );
+
+  const handleAccountDeleted = useCallback(() => {
+    coordinator.handleAccountDeleted();
+    if (typeof window !== 'undefined' && typeof window.location?.replace === 'function') {
+      window.location.replace(`${window.location.origin}/`);
+    }
+  }, [coordinator]);
+
   const handleGoogleSignIn = useCallback(
-    () => coordinator.startGoogleSignIn(),
+    (options?: { replacePopup?: boolean }) => coordinator.startGoogleSignIn(options),
+    [coordinator],
+  );
+
+  const handleCancelGoogleSignIn = useCallback(
+    () => coordinator.cancelGooglePopupSignIn(),
+    [coordinator],
+  );
+
+  const handleOpenAccountMenu = useCallback(() => {
+    void coordinator.loadLinkedAccounts(linkedAccounts.status === 'error');
+    void coordinator.loadEmailVerificationStatus(emailVerification.status === 'error');
+  }, [coordinator, linkedAccounts.status, emailVerification.status]);
+
+  const handleSendVerificationCode = useCallback(
+    (email: string) => coordinator.sendVerificationCode(email),
+    [coordinator],
+  );
+
+  const handleVerifyEmailCode = useCallback(
+    (email: string, otp: string) => coordinator.verifyEmailCode(email, otp),
+    [coordinator],
+  );
+
+  const handleToggleVerificationMode = useCallback(
+    (enabled: boolean) => coordinator.setVerificationMode(enabled),
+    [coordinator],
+  );
+
+  const handleTogglePasswordResetMode = useCallback(
+    (enabled: boolean) => coordinator.setPasswordResetMode(enabled),
+    [coordinator],
+  );
+
+  const handleRequestPasswordResetCode = useCallback(
+    (email: string) => coordinator.requestPasswordResetCode(email),
+    [coordinator],
+  );
+
+  const handleResetPasswordWithCode = useCallback(
+    (email: string, otp: string, newPassword: string) =>
+      coordinator.resetPasswordWithCode(email, otp, newPassword),
+    [coordinator],
+  );
+
+  const handleOpenVerifyEmail = useCallback(() => {
+    coordinator.openAuthModal('signin', 'header', undefined, { verificationMode: true });
+  }, [coordinator]);
+
+  const handleConnectGoogle = useCallback(
+    () => coordinator.startGoogleAccountLink(),
     [coordinator],
   );
 
@@ -903,8 +993,11 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
 
   /* Stable UI & Viewer Callbacks (keeps memoized TopBar, SourcesPanel & PdfViewerPane idle during chat streaming) */
   const handlePreloadAuthModal = useCallback(() => {
+    if (!apiClient.isOfflineDemo && apiClient.getAuthMode?.() === 'self_hosted') {
+      prepareAuthConnection();
+    }
     void loadAuthModal().catch(() => {});
-  }, []);
+  }, [apiClient]);
   const handleOpenAuthModal = useCallback(
     (mode: 'signin' | 'signup' = 'signin', source: AuthModalSource = 'header') => {
       coordinator.openAuthModal(mode, source);
@@ -1361,6 +1454,22 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
       <TopBar
         view={view}
         isOfflineDemo={apiClient.isOfflineDemo}
+        authMode={authMode}
+        googleSignInEnabled={googleSignInEnabled}
+        emailVerificationEnabled={emailVerificationEnabled}
+        emailVerification={emailVerification}
+        verificationSending={verificationSending}
+        verificationVerifying={verificationVerifying}
+        verificationNotice={verificationNotice}
+        onSendVerificationCode={emailVerificationEnabled ? handleSendVerificationCode : undefined}
+        onVerifyEmailCode={emailVerificationEnabled ? handleVerifyEmailCode : undefined}
+        linkedAccounts={linkedAccounts}
+        googleLinkPending={googleLinkPending}
+        googleLinkError={googleLinkError}
+        onOpenAccountMenu={handleOpenAccountMenu}
+        onConnectGoogle={googleSignInEnabled ? handleConnectGoogle : undefined}
+        onUpdateDisplayName={!apiClient.isOfflineDemo && apiClient.updateDisplayName ? handleUpdateDisplayName : undefined}
+        onAccountDeleted={authMode === 'self_hosted' && !apiClient.isOfflineDemo ? handleAccountDeleted : undefined}
         theme={theme}
         onToggleTheme={toggleTheme}
         authStatus={authState.status}
@@ -1424,8 +1533,32 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
           user={user}
           demoWorkspace={demoWorkspace}
           ownedWorkspaces={ownedWorkspaces}
+          isAuthPreview={(() => {
+            const raw = import.meta.env?.VITE_API_BASE_URL;
+            if (typeof raw !== 'string' || !raw.trim()) return false;
+            try {
+              const p = new URL(raw, 'https://placeholder.invalid').pathname.replace(/\/+$/, '');
+              return p === '/preview-api' || p.endsWith('/preview-api');
+            } catch {
+              return false;
+            }
+          })()}
           createError={createSpaceError}
           oauthNotice={oauthNotice}
+          googleSignInEnabled={googleSignInEnabled}
+          emailVerificationEnabled={emailVerificationEnabled}
+          emailVerification={emailVerification}
+          verificationSending={verificationSending}
+          verificationVerifying={verificationVerifying}
+          verificationNotice={verificationNotice}
+          isOfflineDemo={apiClient.isOfflineDemo}
+          linkedAccounts={linkedAccounts}
+          googleLinkPending={googleLinkPending}
+          googleLinkError={googleLinkError}
+          onConnectGoogle={googleSignInEnabled ? handleConnectGoogle : undefined}
+          onSendVerificationCode={emailVerificationEnabled ? handleSendVerificationCode : undefined}
+          onVerifyEmailCode={emailVerificationEnabled ? handleVerifyEmailCode : undefined}
+          onOpenVerifyEmail={emailVerificationEnabled ? handleOpenVerifyEmail : undefined}
           onOpenSpace={handleOpenSpace}
           onPrefetchSpace={handlePrefetchSpace}
           onCreateSpace={handleCreateWorkspace}
@@ -1622,6 +1755,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
                 workspaceId={activeWorkspaceId}
                 workspaceName={activeWorkspace?.name ?? null}
                 isDemoWorkspace={isDemoWorkspace}
+                userFirstName={verifiedFirstName}
                 sources={sources}
                 selectedSourceIds={selectedSourceIds}
                 conversations={conversations}
@@ -1732,7 +1866,19 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
             mode={authModalMode}
             onModeChange={handleAuthModeChange}
             isOfflineDemo={apiClient.isOfflineDemo}
+            authMode={apiClient.getAuthMode?.() ?? 'managed'}
+            emailPasswordEnabled={apiClient.isEmailPasswordEnabled?.() ?? true}
             googleSignInEnabled={googleSignInEnabled}
+            emailVerificationEnabled={emailVerificationEnabled}
+            verificationMode={verificationMode}
+            verificationSending={verificationSending}
+            verificationVerifying={verificationVerifying}
+            verificationNotice={verificationNotice}
+            passwordResetEnabled={passwordResetEnabled}
+            passwordResetMode={passwordResetMode}
+            passwordResetSending={passwordResetSending}
+            passwordResetSubmitting={passwordResetSubmitting}
+            passwordResetNotice={passwordResetNotice}
             preferEmailSignIn={authSnapshot.authModalSource === 'oauth_recovery'}
             verificationMessage={
               authState.status === 'verification_required' ? authState.message : null
@@ -1740,6 +1886,15 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
             onClose={handleCloseAuthModal}
             onSubmit={handleAuthSubmit}
             onGoogleSignIn={googleSignInEnabled ? handleGoogleSignIn : undefined}
+            onCancelGoogleSignIn={googleSignInEnabled ? handleCancelGoogleSignIn : undefined}
+            googlePopupState={googlePopup}
+            googlePopupNotice={googlePopupNotice}
+            onToggleVerificationMode={handleToggleVerificationMode}
+            onSendVerificationCode={emailVerificationEnabled ? handleSendVerificationCode : undefined}
+            onVerifyEmailCode={emailVerificationEnabled ? handleVerifyEmailCode : undefined}
+            onTogglePasswordResetMode={handleTogglePasswordResetMode}
+            onRequestPasswordResetCode={passwordResetEnabled ? handleRequestPasswordResetCode : undefined}
+            onResetPasswordWithCode={passwordResetEnabled ? handleResetPasswordWithCode : undefined}
             onRetryAccountCheck={handleRetryAuthCheck}
           />
         </Suspense>

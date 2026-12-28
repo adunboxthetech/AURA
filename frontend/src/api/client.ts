@@ -2,13 +2,21 @@ import { RESERVED_DEMO_OWNER_ID } from './constants';
 import { persist, reusable, type Job, type Plan } from './resume';
 import { markAuthTiming } from '../utils/authTiming';
 import {
+  createLazyEmailAuthDriver,
   createLazyGoogleAuthDriver,
   extractSdkHttpError,
+  getAuthMode,
   getTrustedOAuthCallbacks,
+  getTrustedPopupOAuthCallbacks,
+  hashSubjectForBinding,
   isAccountNotLinkedErrorCode,
+  isEmailPasswordEnabled,
+  resolveAuthBaseUrl,
   resolveGoogleOAuthRedirectUrl,
   stripOAuthCallbackParams,
+  type AuthMode,
   type GoogleAuthDriver,
+  type NeonOAuthSdkClient,
   type NormalizedSdkHttpError,
 } from '../utils/googleAuth';
 import { MAX_UPLOAD_PARTS, partConcurrency, partCount, transportBody } from './uploadTransport';
@@ -30,6 +38,10 @@ import type {
   SourceDocument,
   Workspace,
 } from '../types/contracts';
+import {
+  normalizeVerifiedDisplayName,
+  validateDisplayNameInput,
+} from '../utils/displayName';
 import { parseSseBuffer } from '../utils/validation';
 
 export class ApiClientError extends Error {
@@ -106,7 +118,7 @@ export type AuthIntent =
   | { kind: 'restore' }
   | { kind: 'google_callback' }
   | { kind: 'signin'; email: string; password: string }
-  | { kind: 'signup'; email: string; password: string };
+  | { kind: 'signup'; email: string; password: string; name?: string };
 
 export type GoogleSignInStartResult =
   | { ok: true }
@@ -121,9 +133,53 @@ export type GoogleSignInStartResult =
       superseded?: boolean;
     };
 
+export type GoogleSignInPopupPrepareResult =
+  | { ok: true; url: string }
+  | Exclude<GoogleSignInStartResult, { ok: true }>;
+
+export type LinkedAccountsResult =
+  | { status: 'ok'; providers: string[] }
+  | { status: 'unsupported'; message: string }
+  | { status: 'unauthenticated'; message: string }
+  | {
+      status: 'error';
+      code: string;
+      message: string;
+      retryable: boolean;
+      retryAfterSeconds?: number;
+    };
+
+export type EmailVerificationActionResult =
+  | { ok: true; message: string; sessionCreated?: boolean }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      retryable: boolean;
+      retryAfterSeconds?: number;
+      superseded?: boolean;
+    };
+
+export type EmailVerificationStatusResult =
+  | { status: 'ok'; emailVerified: boolean }
+  | { status: 'unsupported'; message: string }
+  | { status: 'unauthenticated'; message: string }
+  | {
+      status: 'error';
+      code: string;
+      message: string;
+      retryable: boolean;
+    };
+
 export interface AuthenticateOptions {
   signal?: AbortSignal;
   attemptId?: number;
+  /**
+   * Called strictly on a fresh self-hosted `/get-session` response confirming a
+   * cookie-backed session + matching user ID before backend verification settles.
+   * Must not be used to derive user identity or expose private data/actions.
+   */
+  onFreshCookieSession?: () => void;
 }
 
 export type AuthAttemptResult =
@@ -148,6 +204,8 @@ export type AuthAttemptResult =
       attemptId: number;
       /** False when an opaque Google callback could not verify a bound user subject. */
       allowDraftResume?: boolean;
+      /** Optional email verification status read directly from the account service. */
+      emailVerified?: boolean | null;
     };
 
 export interface GetWorkspaceOptions {
@@ -168,12 +226,50 @@ export interface AuraApiClient {
   authenticate(intent: AuthIntent, options?: AuthenticateOptions): Promise<AuthAttemptResult>;
 
   /* Optional Google OAuth (lazy SDK, opt-in via VITE_GOOGLE_SIGN_IN=true) */
+  getAuthMode?(): AuthMode;
+  isEmailPasswordEnabled?(): boolean;
   isGoogleSignInEnabled(): boolean;
   startGoogleSignIn(options?: { signal?: AbortSignal }): Promise<GoogleSignInStartResult>;
+  prepareGoogleSignInPopup?(options: {
+    attemptId: string;
+    signal?: AbortSignal;
+  }): Promise<GoogleSignInPopupPrepareResult>;
+  listLinkedAccounts(options?: { signal?: AbortSignal }): Promise<LinkedAccountsResult>;
+  startGoogleAccountLink(options?: { signal?: AbortSignal }): Promise<GoogleSignInStartResult>;
+
+  /* Email verification (lazy SDK, live mode) */
+  isEmailVerificationEnabled(): boolean;
+  getEmailVerificationStatus(options?: { signal?: AbortSignal }): Promise<EmailVerificationStatusResult>;
+  sendEmailVerificationCode(
+    email: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<EmailVerificationActionResult>;
+  verifyEmailCode(
+    email: string,
+    otp: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<EmailVerificationActionResult>;
+
+  /* Optional self-hosted password recovery (email OTP, zero extra startup requests) */
+  requestPasswordResetCode?(
+    email: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<EmailVerificationActionResult>;
+  resetPasswordWithCode?(
+    email: string,
+    otp: string,
+    newPassword: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<EmailVerificationActionResult>;
 
   /* Account client boundary (retained for direct callers / tests) */
   signInWithEmail(email: string, password: string): Promise<AuthSessionResponse>;
-  signUpWithEmail(email: string, password: string): Promise<AuthSessionResponse>;
+  signUpWithEmail(email: string, password: string, name?: string): Promise<AuthSessionResponse>;
+  updateDisplayName?(
+    name: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<EmailVerificationActionResult & { name?: string }>;
+  clearLocalSession?(): void;
   signOut(): Promise<void>;
 
   /* Workspaces */
@@ -262,11 +358,45 @@ export function extractJwtSub(token: string): string | null {
   }
 }
 
+/** Decode the `exp` claim (milliseconds since epoch) from a JWT payload without external dependencies. */
+export function extractJwtExpMs(token: string): number | null {
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    const payload = JSON.parse(new TextDecoder().decode(bytes)) as { exp?: unknown };
+    return typeof payload?.exp === 'number' && Number.isFinite(payload.exp)
+      ? payload.exp * 1000
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+const JWT_EXPIRY_SKEW_MS = 30_000;
+
+function isJwtExpiredSoon(token: string, nowMs = Date.now()): boolean {
+  const expMs = extractJwtExpMs(token);
+  // Tokens without an `exp` claim (e.g. opaque test fixtures) defer validation to the backend.
+  if (expMs === null) return false;
+  return expMs - JWT_EXPIRY_SKEW_MS <= nowMs;
+}
+
 const AUTH_FETCH_TIMEOUT_MS = 15_000;
+const BACKEND_STARTUP_TIMEOUT_MS = 25_000;
 
 type JwtAcquireOutcome =
-  | { status: 'ok'; token: string }
+  | {
+      status: 'ok';
+      token: string;
+      sessionConfirmed?: boolean;
+      sessionUserProfile?: { userId: string; name: string };
+    }
   | { status: 'unauthenticated' }
+  | { status: 'superseded' }
   | {
       status: 'error';
       code: string;
@@ -284,6 +414,10 @@ type FetchApiInit = RequestInit & {
   /** Pin this request to a specific bearer + generation (used for parallel auth dispatch). */
   expectedToken?: string;
   expectedGeneration?: number;
+  /** Per-attempt timeout (covers headers and body; resets on 401 refresh replay). */
+  timeoutMs?: number;
+  /** Internal cleanup callback supplied by requestJson to keep timeout active through body read. */
+  onAttemptTimeoutCreated?: (timeout: TimeoutController | null) => void;
   /** Optional observer notified when 401 refresh fails transiently instead of unauthenticated. */
   onRefreshError?: (outcome: Extract<JwtAcquireOutcome, { status: 'error' }>) => void;
 };
@@ -331,40 +465,134 @@ function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
   });
 }
 
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
-  timeoutMs = AUTH_FETCH_TIMEOUT_MS,
-): Promise<Response> {
+interface TimeoutController {
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  cleanup: () => void;
+}
+
+function createTimeoutController(
+  callerSignal: AbortSignal | null | undefined,
+  timeoutMs: number,
+): TimeoutController {
   const controller = new AbortController();
-  let timedOut = false;
+  let didTimeout = false;
   const timer = setTimeout(() => {
-    timedOut = true;
+    didTimeout = true;
     controller.abort(new DOMException('Request timed out.', 'TimeoutError'));
   }, timeoutMs);
 
-  const callerSignal = init.signal;
   const onCallerAbort = () => {
     controller.abort(callerSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
   };
   if (callerSignal) {
     if (callerSignal.aborted) {
       clearTimeout(timer);
-      throw callerSignal.reason ?? new DOMException('Aborted', 'AbortError');
+      controller.abort(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'));
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
     }
-    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
   }
 
+  return {
+    signal: controller.signal,
+    timedOut: () => didTimeout,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    },
+  };
+}
+
+function hasConfirmedCookieSessionPayload(parsed: unknown, jwtSub: string | null): boolean {
+  if (!jwtSub || jwtSub === RESERVED_DEMO_OWNER_ID) return false;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const record = parsed as { session?: unknown; user?: unknown };
+  if (!record.session || typeof record.session !== 'object' || Array.isArray(record.session)) {
+    return false;
+  }
+  if (!record.user || typeof record.user !== 'object' || Array.isArray(record.user)) {
+    return false;
+  }
+  const user = record.user as { id?: unknown; emailVerified?: unknown };
+  if (typeof user.id !== 'string') return false;
+  const userId = user.id.trim();
+  if (!userId || userId === RESERVED_DEMO_OWNER_ID || userId !== jwtSub) {
+    return false;
+  }
+  if (user.emailVerified === false) return false;
+  return true;
+}
+
+function extractVerifiedSessionProfile(
+  parsed: unknown,
+  expectedUserId: string | null,
+): { userId: string; name: string } | null {
+  if (!expectedUserId || expectedUserId === RESERVED_DEMO_OWNER_ID) return null;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const record = parsed as { user?: unknown };
+  if (!record.user || typeof record.user !== 'object' || Array.isArray(record.user)) {
+    return null;
+  }
+  const user = record.user as { id?: unknown; name?: unknown; email?: unknown };
+  if (typeof user.id !== 'string') return null;
+  const userId = user.id.trim();
+  if (!userId || userId === RESERVED_DEMO_OWNER_ID || userId !== expectedUserId) {
+    return null;
+  }
+  const email = typeof user.email === 'string' ? user.email : null;
+  const name = normalizeVerifiedDisplayName(user.name, email);
+  if (!name) return null;
+  return { userId, name };
+}
+
+function mergeVerifiedSessionUser(
+  session: AuthSessionResponse,
+  token: string,
+  candidateProfile: { userId: string; name: string } | null,
+): AuthSessionResponse {
+  const jwtSub = extractJwtSub(token);
+  const candidateName =
+    candidateProfile &&
+    jwtSub &&
+    jwtSub !== RESERVED_DEMO_OWNER_ID &&
+    candidateProfile.userId === session.user.id &&
+    jwtSub === session.user.id
+      ? normalizeVerifiedDisplayName(candidateProfile.name, session.user.email)
+      : null;
+  const backendName = normalizeVerifiedDisplayName(session.user.name, session.user.email);
+  const resolvedName = candidateName ?? backendName;
+  if (resolvedName) {
+    return {
+      ...session,
+      user: {
+        ...session.user,
+        name: resolvedName,
+      },
+    };
+  }
+  if ('name' in session.user) {
+    const { name: _discarded, ...rest } = session.user;
+    return { ...session, user: rest };
+  }
+  return session;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = AUTH_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const timeout = createTimeoutController(init.signal, timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fetch(url, { ...init, signal: timeout.signal });
   } catch (err) {
-    if (timedOut) {
+    if (timeout.timedOut()) {
       throw new DOMException('Request timed out.', 'TimeoutError');
     }
     throw err;
   } finally {
-    clearTimeout(timer);
-    callerSignal?.removeEventListener('abort', onCallerAbort);
+    timeout.cleanup();
   }
 }
 
@@ -453,10 +681,17 @@ export class HttpAuraApiClient implements AuraApiClient {
   readonly isOfflineDemo = false;
   private readonly baseUrl: string;
   private readonly neonUrl?: string;
+  private readonly authMode: AuthMode;
+  private readonly emailPasswordEnabled: boolean;
   private readonly authTimeoutMs: number;
+  private readonly backendReadTimeoutMs: number;
   private readonly googleAuth: GoogleAuthDriver;
+  private readonly emailAuth: GoogleAuthDriver;
+  private readonly useCustomGoogleDriver: boolean;
+  private readonly useCustomEmailDriver: boolean;
   private demoWorkspaceId: string | null = null;
   private accessToken: string | null = null;
+  private verifiedSessionProfile: { userId: string; name: string } | null = null;
   private authGeneration = 0;
   private refreshing: Promise<JwtAcquireOutcome> | null = null;
   private signingOut = false;
@@ -471,22 +706,97 @@ export class HttpAuraApiClient implements AuraApiClient {
   constructor(
     baseUrl: string,
     neonUrl = import.meta.env?.VITE_NEON_AUTH_URL as string | undefined,
-    options?: { authTimeoutMs?: number; googleAuth?: GoogleAuthDriver },
+    options?: {
+      authTimeoutMs?: number;
+      googleAuth?: GoogleAuthDriver;
+      emailAuth?: GoogleAuthDriver;
+      authMode?: AuthMode;
+      emailPasswordEnabled?: boolean;
+    },
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
-    this.neonUrl = neonUrl?.trim().replace(/\/+$/, '');
+    this.authMode = options?.authMode ?? getAuthMode();
+    this.emailPasswordEnabled = options?.emailPasswordEnabled ?? isEmailPasswordEnabled();
+    const resolvedUrl = resolveAuthBaseUrl(neonUrl, {
+      VITE_AUTH_MODE: this.authMode,
+      VITE_EMAIL_PASSWORD_SIGN_IN: this.emailPasswordEnabled ? 'true' : 'false',
+      VITE_GOOGLE_SIGN_IN: import.meta.env?.VITE_GOOGLE_SIGN_IN,
+      VITE_OFFLINE_DEMO_MODE: import.meta.env?.VITE_OFFLINE_DEMO_MODE,
+      VITE_API_BASE_URL: import.meta.env?.VITE_API_BASE_URL,
+      VITE_NEON_AUTH_URL: neonUrl,
+    });
+    this.neonUrl = resolvedUrl ?? neonUrl?.trim().replace(/\/+$/, '');
     this.authTimeoutMs = options?.authTimeoutMs ?? AUTH_FETCH_TIMEOUT_MS;
+    this.backendReadTimeoutMs = options?.authTimeoutMs ?? BACKEND_STARTUP_TIMEOUT_MS;
+    this.useCustomGoogleDriver = Boolean(options?.googleAuth);
+    this.useCustomEmailDriver = Boolean(options?.emailAuth);
     this.googleAuth = options?.googleAuth ?? createLazyGoogleAuthDriver(this.neonUrl);
+    this.emailAuth = options?.emailAuth ?? createLazyEmailAuthDriver(this.neonUrl);
+  }
+
+  private async readHttpErrorCode(res: Response): Promise<string | undefined> {
+    const parsed = (await res.json().catch(() => null)) as { code?: unknown; error?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object') return undefined;
+    if (typeof parsed.code === 'string' && parsed.code.trim()) {
+      return parsed.code.trim();
+    }
+    if (
+      parsed.error &&
+      typeof parsed.error === 'object' &&
+      'code' in parsed.error &&
+      typeof (parsed.error as { code?: unknown }).code === 'string' &&
+      (parsed.error as { code: string }).code.trim()
+    ) {
+      return (parsed.error as { code: string }).code.trim();
+    }
+    return undefined;
+  }
+
+  private async loadClientOrClassify(
+    driver: GoogleAuthDriver,
+    signal: AbortSignal,
+  ): Promise<
+    | { ok: true; sdk: NeonOAuthSdkClient }
+    | { ok: false; code: 'AUTH_CLIENT_LOAD_FAILED'; message: string; retryable: true }
+  > {
+    try {
+      const sdk = await raceWithSignal(driver.loadClient(), signal);
+      return { ok: true, sdk };
+    } catch (err) {
+      if (isAbortError(err) || isTimeoutError(err) || signal.aborted) {
+        throw err;
+      }
+      return {
+        ok: false,
+        code: 'AUTH_CLIENT_LOAD_FAILED',
+        message: 'Could not load the account module. Reload the page and try again.',
+        retryable: true,
+      };
+    }
+  }
+
+  getAuthMode(): AuthMode {
+    return this.authMode;
+  }
+
+  isEmailPasswordEnabled(): boolean {
+    return this.emailPasswordEnabled;
   }
 
   isGoogleSignInEnabled(): boolean {
     return this.googleAuth.enabled;
   }
 
+  isEmailVerificationEnabled(): boolean {
+    return this.emailAuth.enabled;
+  }
+
   private mapGoogleStartHttpError(
     httpErr: NormalizedSdkHttpError,
+    retryAfterSeconds?: number,
   ): Extract<GoogleSignInStartResult, { ok: false }> {
-    if (httpErr.status === 403 && httpErr.code === 'INVALID_ORIGIN') {
+    const normalizedCode = httpErr.code?.trim().toUpperCase();
+    if (httpErr.status === 403 && normalizedCode === 'INVALID_ORIGIN') {
       return {
         ok: false,
         error: {
@@ -503,6 +813,17 @@ export class HttpAuraApiClient implements AuraApiClient {
           code: 'AUTH_RATE_LIMITED',
           message: 'Too many attempts. Please wait a moment and try again.',
           retryable: true,
+          retryAfterSeconds,
+        },
+      };
+    }
+    if (httpErr.status === 503 && normalizedCode === 'AUTH_NOT_CONFIGURED') {
+      return {
+        ok: false,
+        error: {
+          code: 'AUTH_NOT_CONFIGURED',
+          message: 'Sign-in is not configured in this environment. You can still explore the read-only demo.',
+          retryable: false,
         },
       };
     }
@@ -514,6 +835,1385 @@ export class HttpAuraApiClient implements AuraApiClient {
         retryable: true,
       },
     };
+  }
+
+  private mapGoogleLinkHttpError(
+    httpErr: NormalizedSdkHttpError,
+    retryAfterSeconds?: number,
+  ): Extract<GoogleSignInStartResult, { ok: false }> {
+    const normalizedCode = httpErr.code?.trim().toUpperCase();
+    if (
+      httpErr.status === 404 ||
+      httpErr.status === 405 ||
+      httpErr.status === 501 ||
+      normalizedCode === 'PROVIDER_NOT_FOUND' ||
+      normalizedCode === 'ENDPOINT_NOT_FOUND'
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'ACCOUNT_LINK_UNSUPPORTED',
+          message:
+            'Connecting Google is not supported by this account service right now. Keep using your email and password.',
+          retryable: false,
+        },
+      };
+    }
+    if (httpErr.status === 401 || normalizedCode === 'UNAUTHORIZED') {
+      return {
+        ok: false,
+        error: {
+          code: 'LINK_REAUTH_REQUIRED',
+          message:
+            'Your session needs to be refreshed. Sign in with your email and password again, then connect Google.',
+          retryable: false,
+        },
+      };
+    }
+    if (httpErr.status === 403 && normalizedCode === 'EMAIL_NOT_VERIFIED') {
+      return {
+        ok: false,
+        error: {
+          code: 'EMAIL_NOT_VERIFIED',
+          message: 'Verify your email address first, then connect Google.',
+          retryable: false,
+        },
+      };
+    }
+    if (httpErr.status === 403 && normalizedCode === 'INVALID_ORIGIN') {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_ORIGIN',
+          message:
+            'Connecting Google is unavailable on this domain. Keep using your email and password.',
+          retryable: false,
+        },
+      };
+    }
+    if (httpErr.status === 429) {
+      return {
+        ok: false,
+        error: {
+          code: 'AUTH_RATE_LIMITED',
+          message: 'Too many attempts. Please wait a moment and try again.',
+          retryable: true,
+          retryAfterSeconds,
+        },
+      };
+    }
+    return {
+      ok: false,
+      error: {
+        code: 'LINK_UNAVAILABLE',
+        message: 'Could not start connecting Google right now. Please try again later.',
+        retryable: true,
+      },
+    };
+  }
+
+  private mapEmailVerificationHttpError(
+    httpErr: NormalizedSdkHttpError,
+    action: 'send' | 'verify',
+    retryAfterSeconds?: number,
+  ): Extract<EmailVerificationActionResult, { ok: false }> {
+    const code = httpErr.code?.trim().toUpperCase();
+    if (httpErr.status === 429 || code === 'TOO_MANY_ATTEMPTS') {
+      return {
+        ok: false,
+        code: 'AUTH_RATE_LIMITED',
+        message:
+          action === 'verify'
+            ? 'Too many attempts. Wait a moment, then request a new code.'
+            : 'Too many verification requests. Please wait a moment and try again.',
+        retryable: true,
+        retryAfterSeconds: retryAfterSeconds ?? 60,
+      };
+    }
+    if (code === 'INVALID_EMAIL') {
+      return {
+        ok: false,
+        code: 'INVALID_EMAIL',
+        message:
+          action === 'verify'
+            ? 'Enter a valid email address.'
+            : 'Enter a valid email address to send a verification code.',
+        retryable: false,
+      };
+    }
+    if (httpErr.status === 403 && code === 'INVALID_ORIGIN') {
+      return {
+        ok: false,
+        code: 'INVALID_ORIGIN',
+        message: 'Email verification is unavailable on this domain.',
+        retryable: false,
+      };
+    }
+    if (code === 'EMAIL_SENDER_NOT_CONFIGURED') {
+      return {
+        ok: false,
+        code: 'EMAIL_SENDER_NOT_CONFIGURED',
+        message: 'Email verification delivery is not configured on this server. Use Google sign-in instead.',
+        retryable: false,
+      };
+    }
+    if (code === 'EMAIL_SEND_FAILED') {
+      return {
+        ok: false,
+        code: 'EMAIL_SEND_FAILED',
+        message: 'Unable to send email right now. Please try again later.',
+        retryable: true,
+      };
+    }
+    if (code === 'EMAIL_DAILY_LIMIT_REACHED') {
+      return {
+        ok: false,
+        code: 'EMAIL_DAILY_LIMIT_REACHED',
+        message: 'Daily email sending limit reached. Please try again tomorrow.',
+        retryable: true,
+        retryAfterSeconds: retryAfterSeconds ?? 3600,
+      };
+    }
+    if (
+      httpErr.status === 404 ||
+      httpErr.status === 405 ||
+      httpErr.status === 501 ||
+      code === 'ENDPOINT_NOT_FOUND' ||
+      code === 'VERIFICATION_EMAIL_NOT_ENABLED'
+    ) {
+      return {
+        ok: false,
+        code: 'EMAIL_VERIFICATION_UNSUPPORTED',
+        message: 'Email verification is not available right now. Please try again later.',
+        retryable: false,
+      };
+    }
+    if (action === 'verify' && code === 'OTP_EXPIRED') {
+      return {
+        ok: false,
+        code: 'OTP_EXPIRED',
+        message: 'That verification code expired. Request a new code and try again.',
+        retryable: false,
+      };
+    }
+    if (action === 'verify' && (code === 'INVALID_OTP' || httpErr.status === 400)) {
+      return {
+        ok: false,
+        code: 'INVALID_OTP',
+        message: 'That verification code is invalid. Check the code and try again.',
+        retryable: false,
+      };
+    }
+    if (httpErr.status !== undefined && httpErr.status >= 500) {
+      return {
+        ok: false,
+        code: 'AUTH_UNAVAILABLE',
+        message: 'The account service is temporarily unavailable. Please try again.',
+        retryable: true,
+      };
+    }
+    return {
+      ok: false,
+      code: 'EMAIL_VERIFICATION_FAILED',
+      message:
+        action === 'verify'
+          ? 'Could not verify that code right now. Check the code and try again.'
+          : 'Could not send a verification code right now. Please try again later.',
+      retryable: true,
+    };
+  }
+
+  async getEmailVerificationStatus(options?: {
+    signal?: AbortSignal;
+  }): Promise<EmailVerificationStatusResult> {
+    if (!this.emailAuth.enabled || !this.neonUrl) {
+      return {
+        status: 'unsupported',
+        message: 'Email verification is not available in this environment.',
+      };
+    }
+    const token = this.accessToken;
+    const ownerSub = token ? extractJwtSub(token) : null;
+    if (!token || !ownerSub || ownerSub === RESERVED_DEMO_OWNER_ID) {
+      return {
+        status: 'unauthenticated',
+        message: 'Sign in to check your email verification status.',
+      };
+    }
+
+    const attemptGen = this.authGeneration;
+    const timeout = AbortSignal.timeout(this.authTimeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+
+    try {
+      // Read /get-session directly with cache: 'no-store' because @neon/auth's
+      // session wrapper caches getSession() results across calls in memory.
+      const res = await fetchWithTimeout(
+        `${this.neonUrl}/get-session`,
+        {
+          credentials: 'include',
+          cache: 'no-store',
+          signal,
+        },
+        this.authTimeoutMs,
+      );
+      if (attemptGen !== this.authGeneration || signal.aborted) {
+        return {
+          status: 'error',
+          code: 'SUPERSEDED',
+          message: 'Verification check was replaced by a newer action.',
+          retryable: false,
+        };
+      }
+      if (res.status === 401 || res.status === 204) {
+        return {
+          status: 'unauthenticated',
+          message: 'Sign in again to check your verification status.',
+        };
+      }
+      if (!res.ok) {
+        return {
+          status: 'error',
+          code: 'VERIFICATION_STATUS_UNAVAILABLE',
+          message: 'Could not check your email verification status right now.',
+          retryable: res.status === 429 || res.status >= 500,
+        };
+      }
+      const parsed = (await res.json().catch(() => null)) as {
+        user?: { id?: unknown; emailVerified?: unknown } | null;
+      } | null;
+      const sessionUser = parsed?.user;
+      if (!sessionUser) {
+        return {
+          status: 'unauthenticated',
+          message: 'Sign in again to check your verification status.',
+        };
+      }
+      if (
+        typeof sessionUser.id === 'string' &&
+        sessionUser.id.trim() &&
+        sessionUser.id.trim() !== ownerSub
+      ) {
+        return {
+          status: 'unauthenticated',
+          message: 'Your signed-in account changed. Please sign in again.',
+        };
+      }
+      if (typeof sessionUser.emailVerified !== 'boolean') {
+        return {
+          status: 'unsupported',
+          message: 'Email verification status is unavailable right now.',
+        };
+      }
+      return { status: 'ok', emailVerified: sessionUser.emailVerified };
+    } catch (err) {
+      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
+        return {
+          status: 'error',
+          code: 'SUPERSEDED',
+          message: 'Verification check was cancelled.',
+          retryable: false,
+        };
+      }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return {
+          status: 'error',
+          code: 'AUTH_TIMEOUT',
+          message: 'Checking verification status timed out. Please try again.',
+          retryable: true,
+        };
+      }
+      return {
+        status: 'error',
+        code: 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Check your connection and try again.',
+        retryable: true,
+      };
+    }
+  }
+
+  async sendEmailVerificationCode(
+    email: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<EmailVerificationActionResult> {
+    if (!this.emailAuth.enabled) {
+      return {
+        ok: false,
+        code: 'EMAIL_VERIFICATION_UNSUPPORTED',
+        message: 'Email verification is not available right now.',
+        retryable: false,
+      };
+    }
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return {
+        ok: false,
+        code: 'INVALID_EMAIL',
+        message: 'Enter a valid email address to send a verification code.',
+        retryable: false,
+      };
+    }
+
+    const attemptGen = this.authGeneration;
+    const timeout = AbortSignal.timeout(this.authTimeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+
+    try {
+      if (!this.useCustomEmailDriver) {
+        if (!this.neonUrl) {
+          return {
+            ok: false,
+            code: 'EMAIL_VERIFICATION_UNSUPPORTED',
+            message: 'Email verification is not available right now.',
+            retryable: false,
+          };
+        }
+        const rawRes = await fetchWithTimeout(
+          `${this.neonUrl}/email-otp/send-verification-otp`,
+          {
+            method: 'POST',
+            credentials: 'include',
+            cache: 'no-store',
+            signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              email: normalizedEmail,
+              type: 'email-verification',
+            }),
+          },
+          this.authTimeoutMs,
+        );
+        if (attemptGen !== this.authGeneration || signal.aborted) {
+          return {
+            ok: false,
+            code: 'SUPERSEDED',
+            message: 'Verification request was cancelled.',
+            retryable: false,
+            superseded: true,
+          };
+        }
+        if (!rawRes.ok) {
+          const retryAfter = parseRetryAfterHeader(rawRes.headers);
+          const code = await this.readHttpErrorCode(rawRes);
+          return this.mapEmailVerificationHttpError(
+            { status: rawRes.status, code },
+            'send',
+            retryAfter,
+          );
+        }
+        return {
+          ok: true,
+          message:
+            'If an account matches that email, we sent a verification code. Check your inbox and spam folder. Codes expire after 5 minutes.',
+        };
+      }
+
+      const loaded = await this.loadClientOrClassify(this.emailAuth, signal);
+      if (!loaded.ok) {
+        return {
+          ok: false,
+          code: loaded.code,
+          message: loaded.message,
+          retryable: loaded.retryable,
+        };
+      }
+      const sdk = loaded.sdk;
+      if (attemptGen !== this.authGeneration || signal.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Verification request was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (!sdk.emailOtp?.sendVerificationOtp) {
+        return {
+          ok: false,
+          code: 'EMAIL_VERIFICATION_UNSUPPORTED',
+          message: 'Email verification is not available right now.',
+          retryable: false,
+        };
+      }
+      const res = await raceWithSignal(
+        sdk.emailOtp.sendVerificationOtp({
+          email: normalizedEmail,
+          type: 'email-verification',
+          fetchOptions: {
+            cache: 'no-store',
+            credentials: 'include',
+            signal,
+          },
+        }),
+        signal,
+      );
+      if (attemptGen !== this.authGeneration || signal.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Verification request was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (res?.error) {
+        return this.mapEmailVerificationHttpError(
+          extractSdkHttpError(res.error) ?? {
+            status: res.error.status,
+            code: res.error.code,
+          },
+          'send',
+        );
+      }
+      return {
+        ok: true,
+        message:
+          'If an account matches that email, we sent a verification code. Check your inbox and spam folder. Codes expire after 5 minutes.',
+      };
+    } catch (err) {
+      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Verification request was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return {
+          ok: false,
+          code: 'AUTH_TIMEOUT',
+          message: 'Sending a verification code timed out. Please try again.',
+          retryable: true,
+        };
+      }
+      const httpErr = extractSdkHttpError(err);
+      if (httpErr) {
+        return this.mapEmailVerificationHttpError(httpErr, 'send');
+      }
+      return {
+        ok: false,
+        code: 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Check your connection and try again.',
+        retryable: true,
+      };
+    }
+  }
+
+  async verifyEmailCode(
+    email: string,
+    otp: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<EmailVerificationActionResult> {
+    if (!this.emailAuth.enabled) {
+      return {
+        ok: false,
+        code: 'EMAIL_VERIFICATION_UNSUPPORTED',
+        message: 'Email verification is not available right now.',
+        retryable: false,
+      };
+    }
+    const normalizedEmail = email.trim().toLowerCase();
+    const cleanOtp = otp.trim();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return {
+        ok: false,
+        code: 'INVALID_EMAIL',
+        message: 'Enter a valid email address.',
+        retryable: false,
+      };
+    }
+    if (!/^[0-9]{4,12}$/.test(cleanOtp)) {
+      return {
+        ok: false,
+        code: 'INVALID_OTP',
+        message: 'Enter the numeric verification code from your email.',
+        retryable: false,
+      };
+    }
+
+    const attemptGen = this.authGeneration;
+    const timeout = AbortSignal.timeout(this.authTimeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+
+    try {
+      if (!this.useCustomEmailDriver) {
+        if (!this.neonUrl) {
+          return {
+            ok: false,
+            code: 'EMAIL_VERIFICATION_UNSUPPORTED',
+            message: 'Email verification is not available right now.',
+            retryable: false,
+          };
+        }
+        const rawRes = await fetchWithTimeout(
+          `${this.neonUrl}/email-otp/verify-email`,
+          {
+            method: 'POST',
+            credentials: 'include',
+            cache: 'no-store',
+            signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              email: normalizedEmail,
+              otp: cleanOtp,
+            }),
+          },
+          this.authTimeoutMs,
+        );
+        if (attemptGen !== this.authGeneration || signal.aborted) {
+          return {
+            ok: false,
+            code: 'SUPERSEDED',
+            message: 'Verification request was cancelled.',
+            retryable: false,
+            superseded: true,
+          };
+        }
+        if (!rawRes.ok) {
+          const retryAfter = parseRetryAfterHeader(rawRes.headers);
+          const code = await this.readHttpErrorCode(rawRes);
+          return this.mapEmailVerificationHttpError(
+            { status: rawRes.status, code },
+            'verify',
+            retryAfter,
+          );
+        }
+        const body = (await rawRes.json().catch(() => null)) as {
+          status?: unknown;
+          token?: unknown;
+        } | null;
+        const headerJwt = rawRes.headers.get('set-auth-jwt');
+        return {
+          ok: true,
+          message: 'Your email address is verified.',
+          sessionCreated: Boolean(body?.token || isJwt(headerJwt)),
+        };
+      }
+
+      const loaded = await this.loadClientOrClassify(this.emailAuth, signal);
+      if (!loaded.ok) {
+        return {
+          ok: false,
+          code: loaded.code,
+          message: loaded.message,
+          retryable: loaded.retryable,
+        };
+      }
+      const sdk = loaded.sdk;
+      if (attemptGen !== this.authGeneration || signal.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Verification request was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (!sdk.emailOtp?.verifyEmail) {
+        return {
+          ok: false,
+          code: 'EMAIL_VERIFICATION_UNSUPPORTED',
+          message: 'Email verification is not available right now.',
+          retryable: false,
+        };
+      }
+      const res = await raceWithSignal(
+        sdk.emailOtp.verifyEmail({
+          email: normalizedEmail,
+          otp: cleanOtp,
+          fetchOptions: {
+            cache: 'no-store',
+            credentials: 'include',
+            signal,
+          },
+        }),
+        signal,
+      );
+      if (attemptGen !== this.authGeneration || signal.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Verification request was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (res?.error) {
+        return this.mapEmailVerificationHttpError(
+          extractSdkHttpError(res.error) ?? {
+            status: res.error.status,
+            code: res.error.code,
+          },
+          'verify',
+        );
+      }
+      return {
+        ok: true,
+        message: 'Your email address is verified.',
+        sessionCreated: Boolean(res?.data?.token),
+      };
+    } catch (err) {
+      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Verification request was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return {
+          ok: false,
+          code: 'AUTH_TIMEOUT',
+          message: 'Verifying your code timed out. Please try again.',
+          retryable: true,
+        };
+      }
+      const httpErr = extractSdkHttpError(err);
+      if (httpErr) {
+        return this.mapEmailVerificationHttpError(httpErr, 'verify');
+      }
+      return {
+        ok: false,
+        code: 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Check your connection and try again.',
+        retryable: true,
+      };
+    }
+  }
+
+  private mapPasswordResetHttpError(
+    httpErr: NormalizedSdkHttpError,
+    action: 'request' | 'reset',
+    retryAfterSeconds?: number,
+  ): Extract<EmailVerificationActionResult, { ok: false }> {
+    const code = httpErr.code?.trim().toUpperCase();
+    if (code === 'EMAIL_DAILY_LIMIT_REACHED') {
+      return {
+        ok: false,
+        code: 'EMAIL_DAILY_LIMIT_REACHED',
+        message: 'Daily email sending limit reached. Please try again tomorrow.',
+        retryable: true,
+        retryAfterSeconds: retryAfterSeconds ?? 3600,
+      };
+    }
+    if (httpErr.status === 429 || code === 'TOO_MANY_ATTEMPTS' || code === 'EMAIL_RATE_LIMITED') {
+      return {
+        ok: false,
+        code: 'AUTH_RATE_LIMITED',
+        message:
+          action === 'reset'
+            ? 'Too many attempts. Wait a moment, then request a new code.'
+            : 'Please wait before requesting another password reset code.',
+        retryable: true,
+        retryAfterSeconds: retryAfterSeconds ?? 60,
+      };
+    }
+    if (code === 'EMAIL_SENDER_NOT_CONFIGURED') {
+      return {
+        ok: false,
+        code: 'EMAIL_SENDER_NOT_CONFIGURED',
+        message: 'Password reset email delivery is not configured on this server.',
+        retryable: false,
+      };
+    }
+    if (code === 'EMAIL_SEND_FAILED') {
+      return {
+        ok: false,
+        code: 'EMAIL_SEND_FAILED',
+        message: 'Unable to send a password reset code right now. Please try again later.',
+        retryable: true,
+      };
+    }
+    if (code === 'INVALID_EMAIL') {
+      return {
+        ok: false,
+        code: 'INVALID_EMAIL',
+        message: 'Enter a valid email address.',
+        retryable: false,
+      };
+    }
+    if (httpErr.status === 403 && code === 'INVALID_ORIGIN') {
+      return {
+        ok: false,
+        code: 'INVALID_ORIGIN',
+        message: 'Password reset is unavailable on this domain.',
+        retryable: false,
+      };
+    }
+    if (action === 'reset' && code === 'PASSWORD_TOO_SHORT') {
+      return {
+        ok: false,
+        code: 'PASSWORD_TOO_SHORT',
+        message: 'Use at least 8 characters for your new password.',
+        retryable: false,
+      };
+    }
+    if (action === 'reset' && code === 'PASSWORD_TOO_LONG') {
+      return {
+        ok: false,
+        code: 'PASSWORD_TOO_LONG',
+        message: 'Use 128 characters or fewer for your new password.',
+        retryable: false,
+      };
+    }
+    if (action === 'reset' && code === 'OTP_EXPIRED') {
+      return {
+        ok: false,
+        code: 'OTP_EXPIRED',
+        message: 'That reset code expired. Request a new code and try again.',
+        retryable: false,
+      };
+    }
+    if (action === 'reset' && (code === 'INVALID_OTP' || httpErr.status === 400)) {
+      return {
+        ok: false,
+        code: 'INVALID_OTP',
+        message: 'That reset code is invalid. Check the code and try again.',
+        retryable: false,
+      };
+    }
+    if (
+      httpErr.status === 404 ||
+      httpErr.status === 405 ||
+      httpErr.status === 501 ||
+      code === 'ENDPOINT_NOT_FOUND'
+    ) {
+      return {
+        ok: false,
+        code: 'PASSWORD_RESET_UNSUPPORTED',
+        message: 'Password reset is not available right now.',
+        retryable: false,
+      };
+    }
+    if (httpErr.status !== undefined && httpErr.status >= 500) {
+      return {
+        ok: false,
+        code: 'AUTH_UNAVAILABLE',
+        message: 'The account service is temporarily unavailable. Please try again.',
+        retryable: true,
+      };
+    }
+    return {
+      ok: false,
+      code: 'PASSWORD_RESET_FAILED',
+      message:
+        action === 'reset'
+          ? 'Could not reset your password right now. Check the code and try again.'
+          : 'Could not send a password reset code right now. Please try again later.',
+      retryable: true,
+    };
+  }
+
+  async requestPasswordResetCode(
+    email: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<EmailVerificationActionResult> {
+    if (this.authMode !== 'self_hosted' || !this.emailAuth.enabled || !this.neonUrl) {
+      return {
+        ok: false,
+        code: 'PASSWORD_RESET_UNSUPPORTED',
+        message: 'Password reset is not available in this environment.',
+        retryable: false,
+      };
+    }
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return {
+        ok: false,
+        code: 'INVALID_EMAIL',
+        message: 'Enter a valid email address.',
+        retryable: false,
+      };
+    }
+
+    const attemptGen = this.authGeneration;
+    const timeout = AbortSignal.timeout(this.authTimeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+
+    try {
+      const rawRes = await fetchWithTimeout(
+        `${this.neonUrl}/email-otp/request-password-reset`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: normalizedEmail }),
+        },
+        this.authTimeoutMs,
+      );
+      if (attemptGen !== this.authGeneration || signal.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Password reset request was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (!rawRes.ok) {
+        const retryAfter = parseRetryAfterHeader(rawRes.headers);
+        const code = await this.readHttpErrorCode(rawRes);
+        return this.mapPasswordResetHttpError(
+          { status: rawRes.status, code },
+          'request',
+          retryAfter,
+        );
+      }
+      return {
+        ok: true,
+        message:
+          'If an account matches that email, we sent a password reset code. Check your inbox and spam folder. Codes expire after 5 minutes.',
+      };
+    } catch (err) {
+      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Password reset request was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return {
+          ok: false,
+          code: 'AUTH_TIMEOUT',
+          message: 'Sending a reset code timed out. Please try again.',
+          retryable: true,
+        };
+      }
+      return {
+        ok: false,
+        code: 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Check your connection and try again.',
+        retryable: true,
+      };
+    }
+  }
+
+  async resetPasswordWithCode(
+    email: string,
+    otp: string,
+    newPassword: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<EmailVerificationActionResult> {
+    if (this.authMode !== 'self_hosted' || !this.emailAuth.enabled || !this.neonUrl) {
+      return {
+        ok: false,
+        code: 'PASSWORD_RESET_UNSUPPORTED',
+        message: 'Password reset is not available in this environment.',
+        retryable: false,
+      };
+    }
+    const normalizedEmail = email.trim().toLowerCase();
+    const cleanOtp = otp.trim();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return {
+        ok: false,
+        code: 'INVALID_EMAIL',
+        message: 'Enter a valid email address.',
+        retryable: false,
+      };
+    }
+    if (!/^[0-9]{4,12}$/.test(cleanOtp)) {
+      return {
+        ok: false,
+        code: 'INVALID_OTP',
+        message: 'Enter the numeric reset code from your email.',
+        retryable: false,
+      };
+    }
+    if (newPassword.length < 8) {
+      return {
+        ok: false,
+        code: 'PASSWORD_TOO_SHORT',
+        message: 'Use at least 8 characters for your new password.',
+        retryable: false,
+      };
+    }
+    if (newPassword.length > 128) {
+      return {
+        ok: false,
+        code: 'PASSWORD_TOO_LONG',
+        message: 'Use 128 characters or fewer for your new password.',
+        retryable: false,
+      };
+    }
+
+    const attemptGen = this.authGeneration;
+    const timeout = AbortSignal.timeout(this.authTimeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+
+    try {
+      const rawRes = await fetchWithTimeout(
+        `${this.neonUrl}/email-otp/reset-password`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: normalizedEmail,
+            otp: cleanOtp,
+            password: newPassword,
+          }),
+        },
+        this.authTimeoutMs,
+      );
+      if (attemptGen !== this.authGeneration || signal.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Password reset request was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (!rawRes.ok) {
+        const retryAfter = parseRetryAfterHeader(rawRes.headers);
+        const code = await this.readHttpErrorCode(rawRes);
+        return this.mapPasswordResetHttpError(
+          { status: rawRes.status, code },
+          'reset',
+          retryAfter,
+        );
+      }
+      return {
+        ok: true,
+        message: 'Your password has been updated. Sign in with your new password.',
+      };
+    } catch (err) {
+      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Password reset request was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return {
+          ok: false,
+          code: 'AUTH_TIMEOUT',
+          message: 'Resetting your password timed out. Please try again.',
+          retryable: true,
+        };
+      }
+      return {
+        ok: false,
+        code: 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Check your connection and try again.',
+        retryable: true,
+      };
+    }
+  }
+
+  async listLinkedAccounts(options?: {
+    signal?: AbortSignal;
+  }): Promise<LinkedAccountsResult> {
+    if (!this.googleAuth.enabled) {
+      return {
+        status: 'unsupported',
+        message: 'Google connection is not available in this environment.',
+      };
+    }
+    const token = this.accessToken;
+    if (!token || extractJwtSub(token) === RESERVED_DEMO_OWNER_ID) {
+      return {
+        status: 'unauthenticated',
+        message: 'Sign in with your email and password to manage connected sign-in methods.',
+      };
+    }
+
+    const attemptGen = this.authGeneration;
+    const timeout = AbortSignal.timeout(this.authTimeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+
+    try {
+      let result: Awaited<ReturnType<NeonOAuthSdkClient['listAccounts']>>;
+      let retryAfterSeconds: number | undefined;
+      if (!this.useCustomGoogleDriver) {
+        if (!this.neonUrl) {
+          return {
+            status: 'unsupported',
+            message: 'Google connection is not available in this environment.',
+          };
+        }
+        const rawRes = await fetchWithTimeout(
+          `${this.neonUrl}/list-accounts`,
+          {
+            credentials: 'include',
+            cache: 'no-store',
+            signal,
+          },
+          this.authTimeoutMs,
+        );
+        if (attemptGen !== this.authGeneration || signal.aborted) {
+          return {
+            status: 'error',
+            code: 'SUPERSEDED',
+            message: 'Account check was replaced by a newer action.',
+            retryable: false,
+          };
+        }
+        if (!rawRes.ok) {
+          retryAfterSeconds = parseRetryAfterHeader(rawRes.headers);
+          const code = await this.readHttpErrorCode(rawRes);
+          result = { data: null, error: { status: rawRes.status, code } };
+        } else {
+          const parsed = (await rawRes.json().catch(() => null)) as
+            | Array<{ id?: string; providerId?: string }>
+            | null;
+          result = { data: parsed, error: null };
+        }
+      } else {
+        const loaded = await this.loadClientOrClassify(this.googleAuth, signal);
+        if (!loaded.ok) {
+          return {
+            status: 'error',
+            code: loaded.code,
+            message: loaded.message,
+            retryable: loaded.retryable,
+          };
+        }
+        const sdk = loaded.sdk;
+        if (attemptGen !== this.authGeneration || signal.aborted) {
+          return {
+            status: 'error',
+            code: 'SUPERSEDED',
+            message: 'Account check was replaced by a newer action.',
+            retryable: false,
+          };
+        }
+
+        result = await raceWithSignal(
+          sdk.listAccounts({
+            fetchOptions: {
+              cache: 'no-store',
+              credentials: 'include',
+              signal,
+            },
+          }),
+          signal,
+        );
+      }
+      if (attemptGen !== this.authGeneration || signal.aborted) {
+        return {
+          status: 'error',
+          code: 'SUPERSEDED',
+          message: 'Account check was replaced by a newer action.',
+          retryable: false,
+        };
+      }
+
+      if (result?.error) {
+        const httpErr = extractSdkHttpError(result.error) ?? {
+          status: result.error.status,
+          code: result.error.code,
+        };
+        const code = httpErr.code?.trim().toUpperCase();
+        if (
+          httpErr.status === 404 ||
+          httpErr.status === 405 ||
+          httpErr.status === 501 ||
+          code === 'ENDPOINT_NOT_FOUND'
+        ) {
+          return {
+            status: 'unsupported',
+            message:
+              'Connected sign-in methods cannot be checked right now. Keep using your email and password.',
+          };
+        }
+        if (httpErr.status === 401) {
+          return {
+            status: 'unauthenticated',
+            message: 'Sign in again to check your connected sign-in methods.',
+          };
+        }
+        if (httpErr.status === 429) {
+          return {
+            status: 'error',
+            code: 'AUTH_RATE_LIMITED',
+            message: 'Too many requests right now. Please wait a moment and try again.',
+            retryable: true,
+            retryAfterSeconds,
+          };
+        }
+        return {
+          status: 'error',
+          code: 'ACCOUNTS_UNAVAILABLE',
+          message: 'Could not check connected sign-in methods right now.',
+          retryable: true,
+        };
+      }
+
+      if (!Array.isArray(result?.data)) {
+        return {
+          status: 'error',
+          code: 'MALFORMED_RESPONSE',
+          message: 'Could not check connected sign-in methods right now.',
+          retryable: true,
+        };
+      }
+
+      const providers = Array.from(
+        new Set(
+          result.data
+            .map((item) =>
+              typeof item?.providerId === 'string'
+                ? item.providerId.trim().toLowerCase()
+                : '',
+            )
+            .filter(Boolean),
+        ),
+      );
+      return { status: 'ok', providers };
+    } catch (err) {
+      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
+        return {
+          status: 'error',
+          code: 'SUPERSEDED',
+          message: 'Account check was cancelled.',
+          retryable: false,
+        };
+      }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return {
+          status: 'error',
+          code: 'AUTH_TIMEOUT',
+          message: 'Checking connected sign-in methods timed out. Please try again.',
+          retryable: true,
+        };
+      }
+      const httpErr = extractSdkHttpError(err);
+      if (httpErr) {
+        const code = httpErr.code?.trim().toUpperCase();
+        if (
+          httpErr.status === 404 ||
+          httpErr.status === 405 ||
+          httpErr.status === 501 ||
+          code === 'ENDPOINT_NOT_FOUND'
+        ) {
+          return {
+            status: 'unsupported',
+            message:
+              'Connected sign-in methods cannot be checked right now. Keep using your email and password.',
+          };
+        }
+        if (httpErr.status === 401) {
+          return {
+            status: 'unauthenticated',
+            message: 'Sign in again to check your connected sign-in methods.',
+          };
+        }
+        if (httpErr.status === 429) {
+          return {
+            status: 'error',
+            code: 'AUTH_RATE_LIMITED',
+            message: 'Too many requests right now. Please wait a moment and try again.',
+            retryable: true,
+          };
+        }
+        return {
+          status: 'error',
+          code: 'ACCOUNTS_UNAVAILABLE',
+          message: 'Could not check connected sign-in methods right now.',
+          retryable: true,
+        };
+      }
+      return {
+        status: 'error',
+        code: 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Check your connection and try again.',
+        retryable: true,
+      };
+    }
+  }
+
+  async startGoogleAccountLink(options?: {
+    signal?: AbortSignal;
+  }): Promise<GoogleSignInStartResult> {
+    if (!this.googleAuth.enabled) {
+      return {
+        ok: false,
+        error: {
+          code: 'GOOGLE_SIGN_IN_DISABLED',
+          message: 'Google sign-in is not available right now.',
+          retryable: false,
+        },
+      };
+    }
+    const token = this.accessToken;
+    const ownerSub = token ? extractJwtSub(token) : null;
+    if (!token || !ownerSub || ownerSub === RESERVED_DEMO_OWNER_ID) {
+      return {
+        ok: false,
+        error: {
+          code: 'LINK_REAUTH_REQUIRED',
+          message: 'Sign in with your email and password first, then connect Google.',
+          retryable: false,
+        },
+      };
+    }
+
+    const origin = this.googleAuth.getOrigin();
+    let callbacks: { callbackURL: string; errorCallbackURL: string };
+    try {
+      if (!origin) throw new Error('Missing origin');
+      callbacks = getTrustedOAuthCallbacks(origin);
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_ORIGIN',
+          message:
+            'Connecting Google is unavailable on this domain. Keep using your email and password.',
+          retryable: false,
+        },
+      };
+    }
+
+    const timeout = AbortSignal.timeout(this.authTimeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const attemptGen = this.authGeneration;
+    markAuthTiming('aura:auth:provider_start');
+
+    try {
+      let result: Awaited<ReturnType<NeonOAuthSdkClient['linkSocial']>>;
+      let retryAfterSeconds: number | undefined;
+      if (!this.useCustomGoogleDriver) {
+        if (!this.neonUrl) {
+          return {
+            ok: false,
+            error: {
+              code: 'GOOGLE_SIGN_IN_DISABLED',
+              message: 'Google sign-in is not available right now.',
+              retryable: false,
+            },
+          };
+        }
+        const rawRes = await fetchWithTimeout(
+          `${this.neonUrl}/link-social`,
+          {
+            method: 'POST',
+            credentials: 'include',
+            cache: 'no-store',
+            signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              provider: 'google',
+              disableRedirect: true,
+              callbackURL: callbacks.callbackURL,
+              errorCallbackURL: callbacks.errorCallbackURL,
+            }),
+          },
+          this.authTimeoutMs,
+        );
+        if (attemptGen !== this.authGeneration || signal.aborted) {
+          return { ok: false, superseded: true };
+        }
+        if (!rawRes.ok) {
+          retryAfterSeconds = parseRetryAfterHeader(rawRes.headers);
+          const code = await this.readHttpErrorCode(rawRes);
+          result = { data: null, error: { status: rawRes.status, code } };
+        } else {
+          const parsed = (await rawRes.json().catch(() => null)) as {
+            url?: string;
+            redirect?: boolean;
+          } | null;
+          result = { data: parsed, error: null };
+        }
+      } else {
+        const loaded = await this.loadClientOrClassify(this.googleAuth, signal);
+        if (!loaded.ok) {
+          return {
+            ok: false,
+            error: {
+              code: loaded.code,
+              message: loaded.message,
+              retryable: loaded.retryable,
+            },
+          };
+        }
+        const sdk = loaded.sdk;
+        if (attemptGen !== this.authGeneration || signal.aborted) {
+          return { ok: false, superseded: true };
+        }
+
+        result = await raceWithSignal(
+          sdk.linkSocial({
+            provider: 'google',
+            disableRedirect: true,
+            callbackURL: callbacks.callbackURL,
+            errorCallbackURL: callbacks.errorCallbackURL,
+            fetchOptions: { signal, credentials: 'include' },
+          }),
+          signal,
+        );
+      }
+      if (attemptGen !== this.authGeneration || signal.aborted) {
+        return { ok: false, superseded: true };
+      }
+
+      if (result?.error) {
+        return this.mapGoogleLinkHttpError(
+          extractSdkHttpError(result.error) ?? {
+            status: result.error.status,
+            code: result.error.code,
+          },
+          retryAfterSeconds,
+        );
+      }
+
+      const destination = resolveGoogleOAuthRedirectUrl(result?.data?.url, this.neonUrl, 'link');
+      if (!destination) {
+        return {
+          ok: false,
+          error: {
+            code: 'LINK_UNAVAILABLE',
+            message: 'Could not start connecting Google right now. Please try again later.',
+            retryable: true,
+          },
+        };
+      }
+
+      window.location.assign(destination.href);
+      return { ok: true };
+    } catch (err) {
+      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
+        return { ok: false, superseded: true };
+      }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return {
+          ok: false,
+          error: {
+            code: 'AUTH_TIMEOUT',
+            message: 'Connecting Google timed out. Check your connection and try again.',
+            retryable: true,
+          },
+        };
+      }
+      const httpErr = extractSdkHttpError(err);
+      if (httpErr) {
+        return this.mapGoogleLinkHttpError(httpErr);
+      }
+      return {
+        ok: false,
+        error: {
+          code: 'AUTH_NETWORK_ERROR',
+          message: 'Could not reach the account service. Check your connection and try again.',
+          retryable: true,
+        },
+      };
+    }
   }
 
   private mapGoogleCallbackHttpError(
@@ -536,6 +2236,15 @@ export class HttpAuraApiClient implements AuraApiClient {
         message: 'Too many requests right now. Please wait a moment and try again.',
         retryable: true,
         httpStatus: 429,
+      };
+    }
+    if (status === 503 && code?.trim().toUpperCase() === 'AUTH_NOT_CONFIGURED') {
+      return {
+        status: 'error',
+        code: 'AUTH_NOT_CONFIGURED',
+        message: 'Sign-in is not configured in this environment. You can still explore the read-only demo.',
+        retryable: false,
+        httpStatus: 503,
       };
     }
     if (status !== undefined && status >= 500) {
@@ -564,6 +2273,189 @@ export class HttpAuraApiClient implements AuraApiClient {
       retryable: true,
       httpStatus: status,
     };
+  }
+
+  private async requestGoogleSignInUrl(
+    callbacks: { callbackURL: string; errorCallbackURL: string },
+    options?: { signal?: AbortSignal },
+  ): Promise<GoogleSignInPopupPrepareResult> {
+    const timeout = AbortSignal.timeout(this.authTimeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    this.setAccessToken(null);
+    const attemptGen = this.authGeneration;
+    markAuthTiming('aura:auth:provider_start');
+
+    try {
+      let result: Awaited<ReturnType<NeonOAuthSdkClient['signIn']['social']>>;
+      let retryAfterSeconds: number | undefined;
+      if (!this.useCustomGoogleDriver) {
+        if (!this.neonUrl) {
+          return {
+            ok: false,
+            error: {
+              code: 'GOOGLE_SIGN_IN_DISABLED',
+              message: 'Google sign-in is not available right now.',
+              retryable: false,
+            },
+          };
+        }
+        const rawRes = await fetchWithTimeout(
+          `${this.neonUrl}/sign-in/social`,
+          {
+            method: 'POST',
+            credentials: 'include',
+            cache: 'no-store',
+            signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              provider: 'google',
+              disableRedirect: true,
+              callbackURL: callbacks.callbackURL,
+              errorCallbackURL: callbacks.errorCallbackURL,
+            }),
+          },
+          this.authTimeoutMs,
+        );
+        if (attemptGen !== this.authGeneration || signal?.aborted) {
+          return { ok: false, superseded: true };
+        }
+        if (!rawRes.ok) {
+          retryAfterSeconds = parseRetryAfterHeader(rawRes.headers);
+          const code = await this.readHttpErrorCode(rawRes);
+          result = { data: null, error: { status: rawRes.status, code } };
+        } else {
+          const parsed = (await rawRes.json().catch(() => null)) as {
+            url?: string;
+            redirect?: boolean;
+          } | null;
+          result = { data: parsed, error: null };
+        }
+      } else {
+        const loaded = await this.loadClientOrClassify(this.googleAuth, signal);
+        if (!loaded.ok) {
+          return {
+            ok: false,
+            error: {
+              code: loaded.code,
+              message: loaded.message,
+              retryable: loaded.retryable,
+            },
+          };
+        }
+        const sdk = loaded.sdk;
+        if (attemptGen !== this.authGeneration || signal?.aborted) {
+          return { ok: false, superseded: true };
+        }
+
+        result = await raceWithSignal(
+          sdk.signIn.social({
+            provider: 'google',
+            disableRedirect: true,
+            fetchOptions: { signal },
+            callbackURL: callbacks.callbackURL,
+            errorCallbackURL: callbacks.errorCallbackURL,
+          }),
+          signal,
+        );
+      }
+      if (attemptGen !== this.authGeneration || signal?.aborted) {
+        return { ok: false, superseded: true };
+      }
+
+      if (result?.error) {
+        return this.mapGoogleStartHttpError(
+          extractSdkHttpError(result.error) ?? {
+            status: result.error.status,
+            code: result.error.code,
+          },
+          retryAfterSeconds,
+        );
+      }
+
+      const destination = resolveGoogleOAuthRedirectUrl(result?.data?.url, this.neonUrl);
+      if (!destination) {
+        return {
+          ok: false,
+          error: {
+            code: 'AUTH_UNAVAILABLE',
+            message: 'Could not start Google sign-in. Please try again or use your email and password.',
+            retryable: true,
+          },
+        };
+      }
+
+      return { ok: true, url: destination.href };
+    } catch (err) {
+      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
+        return { ok: false, superseded: true };
+      }
+      if (timeout.aborted || isTimeoutError(err)) {
+        return {
+          ok: false,
+          error: {
+            code: 'AUTH_TIMEOUT',
+            message: 'Google sign-in timed out. Check your connection and try again.',
+            retryable: true,
+          },
+        };
+      }
+      const httpErr = extractSdkHttpError(err);
+      if (httpErr) {
+        return this.mapGoogleStartHttpError(httpErr);
+      }
+      return {
+        ok: false,
+        error: {
+          code: 'AUTH_NETWORK_ERROR',
+          message: 'Could not reach the account service. Check your connection and try again.',
+          retryable: true,
+        },
+      };
+    }
+  }
+
+  async prepareGoogleSignInPopup(options: {
+    attemptId: string;
+    signal?: AbortSignal;
+  }): Promise<GoogleSignInPopupPrepareResult> {
+    if (!this.googleAuth.enabled) {
+      return {
+        ok: false,
+        error: {
+          code: 'GOOGLE_SIGN_IN_DISABLED',
+          message: 'Google sign-in is not available right now.',
+          retryable: false,
+        },
+      };
+    }
+    if (this.authMode !== 'self_hosted') {
+      return {
+        ok: false,
+        error: {
+          code: 'POPUP_UNSUPPORTED',
+          message: 'Google sign-in popup is only available in self-hosted mode.',
+          retryable: false,
+        },
+      };
+    }
+
+    const origin = this.googleAuth.getOrigin();
+    let callbacks: { callbackURL: string; errorCallbackURL: string };
+    try {
+      if (!origin) throw new Error('Missing origin');
+      callbacks = getTrustedPopupOAuthCallbacks(origin, options.attemptId);
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_ORIGIN',
+          message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
+          retryable: false,
+        },
+      };
+    }
+
+    return this.requestGoogleSignInUrl(callbacks, { signal: options.signal });
   }
 
   async startGoogleSignIn(options?: {
@@ -596,88 +2488,134 @@ export class HttpAuraApiClient implements AuraApiClient {
       };
     }
 
-    const timeout = AbortSignal.timeout(this.authTimeoutMs);
-    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-    this.setAccessToken(null);
-    const attemptGen = this.authGeneration;
-    markAuthTiming('aura:auth:provider_start');
-
-    try {
-      const sdk = await raceWithSignal(this.googleAuth.loadClient(), signal);
-      if (attemptGen !== this.authGeneration || signal?.aborted) {
-        return { ok: false, superseded: true };
-      }
-
-      const result = await raceWithSignal(
-        sdk.signIn.social({
-          provider: 'google',
-          disableRedirect: true,
-          fetchOptions: { signal },
-          callbackURL: callbacks.callbackURL,
-          errorCallbackURL: callbacks.errorCallbackURL,
-        }),
-        signal,
-      );
-      if (attemptGen !== this.authGeneration || signal?.aborted) {
-        return { ok: false, superseded: true };
-      }
-
-      if (result?.error) {
-        return this.mapGoogleStartHttpError(
-          extractSdkHttpError(result.error) ?? {
-            status: result.error.status,
-            code: result.error.code,
-          },
-        );
-      }
-
-      const destination = resolveGoogleOAuthRedirectUrl(result?.data?.url, this.neonUrl);
-      if (!destination) {
-        return {
-          ok: false,
-          error: {
-            code: 'AUTH_UNAVAILABLE',
-            message: 'Could not start Google sign-in. Please try again or use your email and password.',
-            retryable: true,
-          },
-        };
-      }
-
-      window.location.assign(destination.href);
-      return { ok: true };
-    } catch (err) {
-      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
-        return { ok: false, superseded: true };
-      }
-      if (timeout.aborted || isTimeoutError(err)) {
-        return {
-          ok: false,
-          error: {
-            code: 'AUTH_TIMEOUT',
-            message: 'Google sign-in timed out. Check your connection and try again.',
-            retryable: true,
-          },
-        };
-      }
-      const httpErr = extractSdkHttpError(err);
-      if (httpErr) {
-        return this.mapGoogleStartHttpError(httpErr);
-      }
-      return {
-        ok: false,
-        error: {
-          code: 'AUTH_NETWORK_ERROR',
-          message: 'Could not reach the account service. Check your connection and try again.',
-          retryable: true,
-        },
-      };
+    const prepared = await this.requestGoogleSignInUrl(callbacks, options);
+    if (!prepared.ok) {
+      return prepared;
     }
+    window.location.assign(prepared.url);
+    return { ok: true };
   }
 
   setAccessToken(token: string | null): void {
     this.accessToken = token;
+    const nextSub = token ? extractJwtSub(token) : null;
+    if (!token || !nextSub || this.verifiedSessionProfile?.userId !== nextSub) {
+      this.verifiedSessionProfile = null;
+    }
     this.authGeneration += 1;
     this.refreshing = null;
+  }
+
+  clearLocalSession(): void {
+    this.setAccessToken(null);
+  }
+
+  async updateDisplayName(
+    name: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<EmailVerificationActionResult & { name?: string }> {
+    const checked = validateDisplayNameInput(name, {
+      emptyMessage: 'Enter a name to save.',
+    });
+    if (!checked.ok) {
+      return {
+        ok: false,
+        code: 'INVALID_NAME',
+        message: checked.message,
+        retryable: false,
+      };
+    }
+    if (!this.neonUrl) {
+      return {
+        ok: false,
+        code: 'AUTH_NOT_CONFIGURED',
+        message: 'Account service is not configured in this environment.',
+        retryable: false,
+      };
+    }
+    const token = this.accessToken;
+    const ownerSub = token ? extractJwtSub(token) : null;
+    if (!token || !ownerSub || ownerSub === RESERVED_DEMO_OWNER_ID) {
+      return {
+        ok: false,
+        code: 'UNAUTHENTICATED',
+        message: 'Sign in again to update your name.',
+        retryable: false,
+      };
+    }
+
+    const attemptGen = this.authGeneration;
+    const timeout = AbortSignal.timeout(this.authTimeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    try {
+      const res = await fetchWithTimeout(
+        `${this.neonUrl}/update-user`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: checked.value }),
+        },
+        this.authTimeoutMs,
+      );
+      if (attemptGen !== this.authGeneration || signal.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Name update was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      if (res.status === 401) {
+        return {
+          ok: false,
+          code: 'UNAUTHENTICATED',
+          message: 'Sign in again to update your name.',
+          retryable: false,
+        };
+      }
+      if (res.status === 429) {
+        return {
+          ok: false,
+          code: 'AUTH_RATE_LIMITED',
+          message: 'Too many attempts. Please wait a moment and try again.',
+          retryable: true,
+          retryAfterSeconds: parseRetryAfterHeader(res.headers),
+        };
+      }
+      if (!res.ok) {
+        const code = await this.readHttpErrorCode(res);
+        return {
+          ok: false,
+          code: code ?? 'NAME_UPDATE_FAILED',
+          message:
+            code === 'INVALID_NAME'
+              ? 'Enter a valid name (up to 100 characters).'
+              : 'Could not save your name right now. Please try again.',
+          retryable: res.status >= 500,
+        };
+      }
+      this.verifiedSessionProfile = { userId: ownerSub, name: checked.value };
+      return { ok: true, message: 'Name updated.', name: checked.value };
+    } catch (err) {
+      if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
+        return {
+          ok: false,
+          code: 'SUPERSEDED',
+          message: 'Name update was cancelled.',
+          retryable: false,
+          superseded: true,
+        };
+      }
+      return {
+        ok: false,
+        code: isTimeoutError(err) ? 'AUTH_TIMEOUT' : 'AUTH_NETWORK_ERROR',
+        message: 'Could not reach the account service. Please try again.',
+        retryable: true,
+      };
+    }
   }
 
   private async fetchApi(path: string, init: FetchApiInit = {}): Promise<Response> {
@@ -687,12 +2625,18 @@ export class HttpAuraApiClient implements AuraApiClient {
       public: isPublic,
       expectedToken,
       expectedGeneration,
+      timeoutMs,
+      onAttemptTimeoutCreated,
       onRefreshError,
       ...baseInit
     } = init;
     const token = isPublic ? null : (expectedToken ?? this.accessToken);
     const generation = expectedGeneration ?? this.authGeneration;
-    const send = (bearer: string | null) => {
+    const timeoutRef: { current: TimeoutController | null } = { current: null };
+    const send = async (bearer: string | null) => {
+      timeoutRef.current?.cleanup();
+      timeoutRef.current = timeoutMs ? createTimeoutController(baseInit.signal, timeoutMs) : null;
+      onAttemptTimeoutCreated?.(timeoutRef.current);
       const headers = new Headers(baseInit.headers);
       if (bearer && !isPublic) headers.set('Authorization', `Bearer ${bearer}`);
       else if (isPublic) headers.delete('Authorization');
@@ -701,7 +2645,19 @@ export class HttpAuraApiClient implements AuraApiClient {
       if (onUploadPhase && body instanceof FormData) {
         return sendUpload(url, headers, body, onUploadPhase);
       }
-      return fetch(url, { ...baseInit, headers, body });
+      try {
+        return await fetch(url, {
+          ...baseInit,
+          headers,
+          body,
+          signal: timeoutRef.current ? timeoutRef.current.signal : baseInit.signal,
+        });
+      } catch (err) {
+        if (timeoutRef.current?.timedOut()) {
+          throw new DOMException('Request timed out.', 'TimeoutError');
+        }
+        throw err;
+      }
     };
     const response = await send(token);
     if (
@@ -719,11 +2675,18 @@ export class HttpAuraApiClient implements AuraApiClient {
     if (this.accessToken && this.accessToken !== token) {
       renewed = this.accessToken;
     } else {
+      // Clear the first attempt's timer while refreshing so refresh + replay each get their own budget.
+      timeoutRef.current?.cleanup();
+      timeoutRef.current = null;
+      onAttemptTimeoutCreated?.(null);
       const refreshOutcome = await raceWithSignal(
         this.refreshAccessToken(originalSub),
         baseInit.signal ?? undefined,
       );
       baseInit.signal?.throwIfAborted();
+      if (refreshOutcome.status === 'superseded') {
+        return response;
+      }
       if (refreshOutcome.status === 'error') {
         if (refreshOutcome.code === 'INVALID_AUTH_SUBJECT') {
           void response.body?.cancel().catch(() => {});
@@ -794,45 +2757,63 @@ export class HttpAuraApiClient implements AuraApiClient {
     ) {
       headers.set('Content-Type', 'application/json');
     }
-    // Bound account reads independently, including a stalled response body.
+    // Bound account reads independently, including a stalled response body and 401 replay.
     const accountRead = !init.method && (path === '/auth/session' || path === '/workspaces' || init.public);
-    const signal = accountRead
-      ? AbortSignal.any([...(init.signal ? [init.signal] : []), AbortSignal.timeout(this.authTimeoutMs)])
-      : init.signal;
-    const response = await this.fetchApi(path, { ...init, headers, signal });
-
-    if (response.status === 204) {
-      return undefined as T;
-    }
-
-    if (!response.ok) {
-      const retryAfter = parseRetryAfterHeader(response.headers);
-      let errBody: ApiErrorBody = {
-        code: `HTTP_${response.status}`,
-        message: response.statusText || 'Request failed.',
-        retryable: response.status >= 500 || response.status === 429,
-        request_id: 'unknown',
-      };
-      try {
-        const parsed = await response.json();
-        if (parsed?.error) {
-          errBody = parsed.error;
-        }
-      } catch {
-        // Use default envelope
-      }
-      throw new ApiClientError(response.status, errBody, retryAfter);
-    }
-
-    const data = await response.json();
-    if ((path === '/auth/session' && (typeof data?.user?.id !== 'string' || !data.user.id)) ||
-        (path === '/workspaces' && !init.method && !Array.isArray(data?.items))) {
-      throw new ApiClientError(502, {
-        code: 'MALFORMED_RESPONSE', message: 'Could not load your account. Please try again.',
-        retryable: true, request_id: 'unknown',
+    const timeoutRef: { current: TimeoutController | null } = { current: null };
+    try {
+      const response = await this.fetchApi(path, {
+        ...init,
+        headers,
+        timeoutMs: accountRead ? this.backendReadTimeoutMs : init.timeoutMs,
+        onAttemptTimeoutCreated: (timeout) => {
+          timeoutRef.current = timeout;
+        },
       });
+
+      if (response.status === 204) {
+        return undefined as T;
+      }
+
+      if (!response.ok) {
+        const retryAfter = parseRetryAfterHeader(response.headers);
+        let errBody: ApiErrorBody = {
+          code: `HTTP_${response.status}`,
+          message: response.statusText || 'Request failed.',
+          retryable: response.status >= 500 || response.status === 429,
+          request_id: 'unknown',
+        };
+        try {
+          const parsed = await response.json();
+          if (parsed?.error) {
+            errBody = parsed.error;
+          }
+        } catch (parseErr) {
+          if (timeoutRef.current?.timedOut()) {
+            throw new DOMException('Request timed out.', 'TimeoutError');
+          }
+          if (isAbortError(parseErr)) throw parseErr;
+          // Use default envelope
+        }
+        throw new ApiClientError(response.status, errBody, retryAfter);
+      }
+
+      const data = await response.json();
+      if ((path === '/auth/session' && (typeof data?.user?.id !== 'string' || !data.user.id)) ||
+          (path === '/workspaces' && !init.method && !Array.isArray(data?.items))) {
+        throw new ApiClientError(502, {
+          code: 'MALFORMED_RESPONSE', message: 'Could not load your account. Please try again.',
+          retryable: true, request_id: 'unknown',
+        });
+      }
+      return data as T;
+    } catch (err) {
+      if (timeoutRef.current?.timedOut()) {
+        throw new DOMException('Request timed out.', 'TimeoutError');
+      }
+      throw err;
+    } finally {
+      timeoutRef.current?.cleanup();
     }
-    return data as T;
   }
 
   getHealth(): Promise<HealthResponse> {
@@ -861,10 +2842,23 @@ export class HttpAuraApiClient implements AuraApiClient {
       };
     }
     const options: RequestInit = { credentials: 'include', cache: 'no-store', signal };
+    const sessionTimeout = createTimeoutController(signal, this.authTimeoutMs);
     let session: Response;
     try {
-      session = await fetchWithTimeout(`${this.neonUrl}/get-session`, options, this.authTimeoutMs);
+      session = await fetch(`${this.neonUrl}/get-session`, {
+        ...options,
+        signal: sessionTimeout.signal,
+      });
     } catch (err) {
+      sessionTimeout.cleanup();
+      if (sessionTimeout.timedOut()) {
+        return {
+          status: 'error',
+          code: 'AUTH_TIMEOUT',
+          message: 'Checking your account timed out. Please try again.',
+          retryable: true,
+        };
+      }
       if (isAbortError(err)) throw err;
       if (isTimeoutError(err)) {
         return {
@@ -882,64 +2876,85 @@ export class HttpAuraApiClient implements AuraApiClient {
       };
     }
 
-    const sessionRetryAfter = parseRetryAfterHeader(session.headers);
-    if (session.status === 429 || session.status >= 500) {
-      return classifyHttpError(session.status, sessionRetryAfter);
-    }
-    if (session.status === 401 || session.status === 204) {
-      return { status: 'unauthenticated' };
-    }
-    if (session.status === 403) {
-      const body = await session.json().catch(() => null);
-      if (body?.code === 'INVALID_ORIGIN') {
-        return {
-          status: 'error',
-          code: 'INVALID_ORIGIN',
-          message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
-          retryable: false,
-          httpStatus: 403,
-        };
-      }
-      return classifyHttpError(session.status, sessionRetryAfter);
-    }
-    if (!session.ok) {
-      return classifyHttpError(session.status, sessionRetryAfter);
-    }
-
-    const headerJwt = session.headers.get('set-auth-jwt');
-    if (isJwt(headerJwt)) {
-      if (extractJwtSub(headerJwt) === RESERVED_DEMO_OWNER_ID) {
-        return {
-          status: 'error',
-          code: 'INVALID_AUTH_SUBJECT',
-          message: 'This account cannot be used with AURA.',
-          retryable: false,
-        };
-      }
-      return { status: 'ok', token: headerJwt };
-    }
-
-    // Read body once when no usable header JWT is present.
-    // Skip /token fallback on explicit JSON `null` or `{ session: null }`.
-    let rawText = '';
     try {
-      rawText = await session.text();
-    } catch (err) {
-      if (isAbortError(err)) throw err;
-      return {
-        status: 'error',
-        code: 'MALFORMED_RESPONSE',
-        message: 'Received an unexpected response while checking your account.',
-        retryable: true,
-      };
-    }
+      const sessionRetryAfter = parseRetryAfterHeader(session.headers);
+      if (session.status === 429 || session.status >= 500) {
+        return classifyHttpError(session.status, sessionRetryAfter);
+      }
+      if (session.status === 401 || session.status === 204) {
+        return { status: 'unauthenticated' };
+      }
+      if (session.status === 403) {
+        const body = await session.json().catch(() => null);
+        if (body?.code === 'INVALID_ORIGIN') {
+          return {
+            status: 'error',
+            code: 'INVALID_ORIGIN',
+            message: 'Sign-in is unavailable on this domain. You can still open the read-only demo.',
+            retryable: false,
+            httpStatus: 403,
+          };
+        }
+        return classifyHttpError(session.status, sessionRetryAfter);
+      }
+      if (!session.ok) {
+        return classifyHttpError(session.status, sessionRetryAfter);
+      }
 
-    const trimmed = rawText.trim();
-    if (trimmed.length > 0) {
-      let parsed: unknown;
+      const headerJwt = session.headers.get('set-auth-jwt');
+      if (isJwt(headerJwt)) {
+        const jwtSub = extractJwtSub(headerJwt);
+        if (jwtSub === RESERVED_DEMO_OWNER_ID) {
+          return {
+            status: 'error',
+            code: 'INVALID_AUTH_SUBJECT',
+            message: 'This account cannot be used with AURA.',
+            retryable: false,
+          };
+        }
+        let sessionConfirmed = false;
+        let sessionUserProfile: { userId: string; name: string } | undefined;
+        try {
+          const bodyText = await raceWithSignal(session.text(), sessionTimeout.signal);
+          const trimmedBody = bodyText.trim();
+          if (trimmedBody.length > 0) {
+            const parsedBody = JSON.parse(trimmedBody) as unknown;
+            if (this.authMode === 'self_hosted') {
+              sessionConfirmed = hasConfirmedCookieSessionPayload(parsedBody, jwtSub);
+            }
+            const extracted = extractVerifiedSessionProfile(parsedBody, jwtSub);
+            if (extracted) {
+              sessionUserProfile = extracted;
+            }
+          }
+        } catch (err) {
+          if (isAbortError(err) && signal?.aborted) throw err;
+          sessionConfirmed = false;
+          sessionUserProfile = undefined;
+        }
+        return {
+          status: 'ok',
+          token: headerJwt,
+          ...(sessionConfirmed ? { sessionConfirmed: true } : {}),
+          ...(sessionUserProfile ? { sessionUserProfile } : {}),
+        };
+      }
+
+      // Read body once when no usable header JWT is present.
+      // Skip /token fallback on explicit JSON `null` or `{ session: null }`.
+      let rawText = '';
       try {
-        parsed = JSON.parse(trimmed);
-      } catch {
+        rawText = await raceWithSignal(session.text(), sessionTimeout.signal);
+      } catch (err) {
+        if (sessionTimeout.timedOut() || isTimeoutError(err)) {
+          return {
+            status: 'error',
+            code: 'AUTH_TIMEOUT',
+            message: 'Checking your account timed out. Please try again.',
+            retryable: true,
+          };
+        }
+        if (isAbortError(err)) throw err;
         return {
           status: 'error',
           code: 'MALFORMED_RESPONSE',
@@ -947,26 +2962,49 @@ export class HttpAuraApiClient implements AuraApiClient {
           retryable: true,
         };
       }
-      if (parsed === null) {
-        return { status: 'unauthenticated' };
-      }
-      if (typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const record = parsed as Record<string, unknown>;
-        if ('session' in record && record.session === null) {
+
+      const trimmed = rawText.trim();
+      if (trimmed.length > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          return {
+            status: 'error',
+            code: 'MALFORMED_RESPONSE',
+            message: 'Received an unexpected response while checking your account.',
+            retryable: true,
+          };
+        }
+        if (parsed === null) {
           return { status: 'unauthenticated' };
         }
-        if (isJwt(record.token)) {
-          if (extractJwtSub(record.token) === RESERVED_DEMO_OWNER_ID) {
+        if (typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const record = parsed as Record<string, unknown>;
+          if ('session' in record && record.session === null) {
+            return { status: 'unauthenticated' };
+          }
+          if (isJwt(record.token)) {
+            const recordSub = extractJwtSub(record.token);
+            if (recordSub === RESERVED_DEMO_OWNER_ID) {
+              return {
+                status: 'error',
+                code: 'INVALID_AUTH_SUBJECT',
+                message: 'This account cannot be used with AURA.',
+                retryable: false,
+              };
+            }
+            const extracted = extractVerifiedSessionProfile(parsed, recordSub);
             return {
-              status: 'error',
-              code: 'INVALID_AUTH_SUBJECT',
-              message: 'This account cannot be used with AURA.',
-              retryable: false,
+              status: 'ok',
+              token: record.token,
+              ...(extracted ? { sessionUserProfile: extracted } : {}),
             };
           }
-          return { status: 'ok', token: record.token };
         }
       }
+    } finally {
+      sessionTimeout.cleanup();
     }
 
     // Ambiguous success without a usable JWT header: fall back to /token.
@@ -1046,9 +3084,9 @@ export class HttpAuraApiClient implements AuraApiClient {
       this.refreshing = this.acquireJwtFromCookie()
         .then((outcome): JwtAcquireOutcome => {
           if (generation !== this.authGeneration) {
-            return { status: 'unauthenticated' };
+            return { status: 'superseded' };
           }
-          if (outcome.status === 'error') {
+          if (outcome.status === 'error' || outcome.status === 'superseded') {
             return outcome;
           }
           if (outcome.status === 'unauthenticated') {
@@ -1060,6 +3098,16 @@ export class HttpAuraApiClient implements AuraApiClient {
             return outcome;
           }
           this.accessToken = token;
+          const tokenSub = extractJwtSub(token);
+          if (
+            outcome.sessionUserProfile &&
+            tokenSub &&
+            outcome.sessionUserProfile.userId === tokenSub
+          ) {
+            this.verifiedSessionProfile = outcome.sessionUserProfile;
+          } else if (!tokenSub || this.verifiedSessionProfile?.userId !== tokenSub) {
+            this.verifiedSessionProfile = null;
+          }
           return outcome;
         })
         .catch((err): JwtAcquireOutcome => ({
@@ -1080,8 +3128,13 @@ export class HttpAuraApiClient implements AuraApiClient {
     email: string,
     password: string,
     signal?: AbortSignal,
+    name?: string,
   ): Promise<
-    | { status: 'jwt'; token: string }
+    | {
+        status: 'jwt';
+        token: string;
+        sessionUserProfile?: { userId: string; name: string };
+      }
     | { status: 'exchange_needed' }
     | { status: 'verification_required'; message: string }
     | Extract<AuthAttemptResult, { status: 'error' }>
@@ -1095,6 +3148,19 @@ export class HttpAuraApiClient implements AuraApiClient {
       };
     }
     const signup = operation === 'sign-up';
+    let validatedName: string | undefined;
+    if (signup) {
+      const checkedName = validateDisplayNameInput(name ?? '');
+      if (!checkedName.ok) {
+        return {
+          status: 'error',
+          code: 'INVALID_NAME',
+          message: checkedName.message,
+          retryable: false,
+        };
+      }
+      validatedName = checkedName.value;
+    }
     let res: Response;
     try {
       res = await fetchWithTimeout(
@@ -1107,7 +3173,7 @@ export class HttpAuraApiClient implements AuraApiClient {
           body: JSON.stringify({
             email: email.trim(),
             password,
-            ...(signup ? { name: email.trim().split('@')[0] || 'AURA user' } : {}),
+            ...(signup ? { name: validatedName } : {}),
           }),
         },
         this.authTimeoutMs,
@@ -1135,7 +3201,11 @@ export class HttpAuraApiClient implements AuraApiClient {
       if (res.status === 403) {
         const parsed = await res.json().catch(() => null);
         if (parsed?.code === 'EMAIL_NOT_VERIFIED') {
-          return { status: 'verification_required', message: 'Check your email to confirm your account, then sign in.' };
+          return {
+            status: 'verification_required',
+            message:
+              'Your email address is not verified yet. Send a verification code and enter it below to finish signing in.',
+          };
         }
         if (parsed?.code === 'INVALID_ORIGIN') {
           return {
@@ -1186,19 +3256,43 @@ export class HttpAuraApiClient implements AuraApiClient {
     }
 
     const headerJwt = res.headers.get('set-auth-jwt');
-    if (isJwt(headerJwt)) {
-      return { status: 'jwt', token: headerJwt };
-    }
     const rawText = await res.text().catch(() => '');
     const trimmed = rawText.trim();
+    let parsedBody: unknown = null;
     if (trimmed.length > 0) {
       try {
-        const body = JSON.parse(trimmed) as { token?: unknown } | null;
-        if (isJwt(body?.token)) {
-          return { status: 'jwt', token: body.token };
-        }
+        parsedBody = JSON.parse(trimmed);
       } catch {
-        // Treat unreadable success body as requiring cookie session exchange
+        parsedBody = null;
+      }
+    }
+    if (isJwt(headerJwt)) {
+      const profile = extractVerifiedSessionProfile(parsedBody, extractJwtSub(headerJwt));
+      return {
+        status: 'jwt',
+        token: headerJwt,
+        ...(profile ? { sessionUserProfile: profile } : {}),
+      };
+    }
+    if (parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
+      const body = parsedBody as {
+        token?: unknown;
+        user?: { emailVerified?: unknown } | null;
+      };
+      if (isJwt(body.token)) {
+        const profile = extractVerifiedSessionProfile(parsedBody, extractJwtSub(body.token));
+        return {
+          status: 'jwt',
+          token: body.token,
+          ...(profile ? { sessionUserProfile: profile } : {}),
+        };
+      }
+      if (signup && body.token === null && body.user?.emailVerified === false) {
+        return {
+          status: 'verification_required',
+          message:
+            'Check your email for a verification code, then enter it below to confirm your account.',
+        };
       }
     }
     return { status: 'exchange_needed' };
@@ -1218,7 +3312,9 @@ export class HttpAuraApiClient implements AuraApiClient {
     let attemptGen = this.authGeneration;
     let credentialsAccepted = false;
     let allowDraftResume = true;
+    let freshCookieSessionConfirmed = false;
     let token: string | null = null;
+    let candidateUserProfile: { userId: string; name: string } | null = null;
 
     if (isGoogleCallback) {
       if (!this.googleAuth.enabled) {
@@ -1238,28 +3334,110 @@ export class HttpAuraApiClient implements AuraApiClient {
       const callbackSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
       let callbackAborted = false;
       try {
-        const sdk = await raceWithSignal(this.googleAuth.loadClient(), callbackSignal);
-        if (attemptGen !== this.authGeneration || signal?.aborted) {
-          callbackAborted = true;
-          return {
-            status: 'error',
-            code: 'SUPERSEDED',
-            message: 'Account check was replaced by a newer action.',
-            retryable: false,
-            superseded: true,
-          };
-        }
-
-        const sdkRes = await raceWithSignal(
-          sdk.getSession({
-            fetchOptions: {
-              cache: 'no-store',
+        let sdkRes: Awaited<ReturnType<NeonOAuthSdkClient['getSession']>>;
+        if (!this.useCustomGoogleDriver) {
+          if (!this.neonUrl) {
+            return {
+              status: 'error',
+              code: 'AUTH_NOT_CONFIGURED',
+              message: 'Account sign-in is not configured in this environment.',
+              retryable: false,
+            };
+          }
+          const sessionUrl = new URL(`${this.neonUrl}/get-session`);
+          if (typeof window !== 'undefined' && window.location?.search) {
+            const verifier = new URLSearchParams(window.location.search).get(
+              'neon_auth_session_verifier',
+            );
+            if (verifier && verifier.trim().length > 0) {
+              sessionUrl.searchParams.set('neon_auth_session_verifier', verifier);
+            }
+          }
+          const rawRes = await fetchWithTimeout(
+            sessionUrl.toString(),
+            {
               credentials: 'include',
+              cache: 'no-store',
               signal: callbackSignal,
             },
-          }),
-          callbackSignal,
-        );
+            this.authTimeoutMs,
+          );
+          if (attemptGen !== this.authGeneration || signal?.aborted) {
+            callbackAborted = true;
+            return {
+              status: 'error',
+              code: 'SUPERSEDED',
+              message: 'Account check was replaced by a newer action.',
+              retryable: false,
+              superseded: true,
+            };
+          }
+          if (!rawRes.ok) {
+            const code = await this.readHttpErrorCode(rawRes);
+            sdkRes = { data: null, error: { status: rawRes.status, code } };
+          } else {
+            const parsed = (await rawRes.json().catch(() => null)) as {
+              session?: { token?: string | null } | null;
+              user?: {
+                id?: string;
+                email?: string | null;
+                emailVerified?: boolean;
+                name?: string | null;
+              } | null;
+            } | null;
+            const headerJwt = rawRes.headers.get('set-auth-jwt');
+            if (parsed?.session && isJwt(headerJwt)) {
+              if (
+                this.authMode === 'self_hosted' &&
+                !sessionUrl.searchParams.has('neon_auth_session_verifier') &&
+                hasConfirmedCookieSessionPayload(parsed, extractJwtSub(headerJwt))
+              ) {
+                freshCookieSessionConfirmed = true;
+              }
+              sdkRes = {
+                data: {
+                  ...parsed,
+                  session: { ...parsed.session, token: headerJwt },
+                },
+                error: null,
+              };
+            } else {
+              sdkRes = { data: parsed, error: null };
+            }
+          }
+        } else {
+          const loaded = await this.loadClientOrClassify(this.googleAuth, callbackSignal);
+          if (!loaded.ok) {
+            return {
+              status: 'error',
+              code: loaded.code,
+              message: loaded.message,
+              retryable: loaded.retryable,
+            };
+          }
+          const sdk = loaded.sdk;
+          if (attemptGen !== this.authGeneration || signal?.aborted) {
+            callbackAborted = true;
+            return {
+              status: 'error',
+              code: 'SUPERSEDED',
+              message: 'Account check was replaced by a newer action.',
+              retryable: false,
+              superseded: true,
+            };
+          }
+
+          sdkRes = await raceWithSignal(
+            sdk.getSession({
+              fetchOptions: {
+                cache: 'no-store',
+                credentials: 'include',
+                signal: callbackSignal,
+              },
+            }),
+            callbackSignal,
+          );
+        }
         if (attemptGen !== this.authGeneration || signal?.aborted) {
           callbackAborted = true;
           return {
@@ -1282,6 +3460,34 @@ export class HttpAuraApiClient implements AuraApiClient {
 
         const sdkToken = sdkRes?.data?.session?.token;
         if (isJwt(sdkToken)) {
+          const rawCallbackUserId = sdkRes?.data?.user?.id;
+          const callbackUserId =
+            typeof rawCallbackUserId === 'string' && rawCallbackUserId.trim().length > 0
+              ? rawCallbackUserId.trim()
+              : null;
+          if (callbackUserId === RESERVED_DEMO_OWNER_ID) {
+            return {
+              status: 'error',
+              code: 'INVALID_AUTH_SUBJECT',
+              message: 'This account cannot be used with AURA.',
+              retryable: false,
+            };
+          }
+          if (callbackUserId && extractJwtSub(sdkToken) !== callbackUserId) {
+            return {
+              status: 'error',
+              code: 'ACCOUNT_CHANGED',
+              message: 'Your session changed in another tab. Please try signing in again.',
+              retryable: false,
+            };
+          }
+          if (!callbackUserId) {
+            allowDraftResume = false;
+          }
+          candidateUserProfile = extractVerifiedSessionProfile(
+            sdkRes.data,
+            extractJwtSub(sdkToken),
+          );
           token = sdkToken;
         } else if (sdkRes?.data?.session) {
           const rawCallbackUserId = sdkRes.data.user?.id;
@@ -1314,6 +3520,16 @@ export class HttpAuraApiClient implements AuraApiClient {
           if (exchange.status === 'error') {
             return exchange;
           }
+          if (exchange.status === 'superseded') {
+            callbackAborted = true;
+            return {
+              status: 'error',
+              code: 'SUPERSEDED',
+              message: 'Account check was replaced by a newer action.',
+              retryable: false,
+              superseded: true,
+            };
+          }
           if (exchange.status === 'unauthenticated') {
             return {
               status: 'error',
@@ -1333,6 +3549,10 @@ export class HttpAuraApiClient implements AuraApiClient {
           if (!callbackUserId) {
             allowDraftResume = false;
           }
+          candidateUserProfile =
+            extractVerifiedSessionProfile(sdkRes.data, extractJwtSub(exchange.token)) ??
+            exchange.sessionUserProfile ??
+            null;
           token = exchange.token;
         } else {
           return {
@@ -1377,9 +3597,16 @@ export class HttpAuraApiClient implements AuraApiClient {
         }
       }
     } else if (isRestore) {
-      if (this.accessToken) {
+      if (this.accessToken && !isJwtExpiredSoon(this.accessToken)) {
         token = this.accessToken;
+        const cachedSub = extractJwtSub(token);
+        if (cachedSub && this.verifiedSessionProfile?.userId === cachedSub) {
+          candidateUserProfile = this.verifiedSessionProfile;
+        }
       } else {
+        if (this.accessToken) {
+          this.accessToken = null;
+        }
         markAuthTiming('aura:auth:provider_start');
         let outcome: JwtAcquireOutcome;
         try {
@@ -1401,7 +3628,7 @@ export class HttpAuraApiClient implements AuraApiClient {
             retryable: true,
           };
         }
-        if (attemptGen !== this.authGeneration) {
+        if (attemptGen !== this.authGeneration || outcome.status === 'superseded') {
           return {
             status: 'error',
             code: 'SUPERSEDED',
@@ -1413,6 +3640,10 @@ export class HttpAuraApiClient implements AuraApiClient {
         if (outcome.status === 'unauthenticated') return { status: 'guest' };
         if (outcome.status === 'error') return outcome;
         token = outcome.token;
+        candidateUserProfile = outcome.sessionUserProfile ?? null;
+        if (this.authMode === 'self_hosted' && outcome.sessionConfirmed) {
+          freshCookieSessionConfirmed = true;
+        }
       }
     } else {
       // Invalidate any prior in-flight restore or auth attempt immediately
@@ -1427,6 +3658,7 @@ export class HttpAuraApiClient implements AuraApiClient {
           intent.email,
           intent.password,
           signal,
+          isSignup ? intent.name : undefined,
         );
       } catch (err) {
         if (isAbortError(err)) {
@@ -1463,6 +3695,7 @@ export class HttpAuraApiClient implements AuraApiClient {
       credentialsAccepted = true;
       if (submitRes.status === 'jwt') {
         token = submitRes.token;
+        candidateUserProfile = submitRes.sessionUserProfile ?? null;
       } else {
         let exchange: JwtAcquireOutcome;
         try {
@@ -1498,6 +3731,15 @@ export class HttpAuraApiClient implements AuraApiClient {
         if (exchange.status === 'error') {
           return { ...exchange, credentialsAccepted: true };
         }
+        if (exchange.status === 'superseded') {
+          return {
+            status: 'error',
+            code: 'SUPERSEDED',
+            message: 'Account request was replaced by a newer action.',
+            retryable: false,
+            superseded: true,
+          };
+        }
         if (exchange.status === 'unauthenticated') {
           return {
             status: 'error',
@@ -1508,6 +3750,7 @@ export class HttpAuraApiClient implements AuraApiClient {
           };
         }
         token = exchange.token;
+        candidateUserProfile = exchange.sessionUserProfile ?? null;
       }
     }
 
@@ -1534,6 +3777,14 @@ export class HttpAuraApiClient implements AuraApiClient {
 
     this.accessToken = token;
     markAuthTiming('aura:auth:bearer_ready');
+    if (
+      freshCookieSessionConfirmed &&
+      this.authMode === 'self_hosted' &&
+      !signal?.aborted &&
+      attemptGen === this.authGeneration
+    ) {
+      options?.onFreshCookieSession?.();
+    }
 
     const parallelState: {
       sessionRefreshError: Extract<JwtAcquireOutcome, { status: 'error' }> | null;
@@ -1629,7 +3880,11 @@ export class HttpAuraApiClient implements AuraApiClient {
     );
 
     try {
-      const session = await sessionPromise;
+      const session = mergeVerifiedSessionUser(
+        await sessionPromise,
+        token,
+        candidateUserProfile,
+      );
       markAuthTiming('aura:auth:session_end');
 
       if (attemptGen !== this.authGeneration) {
@@ -1663,6 +3918,12 @@ export class HttpAuraApiClient implements AuraApiClient {
           message: 'Could not verify your session. Please sign in again.',
           retryable: false,
         };
+      }
+
+      if (session.user.name) {
+        this.verifiedSessionProfile = { userId: session.user.id, name: session.user.name };
+      } else if (this.verifiedSessionProfile?.userId !== session.user.id) {
+        this.verifiedSessionProfile = null;
       }
 
       return {
@@ -1779,8 +4040,9 @@ export class HttpAuraApiClient implements AuraApiClient {
     operation: 'sign-in' | 'sign-up',
     email: string,
     password: string,
+    name?: string,
   ): Promise<AuthSessionResponse> {
-    const res = await this.submitCredentials(operation, email, password);
+    const res = await this.submitCredentials(operation, email, password, undefined, name);
     if (res.status === 'verification_required') {
       throw new ApiClientError(403, {
         code: 'EMAIL_NOT_VERIFIED', message: res.message, retryable: false, request_id: 'unknown',
@@ -1799,6 +4061,9 @@ export class HttpAuraApiClient implements AuraApiClient {
       );
     }
     this.setAccessToken(res.status === 'jwt' ? res.token : null);
+    if (res.status === 'jwt' && res.sessionUserProfile) {
+      this.verifiedSessionProfile = res.sessionUserProfile;
+    }
     const session = await this.getAuthSession();
     if (!session) {
       throw new ApiClientError(401, {
@@ -1808,15 +4073,16 @@ export class HttpAuraApiClient implements AuraApiClient {
         request_id: crypto.randomUUID(),
       });
     }
-    return session;
+    if (!this.accessToken) return session;
+    return mergeVerifiedSessionUser(session, this.accessToken, this.verifiedSessionProfile);
   }
 
   signInWithEmail(email: string, password: string): Promise<AuthSessionResponse> {
     return this.authenticateEmail('sign-in', email, password);
   }
 
-  signUpWithEmail(email: string, password: string): Promise<AuthSessionResponse> {
-    return this.authenticateEmail('sign-up', email, password);
+  signUpWithEmail(email: string, password: string, name?: string): Promise<AuthSessionResponse> {
+    return this.authenticateEmail('sign-up', email, password, name);
   }
 
   async signOut(): Promise<void> {

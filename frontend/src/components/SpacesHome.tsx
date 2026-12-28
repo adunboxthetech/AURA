@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
   ArrowUpRight,
+  CheckCircle2,
   Lock,
   Plus,
   RefreshCw,
@@ -18,10 +19,15 @@ import type {
   AuthUiState,
   CreateSpaceErrorState,
   DemoUiState,
+  EmailVerificationUiState,
+  LinkedAccountsUiState,
   OAuthNoticeState,
   PendingSpaceIntent,
+  VerificationNoticeState,
 } from '../utils/authCoordinator';
 import { detectSubjectArtwork } from '../utils/subjectArtwork';
+import { getFirstName } from '../utils/displayName';
+import { EmailVerificationOtpSection } from './EmailVerificationOtpSection';
 import { Squircle } from './Squircle';
 import {
   DraggableSegmentedControl,
@@ -36,6 +42,21 @@ interface SpacesHomeProps {
   ownedWorkspaces: Workspace[];
   createError?: CreateSpaceErrorState | null;
   oauthNotice?: OAuthNoticeState | null;
+  googleSignInEnabled?: boolean;
+  emailVerificationEnabled?: boolean;
+  emailVerification?: EmailVerificationUiState;
+  verificationSending?: boolean;
+  verificationVerifying?: boolean;
+  verificationNotice?: VerificationNoticeState | null;
+  isOfflineDemo?: boolean;
+  isAuthPreview?: boolean;
+  linkedAccounts?: LinkedAccountsUiState;
+  googleLinkPending?: boolean;
+  googleLinkError?: string | null;
+  onConnectGoogle?: () => Promise<unknown>;
+  onSendVerificationCode?: (email: string) => Promise<{ ok: boolean; retryAfterSeconds?: number }>;
+  onVerifyEmailCode?: (email: string, otp: string) => Promise<{ ok: boolean; retryAfterSeconds?: number }>;
+  onOpenVerifyEmail?: () => void;
   onOpenSpace: (workspace: Workspace) => void;
   onPrefetchSpace?: (workspace: Workspace) => void;
   onCreateSpace: (name: string, kind?: 'new_space' | 'template') => Promise<unknown>;
@@ -89,6 +110,21 @@ export const SpacesHome = memo(function SpacesHome({
   ownedWorkspaces,
   createError: externalCreateError,
   oauthNotice,
+  googleSignInEnabled = false,
+  emailVerificationEnabled = false,
+  emailVerification,
+  verificationSending = false,
+  verificationVerifying = false,
+  verificationNotice = null,
+  isOfflineDemo = false,
+  isAuthPreview = false,
+  linkedAccounts,
+  googleLinkPending = false,
+  googleLinkError = null,
+  onConnectGoogle,
+  onSendVerificationCode,
+  onVerifyEmailCode,
+  onOpenVerifyEmail,
   onOpenSpace,
   onPrefetchSpace,
   onCreateSpace,
@@ -111,6 +147,7 @@ export const SpacesHome = memo(function SpacesHome({
   const [creating, setCreating] = useState(false);
 
   const isCheckingAuth = auth.status === 'checking';
+  const isSessionPending = auth.status === 'session_pending_verification';
   const isListPending = auth.status === 'verified_list_pending';
   const isListError = auth.status === 'verified_list_error';
   const isListReady = auth.status === 'verified_ready';
@@ -118,7 +155,8 @@ export const SpacesHome = memo(function SpacesHome({
   const isAuthUnavailable = auth.status === 'auth_error';
   const isVerificationRequired = auth.status === 'verification_required';
   const retryDelayed = useRetryDelay(isAuthUnavailable || isListError ? auth.error : null);
-  const showPersonalLoading = isCheckingAuth || isListPending;
+  const showPersonalLoading = isCheckingAuth || isSessionPending || isListPending;
+  const welcomeFirstName = user ? getFirstName(user) : null;
 
   // Never show a false zero count while checking or loading personal spaces.
   const filterOptions = useMemo<readonly SegmentedItem<HomeFilter>[]>(
@@ -217,18 +255,44 @@ export const SpacesHome = memo(function SpacesHome({
             <div className="text-xs font-medium text-[#8F5B12] dark:text-[#E2A44D]/90 tracking-wide">
               Academic Spaces
             </div>
-            <h1 className="font-serif text-3xl sm:text-[42px] leading-[1.1] font-medium tracking-tight text-[#141518] dark:text-[#FAFAFA] text-balance">
-              Your study{' '}
-              <span className="italic font-normal text-[#996010] dark:text-[#E2A44D]">
-                spaces
-              </span>
-              .
+            <h1 className="font-serif text-3xl sm:text-[42px] leading-[1.1] font-medium tracking-tight text-[#141518] dark:text-[#FAFAFA] text-balance min-w-0">
+              {welcomeFirstName ? (
+                <>
+                  Welcome back,{' '}
+                  <span className="italic font-normal text-[#996010] dark:text-[#E2A44D] inline-block max-w-full truncate align-bottom">
+                    {welcomeFirstName}
+                  </span>
+                  .
+                </>
+              ) : (
+                <>
+                  Your study{' '}
+                  <span className="italic font-normal text-[#996010] dark:text-[#E2A44D]">
+                    spaces
+                  </span>
+                  .
+                </>
+              )}
             </h1>
             <p className="text-sm text-[#52525B] dark:text-[#9CA3AF] leading-relaxed max-w-xl">
               Select a subject space to open its grounded Q&amp;A studio, curriculum
               audit, and PDF reader—or create a new space and upload your coursework
               PDFs to begin.
             </p>
+            {isAuthPreview && (
+              <div
+                role="status"
+                aria-label="Isolated auth preview limits"
+                className="inline-flex items-start gap-2 rounded-xl border border-[#D4943A]/35 bg-[#D4943A]/10 px-3 py-2 text-xs leading-relaxed text-[#6E440B] dark:text-[#FDE6C4]"
+              >
+                <Lock className="w-3.5 h-3.5 mt-0.5 shrink-0" aria-hidden="true" />
+                <span>
+                  <strong>Isolated auth preview.</strong> Google sign-in and personal spaces
+                  use the isolated test database. PDF uploads, OCR, Q&amp;A, conversations,
+                  and curriculum audits are disabled in this $0 preview.
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="relative flex items-center gap-2.5 shrink-0">
@@ -299,59 +363,196 @@ export const SpacesHome = memo(function SpacesHome({
         {/* Scoped account / create recovery alerts */}
         {(isAuthUnavailable || isVerificationRequired || oauthNotice || externalCreateError) && (
           <section className="space-y-2.5">
-            {oauthNotice && (
-              <div className="relative">
-                <Squircle
-                  radius={16}
-                  surface={oauthNotice.kind === 'account_not_linked' ? 'accent' : 'card'}
-                  role="alert"
-                  className={`px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
-                    oauthNotice.kind === 'account_not_linked'
-                      ? 'bg-[#E2A44D]/12 text-[#3F2A0A] dark:text-[#F6DFB7]'
-                      : 'bg-white dark:bg-[#09090B] text-[#3F3F46] dark:text-[#D4D4D8]'
-                  }`}
-                >
-                  <div className="flex items-start gap-2.5 min-w-0 max-w-2xl">
-                    <AlertCircle className="w-4 h-4 mt-0.5 text-[#A66A14] dark:text-[#E2A44D] shrink-0" aria-hidden="true" />
-                    <div className="space-y-1 min-w-0">
-                      <p className={oauthNotice.kind === 'account_not_linked' ? 'font-medium leading-relaxed' : 'leading-relaxed'}>
-                        {oauthNotice.message}
-                      </p>
-                      {oauthNotice.detail && (
-                        <p className="text-[11px] leading-relaxed text-[#5F461B] dark:text-[#D9C7A8]">
-                          {oauthNotice.detail}
-                        </p>
-                      )}
+            {oauthNotice && (() => {
+              const isRecovery = oauthNotice.kind === 'account_not_linked';
+              const isConnectPrompt = oauthNotice.kind === 'connect_google_prompt';
+              const isLinkedSuccess = oauthNotice.kind === 'google_linked';
+              const isDraftNotCreated = oauthNotice.kind === 'draft_not_created';
+              const isLinkIssue =
+                oauthNotice.kind === 'link_cancelled' ||
+                oauthNotice.kind === 'link_error' ||
+                oauthNotice.kind === 'link_not_confirmed';
+              const isGoogleAlreadyLinked =
+                linkedAccounts?.status === 'ready' &&
+                linkedAccounts.providers.includes('google');
+              const isLinkUnsupported = linkedAccounts?.status === 'unsupported';
+              const isGuidedSetup =
+                (isConnectPrompt || isLinkIssue) &&
+                Boolean(
+                  user &&
+                    googleSignInEnabled &&
+                    !isOfflineDemo &&
+                    onConnectGoogle &&
+                    !isGoogleAlreadyLinked &&
+                    !isLinkUnsupported,
+                );
+              const isSetupLoading =
+                isGuidedSetup &&
+                (linkedAccounts?.status === 'loading' ||
+                  (emailVerificationEnabled && emailVerification?.status === 'loading'));
+              const needsEmailVerification = Boolean(
+                isGuidedSetup &&
+                  emailVerificationEnabled &&
+                  emailVerification?.status === 'unverified' &&
+                  onSendVerificationCode &&
+                  onVerifyEmailCode,
+              );
+              const isEmailVerified = emailVerification?.status === 'verified';
+              const showLinkedSuccess = isLinkedSuccess || (isConnectPrompt && isGoogleAlreadyLinked);
+              const surface = showLinkedSuccess
+                ? 'card'
+                : isRecovery || isConnectPrompt || needsEmailVerification
+                  ? 'accent'
+                  : 'card';
+              const toneClass = showLinkedSuccess
+                ? 'bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
+                : isRecovery || isConnectPrompt || needsEmailVerification
+                  ? 'bg-[#E2A44D]/12 text-[#3F2A0A] dark:text-[#F6DFB7]'
+                  : 'bg-white dark:bg-[#09090B] text-[#3F3F46] dark:text-[#D4D4D8]';
+
+              return (
+                <div className="relative">
+                  <Squircle
+                    radius={16}
+                    surface={surface}
+                    role={showLinkedSuccess || isConnectPrompt || isDraftNotCreated ? 'status' : 'alert'}
+                    className={`px-4 py-3.5 text-xs ${toneClass} space-y-3`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="flex items-start gap-2.5 min-w-0 max-w-2xl">
+                        {showLinkedSuccess ? (
+                          <CheckCircle2 className="w-4 h-4 mt-0.5 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 mt-0.5 text-[#A66A14] dark:text-[#E2A44D] shrink-0" aria-hidden="true" />
+                        )}
+                        <div className="space-y-1 min-w-0">
+                          {isGuidedSetup && !showLinkedSuccess && (
+                            <div className="text-[11px] font-semibold uppercase tracking-wide text-[#8F5B12] dark:text-[#E2A44D]">
+                              Set up Google sign-in
+                            </div>
+                          )}
+                          <p className={isRecovery || isConnectPrompt || showLinkedSuccess ? 'font-medium leading-relaxed' : 'leading-relaxed'}>
+                            {showLinkedSuccess && !isLinkedSuccess
+                              ? 'Google is already connected to this account. You can use Continue with Google next time you sign in.'
+                              : oauthNotice.message}
+                          </p>
+                          {!showLinkedSuccess && oauthNotice.detail && (
+                            <p className="text-[11px] leading-relaxed text-[#5F461B] dark:text-[#D9C7A8]">
+                              {oauthNotice.detail}
+                            </p>
+                          )}
+                          {(isConnectPrompt || isLinkIssue) && googleLinkError && !needsEmailVerification && (
+                            <p className="text-[11px] leading-relaxed text-red-700 dark:text-red-300">
+                              {googleLinkError}
+                            </p>
+                          )}
+                          {isGuidedSetup && isSetupLoading && (
+                            <p className="text-[11px] leading-relaxed text-[#5F461B] dark:text-[#D9C7A8]">
+                              Checking your email verification and sign-in setup…
+                            </p>
+                          )}
+                          {isGuidedSetup && !isSetupLoading && !needsEmailVerification && isEmailVerified && (
+                            <p className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              Email verified — ready to connect Google.
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {oauthNotice.kind === 'verification_error' && !user && emailVerificationEnabled && !isOfflineDemo && onOpenVerifyEmail && (
+                          <button
+                            type="button"
+                            onClick={onOpenVerifyEmail}
+                            onPointerEnter={onPreloadAuthModal}
+                            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+                          >
+                            Verify email
+                          </button>
+                        )}
+                        {isGuidedSetup && !isSetupLoading && !needsEmailVerification && (
+                          <button
+                            type="button"
+                            disabled={googleLinkPending}
+                            aria-busy={googleLinkPending}
+                            onClick={() => void onConnectGoogle?.()}
+                            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+                          >
+                            {googleLinkPending ? 'Connecting…' : 'Connect Google'}
+                          </button>
+                        )}
+                        {!showLinkedSuccess && !isConnectPrompt && !isLinkIssue && !isDraftNotCreated && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenAuthModal(
+                                'signin',
+                                isRecovery ? 'oauth_recovery' : 'header',
+                              )
+                            }
+                            onPointerEnter={onPreloadAuthModal}
+                            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+                          >
+                            {isRecovery ? 'Sign in with email' : 'Sign in'}
+                          </button>
+                        )}
+                        {isLinkIssue && !user && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenAuthModal('signin', 'header')}
+                            onPointerEnter={onPreloadAuthModal}
+                            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+                          >
+                            Sign in with email
+                          </button>
+                        )}
+                        {onDismissOAuthNotice && (
+                          <button
+                            type="button"
+                            onClick={onDismissOAuthNotice}
+                            aria-label="Dismiss sign-in notice"
+                            className="p-1 rounded-lg text-[#71717A] hover:text-[#141518] dark:hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+                          >
+                            <X className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onOpenAuthModal(
-                          'signin',
-                          oauthNotice.kind === 'account_not_linked' ? 'oauth_recovery' : 'header',
-                        )
-                      }
-                      onPointerEnter={onPreloadAuthModal}
-                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
-                    >
-                      {oauthNotice.kind === 'account_not_linked' ? 'Sign in with email' : 'Sign in'}
-                    </button>
-                    {onDismissOAuthNotice && (
-                      <button
-                        type="button"
-                        onClick={onDismissOAuthNotice}
-                        aria-label="Dismiss sign-in notice"
-                        className="p-1 rounded-lg text-[#71717A] hover:text-[#141518] dark:hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
-                      >
-                        <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
+
+                    {isGuidedSetup && !isSetupLoading && needsEmailVerification && onSendVerificationCode && onVerifyEmailCode && (
+                      <div className="pl-6 space-y-3 border-t border-black/[0.06] dark:border-white/[0.08] pt-3">
+                        <div className="space-y-2">
+                          <div className="flex items-center gap-2 text-[11px] font-semibold text-[#3F2A0A] dark:text-[#F6DFB7]">
+                            <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-[#141518] text-white dark:bg-[#E2A44D] dark:text-[#111215] text-[10px]">
+                              1
+                            </span>
+                            <span>Step 1 of 2 — Verify your email once</span>
+                          </div>
+                          <div className="pl-6">
+                            <EmailVerificationOtpSection
+                              id="aura-setup-otp"
+                              email={user?.email}
+                              verificationSending={verificationSending}
+                              verificationVerifying={verificationVerifying}
+                              verificationNotice={verificationNotice}
+                              onSendVerificationCode={onSendVerificationCode}
+                              onVerifyEmailCode={onVerifyEmailCode}
+                              description="Send a one-time code to confirm this email address before connecting Google."
+                            />
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 text-[11px] text-[#71717A] dark:text-[#9CA3AF]">
+                          <span className="inline-flex items-center justify-center w-4 h-4 rounded-full border border-current text-[10px]">
+                            2
+                          </span>
+                          <span>Step 2 of 2 — Connect Google (unlocks right after verification)</span>
+                        </div>
+                      </div>
                     )}
-                  </div>
-                </Squircle>
-              </div>
-            )}
+                  </Squircle>
+                </div>
+              );
+            })()}
 
             {isAuthUnavailable && (
               <div className="relative">
@@ -399,14 +600,26 @@ export const SpacesHome = memo(function SpacesHome({
                   className="px-4 py-3 bg-[#E2A44D]/10 flex flex-wrap items-center justify-between gap-3 text-xs text-[#7C4D0E] dark:text-[#F6C87E]"
                 >
                   <span>{auth.message}</span>
-                  <button
-                    type="button"
-                    onClick={() => onOpenAuthModal('signin', 'header')}
-                    onPointerEnter={onPreloadAuthModal}
-                    className="font-semibold underline underline-offset-2 hover:opacity-80"
-                  >
-                    Sign in
-                  </button>
+                  <div className="flex items-center gap-3 shrink-0">
+                    {emailVerificationEnabled && !isOfflineDemo && onOpenVerifyEmail && (
+                      <button
+                        type="button"
+                        onClick={onOpenVerifyEmail}
+                        onPointerEnter={onPreloadAuthModal}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap"
+                      >
+                        Enter verification code
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenAuthModal('signin', 'header')}
+                      onPointerEnter={onPreloadAuthModal}
+                      className="font-semibold underline underline-offset-2 hover:opacity-80"
+                    >
+                      Sign in
+                    </button>
+                  </div>
                 </Squircle>
               </div>
             )}
