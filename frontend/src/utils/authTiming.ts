@@ -9,6 +9,9 @@
 export type AuthTimingMark =
   | 'aura:auth:start'
   | 'aura:auth:provider_start'
+  | 'aura:auth:provider_ready'
+  | 'aura:auth:google_click'
+  | 'aura:auth:google_navigate'
   | 'aura:auth:bearer_ready'
   | 'aura:auth:cookie_confirmed'
   | 'aura:auth:session_start'

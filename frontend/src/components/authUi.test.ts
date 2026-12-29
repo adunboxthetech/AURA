@@ -991,6 +991,24 @@ test('AuthModal renders desktop Google popup waiting, closed hint, verifying, an
   assert.match(waitingHtml, /Cancel/);
   assert.doesNotMatch(waitingHtml, /COOP|BroadcastChannel|opener|Better Auth/i);
 
+  const slowHtml = renderToStaticMarkup(
+    createElement(AuthModal, {
+      isOpen: true,
+      mode: 'signin',
+      onModeChange: noop,
+      isOfflineDemo: false,
+      authMode: 'self_hosted',
+      googleSignInEnabled: true,
+      googlePopupState: { status: 'waiting', popupClosedHint: false, connectionSlow: true },
+      onGoogleSignIn: async () => ({ ok: true, popupWaiting: true }),
+      onCancelGoogleSignIn: noop,
+      onClose: noop,
+      onSubmit: async () => ({ ok: true }),
+    }),
+  );
+  assert.match(slowHtml, /AURA is slow to respond/);
+  assert.match(slowHtml, /Cancel/);
+
   const hintHtml = renderToStaticMarkup(
     createElement(AuthModal, {
       isOpen: true,

@@ -5,6 +5,7 @@ import {
   type SpacesLoadResult,
 } from '../api/client';
 import type { AuthUser, Workspace } from '../types/contracts';
+import { GooglePopupIntent } from './googlePopupIntent';
 import { markAuthTiming } from './authTiming';
 import {
   GOOGLE_OAUTH_POPUP_CHANNEL,
@@ -223,7 +224,7 @@ function buildVerificationCallbackNotice(
 
 export type GooglePopupUiState =
   | { status: 'idle' }
-  | { status: 'waiting'; popupClosedHint: boolean }
+  | { status: 'waiting'; popupClosedHint: boolean; connectionSlow?: boolean }
   | { status: 'verifying' };
 
 export interface GooglePopupNoticeState {
@@ -484,6 +485,7 @@ export class AuthCoordinator {
   private signInChannel: BroadcastChannel | null = null;
   private signInRevision = 0;
   private creatingForAttempt: number | null = null;
+  private readonly googleIntent = new GooglePopupIntent();
   private popupSession: {
     attemptId: string;
     hadDraftIntent: boolean;
@@ -525,6 +527,9 @@ export class AuthCoordinator {
 
   private emit(patch: Partial<AuthCoordinatorSnapshot>): void {
     if (this.disposed) return;
+    if (patch.authModalOpen === false || patch.auth || patch.passwordResetMode || patch.verificationMode) {
+      this.googleIntent.discard();
+    }
     this.snapshot = { ...this.snapshot, ...patch };
     for (const listener of this.listeners) {
       listener();
@@ -532,6 +537,7 @@ export class AuthCoordinator {
   }
 
   private beginAuthAttempt(): { id: number; signal: AbortSignal } {
+    this.googleIntent.discard();
     this.authController?.abort();
     const controller = new AbortController();
     this.authController = controller;
@@ -637,6 +643,7 @@ export class AuthCoordinator {
         this.signInChannel = new window.BroadcastChannel('aura:session');
         this.signInChannel.onmessage = ({ data }) => {
           // A hint only. The other tab cannot supply an identity, token or draft.
+          if (data === 'signed-in' || data === 'signed-out') this.googleIntent.discard();
           if (data === 'signed-out') {
             if (this.disposed) return;
             this.handleExternalSessionCleared();
@@ -1636,6 +1643,7 @@ export class AuthCoordinator {
     const session = this.popupSession;
     if (!session) return;
     this.popupSession = null;
+    this.googleIntent.finish();
     if (session.closedPollTimer !== null) {
       clearInterval(session.closedPollTimer);
     }
@@ -1678,7 +1686,13 @@ export class AuthCoordinator {
       doc.body.style.color = isDark ? '#F4F4F5' : '#141518';
       const label = doc.createElement('p');
       label.textContent = 'Connecting to Google…';
+      label.setAttribute('role', 'status');
+      label.style.cssText = 'max-width: 22rem; text-align: center; line-height: 1.5; padding: 1rem';
       doc.body.replaceChildren(label);
+      // Owned by the placeholder document, so navigating or closing cancels it.
+      popup.setTimeout(() => {
+        label.textContent = 'Still connecting to Google. You can wait or return to AURA to try again.';
+      }, 3_000);
     } catch {
       // Placeholder is purely cosmetic; ignore restricted environments or stubs.
     }
@@ -2118,6 +2132,7 @@ export class AuthCoordinator {
 
     let result: Awaited<ReturnType<AuraApiClient['startGoogleAccountLink']>>;
     try {
+      if (this.client.getAuthMode?.() === 'self_hosted') this.googleIntent.start();
       result = await this.client.startGoogleAccountLink({ signal: controller.signal });
     } catch {
       if (myAttempt !== this.attemptId || myUserId !== this.activeUserId) {
@@ -2218,6 +2233,21 @@ export class AuthCoordinator {
     }
   }
 
+  prepareGoogleOnIntent(): void {
+    if (
+      this.disposed || this.authInFlight || this.credentialPostInFlight ||
+      this.googleSignInInFlight || this.googleLinkInFlight ||
+      this.snapshot.auth.status !== 'guest' || !this.snapshot.authModalOpen ||
+      this.snapshot.googlePopup.status !== 'idle' || this.snapshot.verificationMode ||
+      this.snapshot.passwordResetMode || this.snapshot.authModalSource === 'oauth_recovery' ||
+      this.client.isOfflineDemo || this.client.getAuthMode?.() !== 'self_hosted' ||
+      !this.client.isGoogleSignInEnabled() || !isDesktopGooglePopupSupported() ||
+      document.visibilityState !== 'visible' ||
+      (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData
+    ) return;
+    this.googleIntent.prepare(this.client);
+  }
+
   async startGoogleSignIn(options?: {
     replacePopup?: boolean;
   }): Promise<SubmitCredentialsResult> {
@@ -2250,7 +2280,9 @@ export class AuthCoordinator {
       isDesktopGooglePopupSupported();
 
     if (canAttemptPopup && this.client.prepareGoogleSignInPopup) {
-      const attemptId = generateGoogleOAuthAttemptId();
+      markAuthTiming('aura:auth:google_click');
+      const early = options?.replacePopup ? null : this.googleIntent.take();
+      const attemptId = early?.attemptId ?? generateGoogleOAuthAttemptId();
       if (attemptId) {
         let channel: BroadcastChannel | null = null;
         let popup: Window | null = null;
@@ -2286,17 +2318,24 @@ export class AuthCoordinator {
         }
 
         if (channel && popup) {
-          this.renderPopupPlaceholder(popup);
+          this.googleIntent.start();
+          if (!early?.ready) this.renderPopupPlaceholder(popup);
           const hadDraftIntent = this.snapshot.pendingIntent !== null;
           const capturedSource = this.snapshot.authModalSource;
           channel.onmessage = (event: MessageEvent) => {
             this.handleGooglePopupMessage(attemptId, event);
           };
-          const stopKeepalive = startAuthConnectionKeepalive({
-            intervalMs: this.popupKeepaliveIntervalMs,
-            maxDurationMs: this.popupMaxWaitMs,
-            onMaxDuration: () => this.handleGooglePopupTimeout(attemptId),
-          });
+          const popupOpenedAtMs = Date.now();
+          let initialMaxWaitTimer: ReturnType<typeof setTimeout> | null = setTimeout(
+            () => this.handleGooglePopupTimeout(attemptId),
+            this.popupMaxWaitMs,
+          );
+          const stopInitialWait = () => {
+            if (initialMaxWaitTimer !== null) {
+              clearTimeout(initialMaxWaitTimer);
+              initialMaxWaitTimer = null;
+            }
+          };
           // Never auto-cancel on popup.closed === true because COOP can falsely
           // sever/mark it closed while the user is actively picking an account.
           let closedPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -2320,7 +2359,7 @@ export class AuthCoordinator {
               active.closedPollTimer = null;
               if (this.snapshot.googlePopup.status === 'waiting') {
                 this.emit({
-                  googlePopup: { status: 'waiting', popupClosedHint: true },
+                  googlePopup: { ...this.snapshot.googlePopup, popupClosedHint: true },
                 });
               }
             }
@@ -2332,7 +2371,7 @@ export class AuthCoordinator {
             source: capturedSource,
             popup,
             channel,
-            stopKeepalive,
+            stopKeepalive: stopInitialWait,
             closedPollTimer,
           };
 
@@ -2348,10 +2387,21 @@ export class AuthCoordinator {
             ReturnType<NonNullable<AuraApiClient['prepareGoogleSignInPopup']>>
           >;
           try {
-            prepared = await this.client.prepareGoogleSignInPopup({
-              attemptId,
-              signal,
-            });
+            if (early) {
+              if (early.ready) {
+                prepared = early.ready;
+              } else {
+                const abort = () => early.controller.abort();
+                signal.addEventListener('abort', abort, { once: true });
+                try {
+                  prepared = await early.result;
+                } finally {
+                  signal.removeEventListener('abort', abort);
+                }
+              }
+            } else {
+              prepared = await this.client.prepareGoogleSignInPopup({ attemptId, signal });
+            }
           } catch {
             if (id !== this.attemptId || this.popupSession?.attemptId !== attemptId) {
               return { ok: false };
@@ -2392,6 +2442,7 @@ export class AuthCoordinator {
               // Ignore if assigning opener is disallowed.
             }
             popup.location.replace(prepared.url);
+            markAuthTiming('aura:auth:google_navigate');
           } catch {
             this.cleanupGooglePopup({ closeWindow: true });
             this.googleSignInInFlight = false;
@@ -2407,9 +2458,33 @@ export class AuthCoordinator {
             };
           }
 
+          // Start static HEAD keepalives only after the Google navigation starts;
+          // A prepared URL has already consumed part of the state cookie lifetime.
+          const activeSession = this.popupSession;
+          if (activeSession?.attemptId === attemptId) {
+            stopInitialWait();
+            const remainingMaxWaitMs = Math.max(
+              1,
+              this.popupMaxWaitMs - (Date.now() - (early?.started ?? popupOpenedAtMs)),
+            );
+            activeSession.stopKeepalive = startAuthConnectionKeepalive({
+              intervalMs: this.popupKeepaliveIntervalMs,
+              maxDurationMs: remainingMaxWaitMs,
+              onConnectionSlow: (connectionSlow) => {
+                const state = this.snapshot.googlePopup;
+                if (this.popupSession === activeSession && state.status === 'waiting') {
+                  this.emit({ googlePopup: { ...state, connectionSlow } });
+                }
+              },
+              onMaxDuration: () => this.handleGooglePopupTimeout(attemptId),
+            });
+          }
+
           return { ok: true, popupWaiting: true };
         }
       }
+      // Popup blocked. Its callback cannot be used for full-page sign-in.
+      early?.controller.abort();
     }
 
     if (!savePendingGoogleOAuth(this.snapshot.pendingIntent)) {
@@ -2428,6 +2503,7 @@ export class AuthCoordinator {
 
     let result: Awaited<ReturnType<AuraApiClient['startGoogleSignIn']>>;
     try {
+      if (this.client.getAuthMode?.() === 'self_hosted') this.googleIntent.start();
       result = await this.client.startGoogleSignIn({ signal });
     } catch {
       if (id !== this.attemptId) return { ok: false };
@@ -2953,6 +3029,7 @@ export class AuthCoordinator {
 
   dispose(): void {
     this.disposed = true;
+    this.googleIntent.discard();
     this.cleanupGooglePopup({ closeWindow: true });
     this.signInChannel?.close();
     this.signInChannel = null;

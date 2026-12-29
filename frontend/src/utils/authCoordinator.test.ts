@@ -2454,6 +2454,10 @@ test('self_hosted desktop popup opens synchronously, severs opener, keeps alive 
     // Duplicate click while waiting is blocked.
     assert.deepEqual(await coord.startGoogleSignIn(), { ok: false });
 
+    // No keepalive HEAD ping fires while prepareGoogleSignInPopup is still pending.
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(ctx.fetchCalls.length, 0);
+
     prepareGate.resolve({ ok: true, url: 'https://accounts.google.com/o/oauth2/v2/auth?prompt=select_account' });
     const startRes = await startPromise;
     assert.deepEqual(startRes, { ok: true, popupWaiting: true });
@@ -2669,15 +2673,26 @@ test('popup cancel, retry (replacePopup), modal dismiss, timeout, provider error
     assert.equal(coord.getSnapshot().googlePopupNotice?.kind, 'error');
     assert.match(coord.getSnapshot().googlePopupNotice?.message ?? '', /timed out/i);
 
-    // 7. Provider prepare failure closes popup and returns error cleanly.
+    // 7. Provider prepare failure (including retryable timeout) closes popup without auto-replay.
     prepareGate = deferred();
     const p7 = coord.startGoogleSignIn();
-    prepareGate.resolve({ ok: false, error: { code: 'AUTH_UNAVAILABLE', message: 'Unavailable', retryable: true } });
+    prepareGate.resolve({
+      ok: false,
+      error: {
+        code: 'AUTH_TIMEOUT',
+        message: 'Google sign-in timed out. Check your connection and try again.',
+        retryable: true,
+      },
+    });
     const p7Res = await p7;
     assert.equal(p7Res.ok, false);
+    assert.equal(p7Res.error?.code, 'AUTH_TIMEOUT');
+    assert.equal(p7Res.error?.retryable, true);
+    assert.equal(attemptIds.length, 7);
     assert.equal(ctx.openedPopups.length, 7, `expected popup 7, got ${ctx.openedPopups.length}, res=${JSON.stringify(p7Res)}`);
     assert.equal(ctx.openedPopups[6].closeCalls, 1);
     assert.equal(ctx.popupChannels[6].closed, true);
+    assert.deepEqual(coord.getSnapshot().googlePopup, { status: 'idle' });
 
     // 8. dispose() closes any active popup & channel.
     prepareGate = deferred();
@@ -2826,6 +2841,93 @@ test('updateDisplayName updates verified user and guards against stale sessions;
   } finally {
     coord.dispose();
     (globalThis.window as unknown as { BroadcastChannel: unknown }).BroadcastChannel = origBC;
+    ctx.restore();
+  }
+});
+
+for (const ready of [true, false]) {
+  test(`desktop Google intent consumes one ${ready ? 'ready' : 'in-flight'} URL only on click`, async () => {
+    const ctx = installPopupBrowserEnv();
+    Object.assign(ctx.env.fakeWindow, { localStorage: ctx.env.fakeWindow.sessionStorage });
+    const gate = deferred<{ ok: true; url: string }>();
+    const attempts: string[] = [];
+    const coord = new AuthCoordinator(createFakeClient({
+      getAuthMode: () => 'self_hosted',
+      isGoogleSignInEnabled: () => true,
+      prepareGoogleSignInPopup: ({ attemptId, background }) => {
+        assert.equal(background, true);
+        attempts.push(attemptId);
+        return gate.promise;
+      },
+    }));
+    try {
+      await coord.restoreSession();
+      coord.openAuthModal('signin', 'header');
+      assert.equal(attempts.length, 0);
+      coord.prepareGoogleOnIntent();
+      coord.prepareGoogleOnIntent();
+      assert.equal(attempts.length, 1);
+      const url = 'https://accounts.google.com/o/oauth2/v2/auth?prompt=select_account';
+      if (ready) gate.resolve({ ok: true, url });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(ctx.openedPopups.length, 0);
+      for (const value of ctx.env.store.values()) assert.match(value, /^[0-9]+$/);
+      const pending = coord.startGoogleSignIn();
+      const popup = ctx.openedPopups[0];
+      assert.ok(popup.target.endsWith(attempts[0]));
+      assert.deepEqual(popup.replacedUrls, ready ? [url] : []);
+      if (!ready) gate.resolve({ ok: true, url });
+      assert.deepEqual(await pending, { ok: true, popupWaiting: true });
+      assert.equal(attempts.length, 1);
+      assert.deepEqual(popup.replacedUrls, [url]);
+      assert.equal(popup.opener, null);
+    } finally {
+      coord.dispose();
+      ctx.restore();
+    }
+  });
+}
+
+test('Google intent respects other tabs, dismissal, expiry, and mobile fallback', async () => {
+  const ctx = installPopupBrowserEnv();
+  Object.assign(ctx.env.fakeWindow, { localStorage: ctx.env.fakeWindow.sessionStorage });
+  const signals: AbortSignal[] = [];
+  const client = createFakeClient({
+    getAuthMode: () => 'self_hosted',
+    isGoogleSignInEnabled: () => true,
+    prepareGoogleSignInPopup: async ({ signal }) => {
+      signals.push(signal!);
+      return { ok: true, url: 'https://accounts.google.com/' };
+    },
+  });
+  const first = new AuthCoordinator(client);
+  const second = new AuthCoordinator(client);
+  const now = Date.now;
+  try {
+    await first.restoreSession();
+    await second.restoreSession();
+    first.openAuthModal('signin', 'header');
+    second.openAuthModal('signin', 'header');
+    Object.assign(ctx.env.fakeWindow, { innerWidth: 390 });
+    first.prepareGoogleOnIntent();
+    assert.equal(signals.length, 0);
+    Object.assign(ctx.env.fakeWindow, { innerWidth: 1280 });
+    first.prepareGoogleOnIntent();
+    second.prepareGoogleOnIntent();
+    assert.equal(signals.length, 1);
+    first.dismissAuthModal();
+    assert.ok(signals[0].aborted);
+    Date.now = () => now() + 61_000;
+    second.prepareGoogleOnIntent();
+    assert.equal(signals.length, 2);
+    Date.now = () => now() + 90_000;
+    await second.startGoogleSignIn();
+    assert.ok(signals[1].aborted);
+    assert.equal(signals.length, 3);
+  } finally {
+    Date.now = now;
+    first.dispose();
+    second.dispose();
     ctx.restore();
   }
 });

@@ -11,7 +11,14 @@ import type {
   VerificationNoticeState,
 } from '../utils/authCoordinator';
 import { Squircle } from './Squircle';
-import { prepareAuthConnection } from '../utils/prepareAuthConnection';
+import {
+  AUTH_CONNECTION_IDLE_MS,
+  AUTH_INTENT_WARM_INTERVAL_MS,
+  AUTH_MODAL_WARM_MAX_DURATION_MS,
+  AUTH_MODAL_WARM_MAX_PINGS,
+  prepareAuthConnection,
+  startAuthConnectionKeepalive,
+} from '../utils/prepareAuthConnection';
 
 export interface AuthModalProps {
   isOpen: boolean;
@@ -40,6 +47,7 @@ export interface AuthModalProps {
     mode: 'signin' | 'signup',
     name?: string,
   ) => Promise<SubmitCredentialsResult>;
+  onGoogleIntent?: () => void;
   onGoogleSignIn?: (options?: { replacePopup?: boolean }) => Promise<SubmitCredentialsResult>;
   onCancelGoogleSignIn?: () => void;
   googlePopupState?: GooglePopupUiState;
@@ -114,6 +122,7 @@ export function AuthModal({
   verificationMessage,
   onClose,
   onSubmit,
+  onGoogleIntent,
   onGoogleSignIn,
   onCancelGoogleSignIn,
   googlePopupState = { status: 'idle' },
@@ -139,7 +148,7 @@ export function AuthModal({
   const [hasSentCode, setHasSentCode] = useState(false);
   const [hasSentResetCode, setHasSentResetCode] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState<AccountErrorState | null>(null);
+  const [error, setError] = useState<(AccountErrorState & { fromGoogle?: boolean }) | null>(null);
   const [localVerification, setLocalVerification] = useState<string | null>(
     verificationMessage ?? null,
   );
@@ -148,17 +157,51 @@ export function AuthModal({
   const [googleLoading, setGoogleLoading] = useState(false);
   const submittingRef = useRef(false);
   const googlePendingRef = useRef(false);
+  const googleRequest = useRef(0);
+  const [slowStart, setSlowStart] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const emailInputRef = useRef<HTMLInputElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
 
+  const popupWaiting = googlePopupState.status === 'waiting';
+  const popupVerifying = googlePopupState.status === 'verifying';
+  const popupActive = popupWaiting || popupVerifying;
   useEffect(() => {
-    if (isOpen && !isOfflineDemo && authMode === 'self_hosted') {
-      prepareAuthConnection();
+    if (!popupWaiting || !googleLoading) {
+      setSlowStart(false);
+      return;
     }
-  }, [isOpen, isOfflineDemo, authMode]);
+    if (slowStart) return;
+    const timer = window.setTimeout(() => setSlowStart(true), 3_000);
+    return () => window.clearTimeout(timer);
+  }, [popupWaiting, googleLoading, slowStart]);
+
+  useEffect(() => {
+    if (!isOpen || isOfflineDemo || authMode !== 'self_hosted' || popupActive) {
+      return;
+    }
+    prepareAuthConnection();
+    const stopWarm = startAuthConnectionKeepalive({
+      intervalMs: AUTH_INTENT_WARM_INTERVAL_MS,
+      maxDurationMs: AUTH_MODAL_WARM_MAX_DURATION_MS,
+      maxPings: AUTH_MODAL_WARM_MAX_PINGS,
+      requireVisible: true,
+      respectRecentActivityMs: AUTH_CONNECTION_IDLE_MS - 500,
+      skipOnSaveData: true,
+    });
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        prepareAuthConnection();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stopWarm();
+    };
+  }, [isOpen, isOfflineDemo, authMode, popupActive]);
 
   useEffect(() => {
     setLocalVerification(verificationMessage ?? null);
@@ -284,9 +327,6 @@ export function AuthModal({
   );
   const inVerificationView = canVerifyEmail && localVerificationMode;
   const inResetView = canResetPassword && localResetMode && !inVerificationView;
-  const popupWaiting = googlePopupState.status === 'waiting';
-  const popupVerifying = googlePopupState.status === 'verifying';
-  const popupActive = popupWaiting || popupVerifying;
   const isBusy =
     loading ||
     googleLoading ||
@@ -466,9 +506,10 @@ export function AuthModal({
 
   const handleGoogleClick = async (replacePopup = false) => {
     if (!showGoogleButton || !onGoogleSignIn) return;
+    const restartPending = replacePopup && popupWaiting && slowStart;
     const blockedByOtherWork =
       loading ||
-      googleLoading ||
+      (googleLoading && !restartPending) ||
       popupVerifying ||
       (popupWaiting && !replacePopup) ||
       verificationSending ||
@@ -476,7 +517,7 @@ export function AuthModal({
       passwordResetSending ||
       passwordResetSubmitting ||
       submittingRef.current ||
-      googlePendingRef.current ||
+      (googlePendingRef.current && !restartPending) ||
       retryDelayed ||
       Boolean(error?.credentialsAccepted);
     if (blockedByOtherWork) {
@@ -484,19 +525,23 @@ export function AuthModal({
     }
     setError(null);
     setLocalVerification(null);
+    const currentRequest = ++googleRequest.current;
+    setSlowStart(false);
     googlePendingRef.current = true;
     setGoogleLoading(true);
     try {
       const result = await onGoogleSignIn(replacePopup ? { replacePopup: true } : undefined);
+      if (currentRequest !== googleRequest.current) return;
       if (result.ok && result.redirecting) {
         return;
       }
       googlePendingRef.current = false;
       setGoogleLoading(false);
       if (result.error) {
-        setError(result.error);
+        setError({ ...result.error, fromGoogle: true });
       }
     } catch {
+      if (currentRequest !== googleRequest.current) return;
       googlePendingRef.current = false;
       setGoogleLoading(false);
       setError({
@@ -660,6 +705,16 @@ export function AuthModal({
                 <button
                   type="button"
                   onClick={() => void handleGoogleClick()}
+                  onPointerEnter={(event) => {
+                    if (event.isTrusted && event.pointerType === 'mouse' && !isBusy && !retryDelayed && !error) {
+                      onGoogleIntent?.();
+                    }
+                  }}
+                  onFocus={(event) => {
+                    if (event.isTrusted && event.currentTarget.matches(':focus-visible') && !isBusy && !retryDelayed && !error) {
+                      onGoogleIntent?.();
+                    }
+                  }}
                   disabled={isBusy || retryDelayed || Boolean(error?.credentialsAccepted)}
                   aria-busy={googleLoading || popupActive}
                   className="w-full h-10 px-4 inline-flex items-center justify-center gap-2.5 rounded-full text-sm font-medium bg-white text-[#1F1F1F] border border-[#747775] hover:bg-[#F8F9FA] active:bg-[#EEEEEE] dark:bg-[#131314] dark:text-[#FFFFFF] dark:border-[#8E918F] dark:hover:bg-[#303134] dark:active:bg-[#3C4043] transition-colors disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
@@ -685,13 +740,20 @@ export function AuthModal({
                       className="px-3.5 py-2.5 text-xs text-[#5F3C0B] dark:text-[#F6DFB7] bg-[#E2A44D]/12 leading-relaxed space-y-2"
                     >
                       <p>
-                        {googlePopupState.popupClosedHint
-                          ? 'Closed the Google window? Try again, or cancel to use your email and password.'
-                          : 'Complete sign-in in the Google window to continue.'}
+                        {googleLoading
+                          ? slowStart
+                            ? 'Still connecting. You can wait or restart Google sign-in.'
+                            : 'Connecting to Google…'
+                          : googlePopupState.connectionSlow
+                            ? 'AURA is slow to respond. Check your connection and leave the Google window open while sign-in finishes.'
+                            : googlePopupState.popupClosedHint
+                              ? 'Closed the Google window? Try again, or cancel to use your email and password.'
+                              : 'Complete sign-in in the Google window to continue.'}
                       </p>
                       <div className="flex items-center gap-3">
                         <button
                           type="button"
+                          hidden={googleLoading && !slowStart}
                           onClick={() => void handleGoogleClick(true)}
                           className="font-semibold underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
                         >
@@ -1202,6 +1264,20 @@ export function AuthModal({
                       Create account
                     </button>
                   )}
+                  {showGoogleButton &&
+                    error.fromGoogle &&
+                    error.retryable &&
+                    (error.code === 'AUTH_TIMEOUT' || error.code === 'POPUP_CLOSED') &&
+                    !isBusy &&
+                    !retryDelayed && (
+                      <button
+                        type="button"
+                        onClick={() => void handleGoogleClick()}
+                        className="font-semibold underline underline-offset-2 text-red-800 dark:text-red-200 hover:opacity-80"
+                      >
+                        Try Google again
+                      </button>
+                    )}
                   {error.credentialsAccepted && error.retryable && onRetryAccountCheck && (
                     <button
                       type="button"

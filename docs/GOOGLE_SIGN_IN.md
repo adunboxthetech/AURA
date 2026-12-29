@@ -10,6 +10,20 @@
 
 ## Self-hosted sign-in checks
 
+### Time the wait before the chooser
+
+Start on a signed-out page. Try opening the dialog after eight seconds and clicking **Continue with Google** around ten seconds after navigation. Repeat with a longer idle period and a fresh tab. Opening the dialog alone must never start OAuth. On desktop, point at the Google button or focus it by keyboard before clicking. Confirm one `POST /api/auth/sign-in/social` prepares the URL and the click consumes it without a duplicate request. Repeat with an immediate click and a cancelled dialog. Check that preparation alone never opens Google or changes the session.
+
+Measure the interval between the initiating tab’s `aura:auth:google_click` and `aura:auth:google_navigate` marks separately from Google's first paint. A `provider_ready` mark before `google_click` indicates a prepared URL. Use the initiating tab's Resource Timing entry for the POST. Record durations only. Keep OAuth URLs, request bodies, cookies and account details out of logs.
+
+- `requestStart - startTime` measures the wait before the browser sends the request, including any socket setup.
+- `responseStart - requestStart` includes network transit and server work up to the first byte.
+- Time the Google chooser separately from the return to AURA. A placeholder popup can remain visible throughout the first two intervals.
+
+On 29 December 2026, a production Ardia trace showed 10,106 ms before the POST went out and 140 ms to the first byte after that. The delay preceded connection setup. The delay was intermittent. A fast run alone cannot verify a fix. Check the timing of the static connection warm-up and confirm that it stops after sign-in or dismissal.
+
+### Check the return to AURA
+
 Use an existing linked test account. Confirm **Sign out** removes personal spaces, then open **Sign in → Continue with Google**. Verify the chooser offers account selection. Close it once without selecting an account and check that the sign-in dialog allows another attempt.
 
 Repeat the successful flow after leaving the chooser open for 30 seconds, 60 seconds and five minutes. Measure from selection to usable spaces. Check that the popup closes, the original page stays in place, the correct account and spaces appear once, and the temporary connection checks stop. Repeat with popups blocked and confirm a full-page sign-in still works. Record only durations and outcomes. Keep OAuth URLs and credentials out of test reports.
