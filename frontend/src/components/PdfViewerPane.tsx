@@ -39,6 +39,7 @@ import { PdfPageCurlLayer, type CurlBitmap } from './PdfPageCurl';
 interface PdfViewerPaneProps {
   apiClient: AuraApiClient;
   workspaceId: string | null;
+  isAuthPreview?: boolean;
   sources: (Pick<SourceDocument, 'id' | 'filename'> & {
     status?: string;
     error_code?: string | null;
@@ -195,6 +196,7 @@ function cloneCanvasBitmap(src: HTMLCanvasElement): HTMLCanvasElement | null {
 export const PdfViewerPane = memo(function PdfViewerPane({
   apiClient,
   workspaceId,
+  isAuthPreview = false,
   sources,
   localFile,
   onCloudQuestion, onOpenChat, onChoosePages,
@@ -1603,11 +1605,14 @@ export const PdfViewerPane = memo(function PdfViewerPane({
               />
             </div>
             <p className="text-sm font-medium text-[#141518] dark:text-[#E4E4E7]">
-              No PDF document open
+              {isAuthPreview && sources.length === 0
+                ? 'No PDFs in this preview'
+                : 'No PDF document open'}
             </p>
             <p className="text-xs text-[#71717A] dark:text-[#8E92A4] leading-relaxed">
-              Select a source from the left rail or click any citation pill to inspect
-              its exact page here.
+              {isAuthPreview && sources.length === 0
+                ? 'PDF uploads, citations, and sample documents are disabled in this preview.'
+                : 'Select a source from the left rail or click any citation pill to inspect its exact page here.'}
             </p>
           </div>
         ) : loadError ? (

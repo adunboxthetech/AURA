@@ -34,6 +34,7 @@ const AUDIT_FILTER_OPTIONS: readonly SegmentedItem<'all' | TopicCoverageStatus>[
 
 interface CurriculumAuditPanelProps {
   isDemoWorkspace: boolean;
+  isAuthPreview?: boolean;
   sources: SourceDocument[];
   activeAudit: CurriculumAudit | null;
   loadingAudit: boolean;
@@ -76,6 +77,7 @@ function TopicStatusBadge({ status }: { status: TopicCoverageStatus }) {
 
 export function CurriculumAuditPanel({
   isDemoWorkspace,
+  isAuthPreview = false,
   sources,
   activeAudit,
   loadingAudit,
@@ -172,7 +174,7 @@ export function CurriculumAuditPanel({
   return (
     <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-5 space-y-5">
       {/* Audit Runner / Read-only Demo Bar */}
-      {isDemoWorkspace ? (
+      {isDemoWorkspace || isAuthPreview ? (
         <div className="relative">
           <Squircle
             radius={18}
@@ -186,14 +188,24 @@ export function CurriculumAuditPanel({
               />
               <div className="space-y-0.5">
                 <p className="text-xs font-semibold text-[#141518] dark:text-[#F4F4F5]">
-                  Pre-seeded Read-Only Curriculum Audit
+                  {isAuthPreview
+                    ? 'Curriculum Audit unavailable in preview'
+                    : 'Pre-seeded Read-Only Curriculum Audit'}
                 </p>
                 <p className="text-xs text-[#71717A] dark:text-[#9CA3AF]">
-                  Comparing{' '}
-                  <span className="text-[#27272A] dark:text-[#D4D4D8] font-medium">
-                    CS701_Syllabus_2026.pdf
-                  </span>{' '}
-                  against lecture notes. Running new audits is disabled in Demo mode.
+                  {isAuthPreview ? (
+                    isDemoWorkspace
+                      ? 'No pre-seeded audit or sample PDFs are loaded. Running audits is disabled in this preview.'
+                      : 'PDF uploads and curriculum audits are disabled in this preview.'
+                  ) : (
+                    <>
+                      Comparing{' '}
+                      <span className="text-[#27272A] dark:text-[#D4D4D8] font-medium">
+                        CS701_Syllabus_2026.pdf
+                      </span>{' '}
+                      against lecture notes. Running new audits is disabled in Demo mode.
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -204,15 +216,17 @@ export function CurriculumAuditPanel({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#71717A] bg-black/[0.04] dark:bg-white/[0.04] border border-black/[0.06] dark:border-white/[0.06] rounded-xl cursor-not-allowed whitespace-nowrap"
               >
                 <Play className="w-3 h-3" aria-hidden="true" />
-                Run Audit (Read-only)
+                {isAuthPreview ? 'Run Audit (Disabled)' : 'Run Audit (Read-only)'}
               </button>
-              <button
-                type="button"
-                onClick={onPromptSignIn}
-                className="text-xs font-medium text-[#A66A14] dark:text-[#E2A44D] hover:underline whitespace-nowrap"
-              >
-                {demoAccountAction}
-              </button>
+              {isDemoWorkspace && (
+                <button
+                  type="button"
+                  onClick={onPromptSignIn}
+                  className="text-xs font-medium text-[#A66A14] dark:text-[#E2A44D] hover:underline whitespace-nowrap"
+                >
+                  {demoAccountAction}
+                </button>
+              )}
             </div>
           </Squircle>
         </div>
@@ -385,7 +399,7 @@ export function CurriculumAuditPanel({
       )}
 
       {/* Empty Authenticated State */}
-      {!loadingAudit && !activeAudit && !isDemoWorkspace && (
+      {!loadingAudit && !activeAudit && !isDemoWorkspace && !isAuthPreview && (
         <div className="relative">
           <Squircle
             radius={18}

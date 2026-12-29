@@ -275,9 +275,9 @@ export const SpacesHome = memo(function SpacesHome({
               )}
             </h1>
             <p className="text-sm text-[#52525B] dark:text-[#9CA3AF] leading-relaxed max-w-xl">
-              Select a subject space to open its grounded Q&amp;A studio, curriculum
-              audit, and PDF reader—or create a new space and upload your coursework
-              PDFs to begin.
+              {isAuthPreview
+                ? 'Select a subject space to inspect it, or create a personal space to test sign-in and space management.'
+                : 'Select a subject space to open its grounded Q&A studio, curriculum audit, and PDF reader—or create a new space and upload your coursework PDFs to begin.'}
             </p>
             {isAuthPreview && (
               <div
@@ -698,7 +698,9 @@ export const SpacesHome = memo(function SpacesHome({
                       Create new space
                     </div>
                     <p className="text-xs text-[#71717A] dark:text-[#8E92A4] leading-relaxed">
-                      Name a course or subject, upload your PDFs, and start grounded Q&amp;A.
+                      {isAuthPreview
+                        ? 'Name a course or subject to test creating and managing personal spaces.'
+                        : 'Name a course or subject, upload your PDFs, and start grounded Q&A.'}
                     </p>
                   </div>
                 </Squircle>
@@ -778,7 +780,7 @@ export const SpacesHome = memo(function SpacesHome({
             {/* Existing Workspace Cards */}
             {allSpaces.map((ws) => {
               const artwork = detectSubjectArtwork({ workspaceName: ws.name });
-              const needsSources = !ws.is_demo && ws.source_count === 0;
+              const needsSources = !isAuthPreview && !ws.is_demo && ws.source_count === 0;
               const dateLabel = formatShortDate(ws.updated_at);
 
               return (
@@ -831,11 +833,17 @@ export const SpacesHome = memo(function SpacesHome({
                           {ws.name}
                         </h2>
                         <p className="text-xs text-[#71717A] dark:text-[#8E92A4]">
-                          {needsSources
-                            ? 'Open to upload your syllabus, notes, or PYQs'
-                            : ws.is_demo
-                              ? 'Pre-seeded coursework with Q&A & Curriculum Audit'
-                              : 'Grounded chat, citations & syllabus coverage'}
+                          {isAuthPreview
+                            ? ws.is_demo
+                              ? ws.source_count === 0
+                                ? 'No sample PDFs · Q&A & audits disabled'
+                                : 'Read-only preview · Q&A & audits disabled'
+                              : 'Personal test space · Uploads, Q&A & audits disabled'
+                            : needsSources
+                              ? 'Open to upload your syllabus, notes, or PYQs'
+                              : ws.is_demo
+                                ? 'Pre-seeded coursework with Q&A & Curriculum Audit'
+                                : 'Grounded chat, citations & syllabus coverage'}
                         </p>
                       </div>
 
@@ -921,7 +929,9 @@ export const SpacesHome = memo(function SpacesHome({
                   Create your first study space
                 </p>
                 <p className="text-xs text-[#71717A] dark:text-[#8E92A4] max-w-md mx-auto">
-                  Add a course or project space, upload your PDFs, and start grounded Q&amp;A.
+                  {isAuthPreview
+                    ? 'Create a personal space to test sign-in and space management.'
+                    : 'Add a course or project space, upload your PDFs, and start grounded Q&A.'}
                 </p>
                 <div className="relative inline-block">
                   <Squircle
@@ -995,7 +1005,9 @@ export const SpacesHome = memo(function SpacesHome({
                 Start from a discipline
               </h2>
               <p className="text-xs text-[#71717A] dark:text-[#8E92A4]">
-                Launch a tailored space with matched studio artwork and immediately upload your PDFs.
+                {isAuthPreview
+                  ? 'Launch a tailored space to test creating and managing personal spaces.'
+                  : 'Launch a tailored space with matched studio artwork and immediately upload your PDFs.'}
               </p>
             </div>
           </div>
@@ -1124,7 +1136,9 @@ export const SpacesHome = memo(function SpacesHome({
                     {showPersonalLoading
                       ? 'Your space will open once your account and spaces are ready.'
                       : user
-                        ? 'Add your PDFs after creating the space.'
+                        ? isAuthPreview
+                          ? 'PDF uploads, Q&A, and audits are disabled in this preview.'
+                          : 'Add your PDFs after creating the space.'
                         : 'Sign in or create an account to save this space.'}
                   </p>
                 </div>
@@ -1155,7 +1169,9 @@ export const SpacesHome = memo(function SpacesHome({
                       {creating
                         ? 'Creating…'
                         : user
-                          ? 'Create & Add Sources'
+                          ? isAuthPreview
+                            ? 'Create Space'
+                            : 'Create & Add Sources'
                           : 'Continue'}
                     </Squircle>
                   </div>

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import jwt
 import pytest
@@ -11,7 +11,9 @@ from fastapi.testclient import TestClient
 
 from app.core.auth import NeonAuthVerifier
 from app.core.config import DEMO_WORKSPACE_ID, RESERVED_DEMO_OWNER_ID, Settings
+from app.db.models import DocType
 from app.repositories.memory import InMemoryPhase1Store
+from app.repositories.protocols import DemoSeedSourceSpec
 from preview_api.app import PreviewConfig, create_preview_app, load_preview_config
 
 ISSUER = "https://aura-auth-picker-preview.vercel.app"
@@ -251,3 +253,81 @@ async def test_workspace_crud_cross_owner_isolation_and_demo_read_only():
     assert renamed.json()["name"] == "Algorithms II"
     assert client.delete(f"/preview-api/workspaces/{ws_id}", headers=hdr_a).status_code == 204
     assert client.get(f"/preview-api/workspaces/{ws_id}", headers=hdr_a).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_preview_demo_workspace_reports_zero_counts_even_with_nonzero_db_record():
+    client, store, sign = _build_client()
+    await store.seed_demo_workspace(
+        workspace_id=UUID(DEMO_WORKSPACE_ID),
+        workspace_name="Demo Preview",
+        sources=[
+            DemoSeedSourceSpec(
+                source_id=uuid4(),
+                filename="stale_demo.pdf",
+                doc_type=DocType.NOTES,
+                sha256="a" * 64,
+                object_key="demo/stale_demo.pdf",
+                size_bytes=4096,
+                total_pages=3,
+                extraction_summary={"embedded_pages": 3, "ocr_pages": 0},
+                chunks=[],
+            )
+        ],
+    )
+    raw_demo = await store.get_workspace(UUID(DEMO_WORKSPACE_ID), None, allow_demo=True)
+    assert raw_demo is not None
+    assert raw_demo.source_count == 1
+    assert raw_demo.storage_used_bytes == 4096
+
+    demo_resp = client.get(f"/preview-api/workspaces/{DEMO_WORKSPACE_ID}")
+    assert demo_resp.status_code == 200
+    demo_json = demo_resp.json()
+    assert set(demo_json.keys()) == {
+        "id",
+        "name",
+        "is_demo",
+        "source_count",
+        "storage_used_bytes",
+        "created_at",
+        "updated_at",
+    }
+    assert demo_json["is_demo"] is True
+    assert demo_json["source_count"] == 0
+    assert demo_json["storage_used_bytes"] == 0
+    assert client.get(f"/preview-api/workspaces/{DEMO_WORKSPACE_ID}/sources").json() == {"items": []}
+
+    # Underlying store record must remain untouched (no DB writes).
+    raw_demo_after = await store.get_workspace(UUID(DEMO_WORKSPACE_ID), None, allow_demo=True)
+    assert raw_demo_after is not None
+    assert raw_demo_after.source_count == 1
+    assert raw_demo_after.storage_used_bytes == 4096
+
+    # Personal (non-demo) workspace metadata continues to reflect real DB counts and bytes.
+    token_a = sign("owner-a", email="a@aura.test")
+    hdr_a = {"Authorization": f"Bearer {token_a}"}
+    personal = await store.create_workspace("owner-a", "Personal Space")
+    acquired = await store.acquire_or_create_stored_object(
+        sha256="b" * 64,
+        size_bytes=2048,
+        object_key="personal/notes.pdf",
+    )
+    await store.mark_stored_object_ready_and_create_source(
+        stored_object_id=acquired.stored_object.id,
+        workspace_id=personal.id,
+        owner_id="owner-a",
+        filename="notes.pdf",
+        doc_type=DocType.NOTES,
+    )
+    personal_get = client.get(f"/preview-api/workspaces/{personal.id}", headers=hdr_a)
+    assert personal_get.status_code == 200
+    assert personal_get.json()["is_demo"] is False
+    assert personal_get.json()["source_count"] == 1
+    assert personal_get.json()["storage_used_bytes"] == 2048
+
+    personal_list = client.get("/preview-api/workspaces", headers=hdr_a)
+    assert personal_list.status_code == 200
+    assert personal_list.json()["items"][0]["source_count"] == 1
+    assert personal_list.json()["items"][0]["storage_used_bytes"] == 2048
+    # Guardrail for deleting personal workspace with stored objects stays active.
+    assert client.delete(f"/preview-api/workspaces/{personal.id}", headers=hdr_a).status_code == 501

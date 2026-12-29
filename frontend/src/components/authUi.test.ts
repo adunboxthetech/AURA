@@ -4,6 +4,9 @@ import { register } from 'node:module';
 register(
   `data:text/javascript,${encodeURIComponent(`
     export async function load(url, context, nextLoad) {
+      if (url.includes('?url')) {
+        return { format: 'module', shortCircuit: true, source: 'export default "/stub-worker.mjs";' };
+      }
       if (url.endsWith('.webp') || url.endsWith('.png') || url.endsWith('.svg')) {
         return { format: 'module', shortCircuit: true, source: 'export default "/stub-asset";' };
       }
@@ -26,6 +29,9 @@ import type { Workspace } from '../types/contracts';
 
 const { AuthModal } = await import('./AuthModal');
 const { ChatPanel } = await import('./ChatPanel');
+const { CurriculumAuditPanel } = await import('./CurriculumAuditPanel');
+const { PdfViewerPane } = await import('./PdfViewerPane');
+const { SourcesPanel } = await import('./SourcesPanel');
 const { SpacesHome } = await import('./SpacesHome');
 const { TopBar } = await import('./TopBar');
 
@@ -1041,6 +1047,270 @@ test('AuthModal renders desktop Google popup waiting, closed hint, verifying, an
   );
   assert.match(cancelledNoticeHtml, /Google sign-in was cancelled/);
   assert.match(cancelledNoticeHtml, /role="status"/);
+});
+
+test('isolated auth preview keeps true zero counts and shows honest disabled copy across card and workspace', () => {
+  const emptyPreviewDemo: Workspace = {
+    ...DEMO_WS,
+    name: 'CS701 · Auth & Spaces Preview (Read-only Demo)',
+    source_count: 0,
+    storage_used_bytes: 0,
+  };
+  const emptyPersonal: Workspace = {
+    id: '00000000-0000-4000-8000-000000000099',
+    name: 'Algorithms',
+    is_demo: false,
+    source_count: 0,
+    storage_used_bytes: 0,
+    created_at: '2026-12-01T00:00:00.000Z',
+    updated_at: '2026-12-01T00:00:00.000Z',
+  };
+
+  // SpacesHome cards in isolated auth preview
+  const previewHomeHtml = renderToStaticMarkup(
+    createElement(SpacesHome, {
+      auth: {
+        status: 'verified_ready',
+        user: { id: 'u1', email: 'student@uni.edu' },
+        webSearchAvailable: false,
+        spaces: [emptyPersonal],
+      },
+      demo: { status: 'ready', workspace: emptyPreviewDemo },
+      user: { id: 'u1', email: 'student@uni.edu' },
+      demoWorkspace: emptyPreviewDemo,
+      ownedWorkspaces: [emptyPersonal],
+      isAuthPreview: true,
+      onOpenSpace: noop,
+      onCreateSpace: asyncNoop,
+      onDeleteSpace: asyncNoop,
+      onRequestAuthForSpace: noop,
+      onOpenAuthModal: noop,
+    }),
+  );
+  assert.match(previewHomeHtml, /Isolated auth preview\./);
+  assert.match(previewHomeHtml, /0 sources/);
+  assert.match(previewHomeHtml, /No sample PDFs · Q&amp;A &amp; audits disabled/);
+  assert.match(previewHomeHtml, /Personal test space · Uploads, Q&amp;A &amp; audits disabled/);
+  assert.doesNotMatch(previewHomeHtml, /Pre-seeded coursework with Q&amp;A &amp; Curriculum Audit/);
+  assert.doesNotMatch(previewHomeHtml, /Open to upload your syllabus, notes, or PYQs/);
+  assert.doesNotMatch(previewHomeHtml, />Add sources</);
+
+  // Real/non-preview demo card copy remains intact
+  const normalHomeHtml = renderToStaticMarkup(
+    createElement(SpacesHome, {
+      auth: { status: 'guest' },
+      demo: { status: 'ready', workspace: DEMO_WS },
+      user: null,
+      demoWorkspace: DEMO_WS,
+      ownedWorkspaces: [],
+      onOpenSpace: noop,
+      onCreateSpace: asyncNoop,
+      onDeleteSpace: asyncNoop,
+      onRequestAuthForSpace: noop,
+      onOpenAuthModal: noop,
+    }),
+  );
+  assert.match(normalHomeHtml, /Pre-seeded coursework with Q&amp;A &amp; Curriculum Audit/);
+  assert.match(normalHomeHtml, /2 sources/);
+  assert.doesNotMatch(normalHomeHtml, /Isolated auth preview\./);
+
+  // SourcesPanel in preview (demo & personal) vs normal demo
+  const baseSourcesProps = {
+    previews: [],
+    loading: false,
+    onChoosePages: noop,
+    onClosePreview: noop,
+    sources: [],
+    selectedSourceIds: null,
+    activeViewerSourceId: null,
+    quotaUsage: { sourceCount: 0, storageBytes: 0 },
+    onToggleSelectSource: noop,
+    onSelectAllReady: noop,
+    onOpenSourceInViewer: noop,
+    onOpenUploadModal: noop,
+    onQuickDropUpload: asyncNoop,
+    onRetrySource: asyncNoop,
+    onDeleteSource: asyncNoop,
+    demoAccountAction: 'Sign in',
+    onPromptSignIn: noop,
+  };
+  const previewDemoSourcesHtml = renderToStaticMarkup(
+    createElement(SourcesPanel, {
+      ...baseSourcesProps,
+      isDemoWorkspace: true,
+      isAuthPreview: true,
+    }),
+  );
+  assert.match(previewDemoSourcesHtml, /Read-only preview/);
+  assert.match(previewDemoSourcesHtml, /PDF uploads, OCR, Q&amp;A, and audits are disabled in this preview\./);
+  assert.match(previewDemoSourcesHtml, /No sample PDFs in this preview\./);
+  assert.match(previewDemoSourcesHtml, />Sign in</);
+  assert.doesNotMatch(previewDemoSourcesHtml, /Use a personal space to upload PDFs/);
+  assert.doesNotMatch(previewDemoSourcesHtml, /No PDFs in this space yet/);
+
+  const previewPersonalSourcesHtml = renderToStaticMarkup(
+    createElement(SourcesPanel, {
+      ...baseSourcesProps,
+      isDemoWorkspace: false,
+      isAuthPreview: true,
+    }),
+  );
+  assert.match(previewPersonalSourcesHtml, /Preview space/);
+  assert.match(previewPersonalSourcesHtml, /No PDFs in this preview\./);
+  assert.doesNotMatch(previewPersonalSourcesHtml, />Upload PDF</);
+  assert.doesNotMatch(previewPersonalSourcesHtml, /0\/10 files/);
+
+  const normalDemoSourcesHtml = renderToStaticMarkup(
+    createElement(SourcesPanel, {
+      ...baseSourcesProps,
+      isDemoWorkspace: true,
+    }),
+  );
+  assert.match(normalDemoSourcesHtml, /Read-only demo notebook/);
+  assert.match(normalDemoSourcesHtml, /Use a personal space to upload PDFs/);
+
+  // ChatPanel in preview (demo & personal) vs normal empty state
+  const baseChatProps = {
+    webAvailable: false,
+    pendingUpload: false,
+    previewOnly: false,
+    loadingSources: false,
+    onAddPdf: noop,
+    onChoosePages: noop,
+    workspaceId: emptyPreviewDemo.id,
+    theme: 'dark' as const,
+    workspaceName: emptyPreviewDemo.name,
+    sources: [],
+    selectedSourceIds: null,
+    conversations: [],
+    activeConversationId: null,
+    messages: [],
+    isStreaming: false,
+    streamStatus: null,
+    streamError: null,
+    onSelectConversation: noop,
+    onNewConversation: noop,
+    onDeleteConversation: asyncNoop,
+    onDeleteUserMessage: asyncNoop,
+    onSendQuestion: asyncNoop,
+    preferredProvider: 'default' as const,
+    allowWebSearch: false,
+    onChangePreferredProvider: noop,
+    onToggleWebSearch: noop,
+    onRetryWithWebSearch: asyncNoop,
+    onStopStreaming: noop,
+    onCitationClick: noop,
+  };
+  const previewDemoChatHtml = renderToStaticMarkup(
+    createElement(ChatPanel, {
+      ...baseChatProps,
+      isDemoWorkspace: true,
+      isAuthPreview: true,
+    }),
+  );
+  assert.match(previewDemoChatHtml, /Q&amp;A unavailable in preview/);
+  assert.match(previewDemoChatHtml, /No sample PDFs are loaded\. Uploads, Q&amp;A, and audits are disabled\./);
+  assert.match(previewDemoChatHtml, /placeholder="Q&amp;A is disabled in this preview"/);
+  assert.match(previewDemoChatHtml, /<textarea[^>]*disabled=""/);
+  assert.match(previewDemoChatHtml, /aria-label="New Chat"[^>]*disabled=""/);
+  assert.doesNotMatch(previewDemoChatHtml, /Add a PDF to start/);
+  assert.doesNotMatch(previewDemoChatHtml, /Add a PDF to chat/);
+
+  const previewPersonalChatHtml = renderToStaticMarkup(
+    createElement(ChatPanel, {
+      ...baseChatProps,
+      isDemoWorkspace: false,
+      isAuthPreview: true,
+    }),
+  );
+  assert.match(previewPersonalChatHtml, /Q&amp;A unavailable in preview/);
+  assert.match(previewPersonalChatHtml, /Use this space to test sign-in\. Uploads, Q&amp;A, and audits are disabled\./);
+  assert.doesNotMatch(previewPersonalChatHtml, />Add PDF</);
+  assert.doesNotMatch(previewPersonalChatHtml, /Add a PDF to start/);
+
+  const normalEmptyChatHtml = renderToStaticMarkup(
+    createElement(ChatPanel, {
+      ...baseChatProps,
+      isDemoWorkspace: true,
+    }),
+  );
+  assert.match(normalEmptyChatHtml, /Add a PDF to start/);
+  assert.match(normalEmptyChatHtml, /Add a PDF to chat…/);
+
+  // CurriculumAuditPanel in preview (demo & personal) vs normal demo
+  const baseAuditProps = {
+    sources: [],
+    activeAudit: null,
+    loadingAudit: false,
+    runningAudit: false,
+    auditError: null,
+    onRunAudit: asyncNoop,
+    onCitationClick: noop,
+    demoAccountAction: 'Sign in',
+    onPromptSignIn: noop,
+  };
+  const previewDemoAuditHtml = renderToStaticMarkup(
+    createElement(CurriculumAuditPanel, {
+      ...baseAuditProps,
+      isDemoWorkspace: true,
+      isAuthPreview: true,
+    }),
+  );
+  assert.match(previewDemoAuditHtml, /Curriculum Audit unavailable in preview/);
+  assert.match(previewDemoAuditHtml, /No pre-seeded audit or sample PDFs are loaded/);
+  assert.match(previewDemoAuditHtml, /Run Audit \(Disabled\)/);
+  assert.match(previewDemoAuditHtml, />Sign in</);
+  assert.doesNotMatch(previewDemoAuditHtml, /CS701_Syllabus_2026\.pdf/);
+
+  const previewPersonalAuditHtml = renderToStaticMarkup(
+    createElement(CurriculumAuditPanel, {
+      ...baseAuditProps,
+      isDemoWorkspace: false,
+      isAuthPreview: true,
+    }),
+  );
+  assert.match(previewPersonalAuditHtml, /Curriculum Audit unavailable in preview/);
+  assert.doesNotMatch(previewPersonalAuditHtml, /Upload a ready PDF tagged/);
+  assert.doesNotMatch(previewPersonalAuditHtml, /Ready to map your syllabus/);
+
+  const normalDemoAuditHtml = renderToStaticMarkup(
+    createElement(CurriculumAuditPanel, {
+      ...baseAuditProps,
+      isDemoWorkspace: true,
+    }),
+  );
+  assert.match(normalDemoAuditHtml, /Pre-seeded Read-Only Curriculum Audit/);
+  assert.match(normalDemoAuditHtml, /CS701_Syllabus_2026\.pdf/);
+
+  // PdfViewerPane empty state in preview vs normal
+  const baseViewerProps = {
+    apiClient: {} as never,
+    workspaceId: emptyPreviewDemo.id,
+    sources: [],
+    onChoosePages: noop,
+    onOpenChat: noop,
+    activeSourceId: null,
+    activePage: 1,
+    activeCitation: null,
+    onSelectSource: noop,
+    onPageChange: noop,
+    onClearCitation: noop,
+  };
+  const previewViewerHtml = renderToStaticMarkup(
+    createElement(PdfViewerPane, {
+      ...baseViewerProps,
+      isAuthPreview: true,
+    }),
+  );
+  assert.match(previewViewerHtml, /No PDFs in this preview/);
+  assert.match(previewViewerHtml, /PDF uploads, citations, and sample documents are disabled in this preview\./);
+  assert.doesNotMatch(previewViewerHtml, /Select a source from the left rail/);
+
+  const normalViewerHtml = renderToStaticMarkup(
+    createElement(PdfViewerPane, baseViewerProps),
+  );
+  assert.match(normalViewerHtml, /No PDF document open/);
+  assert.match(normalViewerHtml, /Select a source from the left rail/);
 });
 
 test('visible UI files contain no provider names, token jargon, or env keys in account copy', () => {

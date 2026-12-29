@@ -30,6 +30,7 @@ interface SourcesPanelProps {
   onClosePreview: (id: string) => void;
   sources: SourceDocument[];
   isDemoWorkspace: boolean;
+  isAuthPreview?: boolean;
   /** null means all ready sources are included; array means explicit selection */
   selectedSourceIds: string[] | null;
   activeViewerSourceId: string | null;
@@ -196,6 +197,7 @@ export const SourcesPanel = memo(function SourcesPanel({
   previews, loading, onChoosePages, onClosePreview,
   sources,
   isDemoWorkspace,
+  isAuthPreview = false,
   selectedSourceIds,
   activeViewerSourceId,
   quotaUsage,
@@ -228,7 +230,7 @@ export const SourcesPanel = memo(function SourcesPanel({
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    if (isDemoWorkspace) return;
+    if (isDemoWorkspace || isAuthPreview) return;
     setDropError(null);
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
@@ -300,7 +302,7 @@ export const SourcesPanel = memo(function SourcesPanel({
             <PanelLeftOpen className="w-4 h-4" aria-hidden="true" />
           </button>
         )}
-        {!isDemoWorkspace && (
+        {!isDemoWorkspace && !isAuthPreview && (
           <button
             type="button"
             onClick={onOpenUploadModal}
@@ -349,7 +351,7 @@ export const SourcesPanel = memo(function SourcesPanel({
         highlighted={isDragging}
         aria-label="Workspace PDF sources"
         onDragOver={(e: React.DragEvent) => {
-          if (isDemoWorkspace) return;
+          if (isDemoWorkspace || isAuthPreview) return;
           e.preventDefault();
           if (!isDragging) setIsDragging(true);
         }}
@@ -390,7 +392,7 @@ export const SourcesPanel = memo(function SourcesPanel({
 
       {/* Primary Add Source Action / Read-Only Notice (unified 12px horizontal rail inset) */}
       <div className="p-3 space-y-2.5 shrink-0">
-        {isDemoWorkspace ? (
+        {isDemoWorkspace || isAuthPreview ? (
           <div className="relative">
             <Squircle
               as="div"
@@ -400,23 +402,33 @@ export const SourcesPanel = memo(function SourcesPanel({
             >
               <div className="flex items-center gap-2 text-xs font-medium text-[#3F3F46] dark:text-[#D4D4D8]">
                 <Lock className="w-3.5 h-3.5 text-[#71717A] shrink-0" aria-hidden="true" />
-                <span>Read-only demo notebook</span>
+                <span>
+                  {isAuthPreview
+                    ? isDemoWorkspace
+                      ? 'Read-only preview'
+                      : 'Preview space'
+                    : 'Read-only demo notebook'}
+                </span>
               </div>
               <p className="text-[11px] text-[#71717A] dark:text-[#8E92A4] leading-relaxed">
-                Use a personal space to upload PDFs (up to 40 MB · 500p · 40 OCR pages).
+                {isAuthPreview
+                  ? 'PDF uploads, OCR, Q&A, and audits are disabled in this preview.'
+                  : 'Use a personal space to upload PDFs (up to 40 MB · 500p · 40 OCR pages).'}
               </p>
-              <div className="relative pt-0.5">
-                <Squircle
-                  as="button"
-                  radius={9}
-                  surface="keycap"
-                  type="button"
-                  onClick={onPromptSignIn}
-                  className="w-full py-1.5 px-3 text-xs font-medium text-[#141518] dark:text-[#F4F4F5] bg-white dark:bg-[#141417] hover:bg-black/[0.03] dark:hover:bg-[#1B1B1F] active:translate-y-[0.5px] transition-all"
-                >
-                  {demoAccountAction}
-                </Squircle>
-              </div>
+              {isDemoWorkspace && (
+                <div className="relative pt-0.5">
+                  <Squircle
+                    as="button"
+                    radius={9}
+                    surface="keycap"
+                    type="button"
+                    onClick={onPromptSignIn}
+                    className="w-full py-1.5 px-3 text-xs font-medium text-[#141518] dark:text-[#F4F4F5] bg-white dark:bg-[#141417] hover:bg-black/[0.03] dark:hover:bg-[#1B1B1F] active:translate-y-[0.5px] transition-all"
+                  >
+                    {demoAccountAction}
+                  </Squircle>
+                </div>
+              )}
             </Squircle>
           </div>
         ) : (
@@ -519,7 +531,13 @@ export const SourcesPanel = memo(function SourcesPanel({
               aria-hidden="true"
             />
             <p className="text-xs text-[#71717A] dark:text-[#8E92A4]">
-              {loading ? 'Loading PDFs…' : 'No PDFs in this space yet.'}
+              {loading
+                ? 'Loading PDFs…'
+                : isAuthPreview
+                  ? isDemoWorkspace
+                    ? 'No sample PDFs in this preview.'
+                    : 'No PDFs in this preview.'
+                  : 'No PDFs in this space yet.'}
             </p>
           </div>
         ) : (
@@ -682,7 +700,7 @@ export const SourcesPanel = memo(function SourcesPanel({
       </div>
 
       {/* Quiet Quota Footer for Authenticated Users */}
-      {!isDemoWorkspace && (
+      {!isDemoWorkspace && !isAuthPreview && (
         <div className="px-4 py-3 border-t border-black/[0.05] dark:border-white/[0.06] space-y-1.5 shrink-0">
           <div className="flex items-center justify-between text-[11px] text-[#71717A] dark:text-[#8E92A4] tabular-nums">
             <span>

@@ -94,6 +94,18 @@ type StudioTab = 'chat' | 'audit';
 type MobilePane = 'sources' | 'studio' | 'pdf';
 type ThemeMode = 'dark' | 'light';
 
+function isPreviewApi(raw: string | undefined): boolean {
+  if (!raw?.trim()) return false;
+  try {
+    const path = new URL(raw, 'https://placeholder.invalid').pathname;
+    return path.replace(/\/+$/, '').endsWith('/preview-api');
+  } catch {
+    return false;
+  }
+}
+
+const usesPreviewApi = isPreviewApi(import.meta.env?.VITE_API_BASE_URL);
+
 function readInitialTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'dark';
   try {
@@ -245,6 +257,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
     setView('home');
   }, []);
 
+  const isAuthPreview = !apiClient.isOfflineDemo && usesPreviewApi;
   const coordinatorRef = useRef<AuthCoordinator | null>(null);
   if (!coordinatorRef.current) {
     coordinatorRef.current = new AuthCoordinator(apiClient, {
@@ -255,8 +268,9 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
         setStudioTab('chat');
         setMobilePane('studio');
         setView('studio');
-        setUploadOnboarding(onboarding);
-        setUploadModalOpen(onboarding);
+        const showUpload = onboarding && !isAuthPreview;
+        setUploadOnboarding(showUpload);
+        setUploadModalOpen(showUpload);
       },
       onAuthenticatedFromDemo: (firstSpace) => {
         setActiveWorkspaceId(firstSpace.id);
@@ -358,7 +372,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
       void loadPdfViewerPane().catch(() => {});
       void loadCurriculumAuditPanel().catch(() => {});
       void loadAuthModal().catch(() => {});
-      void loadUploadModal().catch(() => {});
+      if (!isAuthPreview) void loadUploadModal().catch(() => {});
     };
 
     const g = globalThis as typeof globalThis & {
@@ -373,7 +387,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
     }
     const timer = globalThis.setTimeout(warmSecondary, 180);
     return () => globalThis.clearTimeout(timer);
-  }, [apiClient.isOfflineDemo, accountLoading]);
+  }, [apiClient.isOfflineDemo, accountLoading, isAuthPreview]);
 
   /* Start demo metadata/detail and account restoration independently and in parallel */
   useEffect(() => {
@@ -1533,16 +1547,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
           user={user}
           demoWorkspace={demoWorkspace}
           ownedWorkspaces={ownedWorkspaces}
-          isAuthPreview={(() => {
-            const raw = import.meta.env?.VITE_API_BASE_URL;
-            if (typeof raw !== 'string' || !raw.trim()) return false;
-            try {
-              const p = new URL(raw, 'https://placeholder.invalid').pathname.replace(/\/+$/, '');
-              return p === '/preview-api' || p.endsWith('/preview-api');
-            } catch {
-              return false;
-            }
-          })()}
+          isAuthPreview={isAuthPreview}
           createError={createSpaceError}
           oauthNotice={oauthNotice}
           googleSignInEnabled={googleSignInEnabled}
@@ -1652,6 +1657,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
             }}
             sources={sources}
             isDemoWorkspace={isDemoWorkspace}
+            isAuthPreview={isAuthPreview}
             selectedSourceIds={selectedSourceIds}
             activeViewerSourceId={viewerSourceId}
             quotaUsage={quotaUsage}
@@ -1755,6 +1761,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
                 workspaceId={activeWorkspaceId}
                 workspaceName={activeWorkspace?.name ?? null}
                 isDemoWorkspace={isDemoWorkspace}
+                isAuthPreview={isAuthPreview}
                 userFirstName={verifiedFirstName}
                 sources={sources}
                 selectedSourceIds={selectedSourceIds}
@@ -1792,6 +1799,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
               <Suspense fallback={null}>
                 <CurriculumAuditPanel
                   isDemoWorkspace={isDemoWorkspace}
+                  isAuthPreview={isAuthPreview}
                   sources={sources}
                   activeAudit={activeAudit}
                   loadingAudit={loadingAudit}
@@ -1837,6 +1845,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
               apiClient={apiClient}
               workspaceId={activeWorkspaceId}
               sources={viewerSources}
+              isAuthPreview={isAuthPreview}
               onChoosePages={choosePages}
               onOpenChat={() => { setStudioTab('chat'); setMobilePane('studio'); }}
               conversationId={activeConversationId}

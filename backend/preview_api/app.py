@@ -370,12 +370,13 @@ class WorkspaceResponse(BaseModel):
 
     @classmethod
     def from_record(cls, rec: WorkspaceRecord) -> WorkspaceResponse:
+        # Preview `/sources` always serves `[]`, so demo metadata mirrors that empty view without DB writes.
         return cls(
             id=str(rec.id),
             name=rec.name,
             is_demo=rec.is_demo,
-            source_count=rec.source_count,
-            storage_used_bytes=rec.storage_used_bytes,
+            source_count=0 if rec.is_demo else rec.source_count,
+            storage_used_bytes=0 if rec.is_demo else rec.storage_used_bytes,
             created_at=rec.created_at,
             updated_at=rec.updated_at,
         )
