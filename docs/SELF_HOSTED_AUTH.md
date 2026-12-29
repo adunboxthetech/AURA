@@ -244,3 +244,19 @@ To eliminate the prior `VITE_API_BASE_URL=http://127.0.0.1:8000/api` preview iss
 - **Disabled in this $0 preview (`501 PREVIEW_FEATURE_UNAVAILABLE`):** PDF upload/OCR/object storage, source-grounded Q&A/LLM generation, persistent conversations, curriculum audit creation, and deleting workspaces with stored objects.
 - **Cookie-only return draft safety:** Because self-hosted Better Auth redirects cleanly with only a same-origin HttpOnly session cookie (no `neon_auth_session_verifier`), `AuthCoordinator` never auto-creates a pending space draft on a `cookie_return`. If a pending draft existed before returning (e.g., an abandoned Google attempt followed by Back/reload after another tab set a valid cookie), the draft is discarded with `0` write requests and a `draft_not_created` status notice guides the user to confirm their account and create the space from My Spaces. If `/get-session` returns `guest`, the pending draft is cleared with cookie guidance instead of auto-opening the signup modal.
 - **Live Ardia check:** Loaded `https://aura-auth-picker-preview.vercel.app/` with zero localhost or production requests (`200` on `/api/auth/get-session`, `/preview-api/demo/session`, and `/preview-api/workspaces/{demo}`), confirmed the visible **Isolated auth preview** limits notice, opened **Sign in → Continue with Google** (Google-only modal, 0 password/email inputs), and left a fresh `accounts.google.com/v3/signin/accountchooser` tab (`prompt=select_account`, exact callback URI) open for owner review.
+
+## Updating the isolated auth preview
+
+Use [the auth preview](https://aura-auth-picker-preview.vercel.app/) for Google sign-in, session recovery and workspace ownership. The normal Git preview can still run the offline demo. The two deployments update independently. The isolated site has no production data or PDF processing. Account deletion requires a full API ending in `/api` and is unavailable on this test site.
+
+1. Review the target commit, including its dependency scripts and auth handlers. Use a trusted copy of [the staging script](../scripts/stage_auth_preview.py). Keep this project disconnected from automatic PR deployments so unreviewed code cannot access test credentials.
+2. From the repository root, set `REVIEWED_SHA` to the full commit ID and run
+
+   ```sh
+   python3 scripts/stage_auth_preview.py --ref "$REVIEWED_SHA" --expect-sha "$REVIEWED_SHA"
+   ```
+
+3. In the printed temporary directory, run `vercel project inspect --non-interactive`. Verify the project is `aura-auth-picker-preview` (`prj_7tAYL0ypI8cPxZXrLtE9b0MERpWH`). Use the printed deploy command only for this project. Its `--prod` target owns the stable **test** URL registered with Google. The deployment metadata records `auraSourceSha`.
+4. Check that `/preview-api/health` returns `auth_preview`, then test the Google chooser, return to the same origin and session recovery in a new tab. Use the preview account only. Delete the temporary directory after verification.
+
+The script packages tracked files from the selected commit, including the OAuth callback and only the Python modules used by the preview. It combines the Singapore region and frontend headers with the isolated API rewrites. The remote build checks that Google and self-hosted auth are enabled, offline mode is off, and both services point at the test origin. It serves Vite's `dist` directory. Keep the database, OAuth credentials and SMTP configuration in the isolated project. Never copy production secrets into this deployment.
