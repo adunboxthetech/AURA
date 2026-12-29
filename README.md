@@ -10,9 +10,13 @@ For a scanned textbook, open **Add PDF** and choose a section of up to 40 consec
 
 ## Architecture and cost
 
-Vercel Hobby hosts the React/Vite frontend. Neon Free provides Postgres (`pgvector` + `tsvector`), S3-compatible object storage, and managed auth from day one. FastAPI runs as a Docker container on Azure Container Apps through the active Azure for Students period, then the same stateless image can move to Render Free or a comparable no-card host without migrating database or file storage. Free quotas and terms can change; the app must not auto-upgrade or silently incur charges.
+Vercel Hobby hosts the React/Vite frontend (`frontend/` root, region `sin1`). Neon Free provides Postgres (`pgvector` + `tsvector`) and S3-compatible object storage. [AURA](https://studywithaura.vercel.app) uses same-origin self-hosted Better Auth under `/api/auth` (with a dedicated Singapore Neon Postgres auth database and opt-in Brevo Free verified Gmail SMTP on port `587` STARTTLS, `80`/day cap), with a separate application database and Azure FastAPI container app (`aura-api-sg`) in Singapore. Code defaults remain `VITE_AUTH_MODE=managed`; see [deployment and recovery](docs/DEPLOYMENT.md) and [auth migration](docs/AUTH_MIGRATION.md) for operating details, historical reports, and live verification status. FastAPI runs as a stateless Docker container through the active Azure for Students period, then the same image can move to Render Free or a comparable no-card host without migrating database or file storage. Free quotas and terms can change; the app must not auto-upgrade or silently incur charges.
 
 [Open the hosted demo](https://studywithaura.vercel.app) · [Deployment, quotas and recovery](docs/DEPLOYMENT.md)
+
+### Your profile and account
+
+Create an account with your name and email, or use your Google profile. On mobile, Google sign-in continues in the same tab. Tap your name or **Account** to see your email. The [account deletion flow](docs/SELF_HOSTED_AUTH.md#account-deletion) requires a separate email code and permanently removes your AURA spaces and their contents.
 
 ## Read next
 
@@ -23,6 +27,8 @@ Vercel Hobby hosts the React/Vite frontend. Neon Free provides Postgres (`pgvect
 - [Technical stack](docs/TECH_STACK.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Google sign-in plan and rollout checklist](docs/GOOGLE_SIGN_IN.md)
+- [Self-hosted Better Auth (same-origin `/api/auth`, Google chooser, Brevo Free SMTP OTP/reset)](docs/SELF_HOSTED_AUTH.md)
+- [Auth migration runbook, cutover procedure, and historical rehearsals](docs/AUTH_MIGRATION.md)
 - [Development plan](docs/DEVELOPMENT_PLAN.md)
 - [Environment placeholders](.env.example)
 

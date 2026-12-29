@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -23,13 +25,41 @@ import {
   User,
 } from 'lucide-react';
 import type { AuthUser, Workspace } from '../types/contracts';
-import type { AuthModalSource, AuthUiState } from '../utils/authCoordinator';
+import type {
+  AuthModalSource,
+  AuthUiState,
+  EmailVerificationUiState,
+  LinkedAccountsUiState,
+  VerificationNoticeState,
+} from '../utils/authCoordinator';
+import { EmailVerificationOtpSection } from './EmailVerificationOtpSection';
+import { getDisplayLabel, getFirstName, normalizeVerifiedDisplayName, validateDisplayNameInput } from '../utils/displayName';
 import { Squircle } from './Squircle';
 import brandAdLogoUrl from '../assets/images/brand_ad_logo.webp';
+
+const LazyDeleteAccountDialog = lazy(() =>
+  import('./DeleteAccountDialog').then((m) => ({ default: m.DeleteAccountDialog })),
+);
 
 interface TopBarProps {
   view: 'home' | 'studio';
   isOfflineDemo: boolean;
+  authMode?: 'managed' | 'self_hosted';
+  googleSignInEnabled?: boolean;
+  emailVerificationEnabled?: boolean;
+  emailVerification?: EmailVerificationUiState;
+  verificationSending?: boolean;
+  verificationVerifying?: boolean;
+  verificationNotice?: VerificationNoticeState | null;
+  onSendVerificationCode?: (email: string) => Promise<{ ok: boolean; retryAfterSeconds?: number }>;
+  onVerifyEmailCode?: (email: string, otp: string) => Promise<{ ok: boolean; retryAfterSeconds?: number }>;
+  linkedAccounts?: LinkedAccountsUiState;
+  googleLinkPending?: boolean;
+  googleLinkError?: string | null;
+  onOpenAccountMenu?: () => void;
+  onConnectGoogle?: () => Promise<unknown>;
+  onUpdateDisplayName?: (name: string) => Promise<{ ok: boolean; message?: string }>;
+  onAccountDeleted?: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   authStatus: AuthUiState['status'];
@@ -51,6 +81,22 @@ interface TopBarProps {
 export const TopBar = memo(function TopBar({
   view,
   isOfflineDemo,
+  authMode = 'managed',
+  googleSignInEnabled = false,
+  emailVerificationEnabled = false,
+  emailVerification,
+  verificationSending = false,
+  verificationVerifying = false,
+  verificationNotice = null,
+  onSendVerificationCode,
+  onVerifyEmailCode,
+  linkedAccounts,
+  googleLinkPending = false,
+  googleLinkError = null,
+  onOpenAccountMenu,
+  onConnectGoogle,
+  onUpdateDisplayName,
+  onAccountDeleted,
   theme,
   onToggleTheme,
   authStatus,
@@ -77,8 +123,155 @@ export const TopBar = memo(function TopBar({
   const [newWsName, setNewWsName] = useState('');
   const [wsError, setWsError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [accountMenuPos, setAccountMenuPos] = useState<{ top: number; right: number }>({
+    top: 56,
+    right: 12,
+  });
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState('');
+  const [nameSaving, setNameSaving] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const accountTriggerRef = useRef<HTMLButtonElement>(null);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+
+  const syncAccountMenuPosition = useCallback(() => {
+    const trigger = accountTriggerRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    // The account button sits left of Sign out. Align to it only if both
+    // edges of the menu will still fit inside the viewport.
+    const width = accountMenuRef.current?.offsetWidth ?? 288;
+    const right = Math.round(Math.max(12, Math.min(
+      window.innerWidth - rect.right, window.innerWidth - width - 12,
+    )));
+    const top = Math.round(rect.bottom + 8);
+    setAccountMenuPos({ top, right });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!accountMenuOpen) return;
+    syncAccountMenuPosition();
+    window.addEventListener('resize', syncAccountMenuPosition);
+    window.addEventListener('scroll', syncAccountMenuPosition, true);
+    return () => {
+      window.removeEventListener('resize', syncAccountMenuPosition);
+      window.removeEventListener('scroll', syncAccountMenuPosition, true);
+    };
+  }, [accountMenuOpen, syncAccountMenuPosition]);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        !accountTriggerRef.current?.contains(target) &&
+        !accountMenuRef.current?.contains(target)
+      ) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAccountMenuOpen(false);
+        accountTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [accountMenuOpen]);
+
+  const isVerifiedUser = Boolean(
+    user &&
+      (authStatus === 'verified_list_pending' ||
+        authStatus === 'verified_ready' ||
+        authStatus === 'verified_list_error'),
+  );
+  const canDeleteAccount = Boolean(
+    !isOfflineDemo &&
+      authMode === 'self_hosted' &&
+      isVerifiedUser &&
+      user?.id &&
+      user.id !== '__demo__' &&
+      onAccountDeleted,
+  );
+  const verifiedDisplayName = user
+    ? normalizeVerifiedDisplayName(user.name, user.email)
+    : null;
+  const displayLabel = getDisplayLabel(user);
+  const accountLabel = (
+    <>
+      <span className="truncate min-w-0 sm:hidden">{getFirstName(user) ?? displayLabel}</span>
+      <span className="hidden sm:inline truncate min-w-0">{displayLabel}</span>
+    </>
+  );
+
+  useEffect(() => {
+    if (!user) {
+      setAccountMenuOpen(false);
+      setDeleteDialogOpen(false);
+    }
+    setEditingName(false);
+    setNameDraft('');
+    setNameError(null);
+    setNameSaving(false);
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!canDeleteAccount) {
+      setDeleteDialogOpen(false);
+    }
+  }, [canDeleteAccount]);
+
+  useEffect(() => {
+    if (!accountMenuOpen) {
+      setEditingName(false);
+      setNameError(null);
+      setNameSaving(false);
+    }
+  }, [accountMenuOpen]);
+
+  const showAccountMenu = Boolean(
+    !isOfflineDemo &&
+      ((googleSignInEnabled && onConnectGoogle) ||
+        (emailVerificationEnabled && onSendVerificationCode && onVerifyEmailCode) ||
+        canDeleteAccount ||
+        onUpdateDisplayName),
+  );
+
+  const handleSaveDisplayName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpdateDisplayName || nameSaving) return;
+    const checked = validateDisplayNameInput(nameDraft, {
+      emptyMessage: 'Enter a name to save.',
+    });
+    if (!checked.ok) {
+      setNameError(checked.message);
+      return;
+    }
+    setNameSaving(true);
+    setNameError(null);
+    try {
+      const res = await onUpdateDisplayName(checked.value);
+      if (res.ok) {
+        setEditingName(false);
+        setNameDraft('');
+      } else {
+        setNameError(res.message ?? 'Could not save your name right now.');
+      }
+    } catch {
+      setNameError('Could not save your name right now.');
+    } finally {
+      setNameSaving(false);
+    }
+  };
 
   const syncMenuPosition = useCallback(() => {
     const trigger = dropdownRef.current;
@@ -152,9 +345,11 @@ export const TopBar = memo(function TopBar({
   };
 
   const isCheckingAuth = authStatus === 'checking' && !user;
-  const showGuestActions = !user && !isCheckingAuth;
+  const isSessionPending = authStatus === 'session_pending_verification' && !user;
+  const showGuestActions = !user && !isCheckingAuth && !isSessionPending;
 
   return (
+    <>
     <header className="relative z-40 shrink-0 px-3 sm:px-4 select-none">
       <div className="h-14 flex items-center justify-between gap-2 sm:gap-4">
       {/* Zone 1: Brand Emblem + Wordmark + Studio Workspace Switcher */}
@@ -187,7 +382,9 @@ export const TopBar = memo(function TopBar({
               className="w-[72%] h-[72%] object-contain select-none pointer-events-none"
             />
           </Squircle>
-          <span className="font-serif text-[20px] font-medium tracking-tight text-[#141518] dark:text-[#F5F5F7] whitespace-nowrap">
+          <span className={`font-serif text-[20px] font-medium tracking-tight text-[#141518] dark:text-[#F5F5F7] whitespace-nowrap ${
+            view === 'studio' ? 'hidden sm:inline' : privacyDismissed ? 'hidden min-[420px]:inline' : 'hidden min-[375px]:inline'
+          }`}>
             AURA
           </span>
         </button>
@@ -195,13 +392,13 @@ export const TopBar = memo(function TopBar({
         {view === 'studio' && (
           <>
             <span
-              className="text-black/15 dark:text-white/15 shrink-0 font-light"
+              className="hidden min-[480px]:inline text-black/15 dark:text-white/15 shrink-0 font-light"
               aria-hidden="true"
             >
               /
             </span>
 
-            <div className="relative flex-1 md:flex-initial min-w-0" ref={dropdownRef}>
+            <div className="relative flex-1 md:flex-initial min-w-0 max-[480px]:min-w-8" ref={dropdownRef}>
               <button
                 type="button"
                 onClick={() => {
@@ -211,19 +408,21 @@ export const TopBar = memo(function TopBar({
                 aria-expanded={wsOpen}
                 aria-haspopup="menu"
                 aria-label="Switch workspace"
-                className="flex items-center gap-1.5 w-full md:w-auto max-w-full sm:max-w-[290px] md:max-w-[350px] px-2.5 py-1.5 rounded-xl text-xs sm:text-[13px] font-medium text-[#27272A] dark:text-[#E4E4E7] hover:bg-black/[0.045] dark:hover:bg-white/[0.06] transition-colors overflow-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+                title={activeWorkspace?.name ?? 'Switch workspace'}
+                className="flex items-center gap-1.5 w-full max-[480px]:w-8 max-[480px]:h-8 max-[480px]:justify-center max-[480px]:px-0 md:w-auto max-w-full sm:max-w-[290px] md:max-w-[350px] px-2.5 py-1.5 rounded-xl text-xs sm:text-[13px] font-medium text-[#27272A] dark:text-[#E4E4E7] hover:bg-black/[0.045] dark:hover:bg-white/[0.06] transition-colors overflow-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
               >
+                <LayoutGrid className="w-4 h-4 shrink-0 min-[480px]:hidden" aria-hidden="true" />
                 {activeWorkspace?.is_demo && (
                   <Lock
-                    className="w-3.5 h-3.5 text-[#71717A] dark:text-[#71717A] shrink-0"
+                    className="hidden min-[480px]:block w-3.5 h-3.5 text-[#71717A] dark:text-[#71717A] shrink-0"
                     aria-hidden="true"
                   />
                 )}
-                <span className="truncate min-w-0">
+                <span className="hidden min-[480px]:block truncate min-w-0">
                   {activeWorkspace?.name ?? 'Loading studio…'}
                 </span>
                 <ChevronDown
-                  className="w-3.5 h-3.5 text-[#71717A] shrink-0"
+                  className="hidden min-[480px]:block w-3.5 h-3.5 text-[#71717A] shrink-0"
                   aria-hidden="true"
                 />
               </button>
@@ -312,7 +511,11 @@ export const TopBar = memo(function TopBar({
               </div>
 
               {!user ? (
-                authStatus === 'checking' ? (
+                authStatus === 'session_pending_verification' ? (
+                  <p className="px-3.5 py-2 text-xs text-[#71717A] dark:text-[#9CA3AF]">
+                    Signed in · Loading spaces…
+                  </p>
+                ) : authStatus === 'checking' ? (
                   <p className="px-3.5 py-2 text-xs text-[#71717A] dark:text-[#9CA3AF]">
                     Checking your account…
                   </p>
@@ -509,23 +712,360 @@ export const TopBar = memo(function TopBar({
               className="h-8 w-[148px] sm:w-[196px] rounded-[11px] bg-black/[0.06] dark:bg-white/[0.08] animate-pulse"
             />
           </div>
+        ) : isSessionPending ? (
+          <div
+            role="status"
+            aria-live="polite"
+            aria-busy="true"
+            aria-label="Signed in · Loading spaces…"
+            className="h-8 inline-flex items-center gap-2 px-3 rounded-[11px] text-xs font-medium text-[#52525B] dark:text-[#D4D4D8] bg-black/[0.04] dark:bg-white/[0.06] whitespace-nowrap shrink-0"
+          >
+            <span
+              aria-hidden="true"
+              className="w-1.5 h-1.5 rounded-full bg-[#E2A44D] animate-pulse shrink-0"
+            />
+            <span className="sm:hidden">Signed in…</span>
+            <span className="hidden sm:inline">Signed in · Loading spaces…</span>
+          </div>
         ) : user ? (
-          <div className="flex items-center gap-2">
-            <span className="hidden sm:inline-flex items-center gap-1.5 text-xs text-[#52525B] dark:text-[#A1A1AA] max-w-[165px] truncate pl-1">
-              <User className="w-3.5 h-3.5 text-[#E2A44D] shrink-0" aria-hidden="true" />
-              <span className="truncate">{user.email}</span>
-            </span>
-            <div className="relative">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+            {showAccountMenu ? (
+              <>
+                <button
+                  ref={accountTriggerRef}
+                  type="button"
+                  aria-expanded={accountMenuOpen}
+                  aria-haspopup="menu"
+                  aria-label="Account menu"
+                  onClick={() => {
+                    const nextOpen = !accountMenuOpen;
+                    if (nextOpen) {
+                      syncAccountMenuPosition();
+                      onOpenAccountMenu?.();
+                    }
+                    setAccountMenuOpen(nextOpen);
+                  }}
+                  className="inline-flex items-center gap-1.5 h-8 px-2 sm:px-2.5 rounded-[11px] text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] hover:text-[#141518] dark:hover:text-white hover:bg-black/[0.045] dark:hover:bg-white/[0.06] transition-colors min-w-0 max-w-[116px] max-[375px]:max-w-[82px] sm:max-w-[190px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+                >
+                  <User className="hidden min-[375px]:block w-3.5 h-3.5 text-[#E2A44D] shrink-0" aria-hidden="true" />
+                  {accountLabel}
+                  <ChevronDown className="hidden min-[375px]:block w-3 h-3 text-[#71717A] shrink-0" aria-hidden="true" />
+                </button>
+                {accountMenuOpen &&
+                  typeof document !== 'undefined' &&
+                  createPortal(
+                    <div
+                      ref={accountMenuRef}
+                      style={{ top: accountMenuPos.top, right: accountMenuPos.right }}
+                      className="fixed z-[90] w-72 max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-5rem)] overflow-y-auto"
+                    >
+                      <Squircle
+                        as="div"
+                        radius={18}
+                        surface="modal"
+                        role="menu"
+                        aria-label="Account settings"
+                        className="w-full bg-white dark:bg-[#0A0A0B] p-3.5 space-y-3"
+                      >
+                        <div className="min-w-0 pb-2.5 border-b border-black/[0.06] dark:border-white/[0.08] space-y-2">
+                          <div className="min-w-0">
+                            {verifiedDisplayName ? (
+                              <>
+                                <div className="text-[13px] font-semibold text-[#141518] dark:text-[#F4F4F5] truncate">
+                                  {verifiedDisplayName}
+                                </div>
+                                {user.email && (
+                                  <div className="text-xs text-[#71717A] dark:text-[#9CA3AF] truncate mt-0.5">
+                                    {user.email}
+                                  </div>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <div className="text-[11px] font-medium text-[#71717A] dark:text-[#8E92A4]">
+                                  Signed in as
+                                </div>
+                                {user.email && (
+                                  <div className="text-xs font-medium text-[#141518] dark:text-[#F4F4F5] truncate mt-0.5">
+                                    {user.email}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+
+                          {onUpdateDisplayName && (
+                            editingName ? (
+                              <form onSubmit={(e) => void handleSaveDisplayName(e)} className="space-y-1.5 pt-0.5">
+                                <label htmlFor="aura-account-display-name" className="sr-only">
+                                  Display name
+                                </label>
+                                <input
+                                  id="aura-account-display-name"
+                                  type="text"
+                                  autoComplete="name"
+                                  maxLength={100}
+                                  autoFocus
+                                  disabled={nameSaving}
+                                  value={nameDraft}
+                                  onChange={(e) => {
+                                    setNameDraft(e.target.value);
+                                    if (nameError) setNameError(null);
+                                  }}
+                                  placeholder="e.g. Ananya Sen"
+                                  className="w-full px-2.5 py-1.5 text-xs bg-[#F8F7F4] dark:bg-black text-[#141518] dark:text-[#F4F4F5] border border-black/10 dark:border-white/12 rounded-lg focus:outline-none focus:border-[#D4943A] focus:ring-2 focus:ring-[#D4943A]/20"
+                                />
+                                {nameError && (
+                                  <p role="alert" className="text-[11px] text-red-700 dark:text-red-300 leading-snug">
+                                    {nameError}
+                                  </p>
+                                )}
+                                <div className="flex items-center justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={nameSaving}
+                                    onClick={() => {
+                                      setEditingName(false);
+                                      setNameError(null);
+                                    }}
+                                    className="px-2 py-1 text-[11px] font-medium text-[#71717A] hover:text-[#141518] dark:hover:text-white"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    disabled={nameSaving}
+                                    className="px-2.5 py-1 text-[11px] font-semibold text-white dark:text-[#111215] bg-[#141518] dark:bg-[#E2A44D] rounded-lg hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    {nameSaving ? 'Saving…' : 'Save'}
+                                  </button>
+                                </div>
+                              </form>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setNameDraft(verifiedDisplayName ?? '');
+                                  setNameError(null);
+                                  setEditingName(true);
+                                }}
+                                className="text-[11px] font-medium text-[#A66A14] dark:text-[#E2A44D] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A] rounded"
+                              >
+                                {verifiedDisplayName ? 'Edit name' : 'Add your name'}
+                              </button>
+                            )
+                          )}
+                        </div>
+
+                        {(() => {
+                          const canVerify = Boolean(
+                            emailVerificationEnabled && onSendVerificationCode && onVerifyEmailCode,
+                          );
+                          const canGoogle = Boolean(googleSignInEnabled && onConnectGoogle);
+                          const isGoogleLinked = Boolean(
+                            linkedAccounts?.status === 'ready' &&
+                              linkedAccounts.providers.includes('google'),
+                          );
+                          const isGoogleUnsupported = linkedAccounts?.status === 'unsupported';
+                          const isUnverified = emailVerification?.status === 'unverified';
+                          const showUnifiedSetup =
+                            canGoogle &&
+                            canVerify &&
+                            !isGoogleLinked &&
+                            !isGoogleUnsupported &&
+                            isUnverified;
+
+                          if (showUnifiedSetup && onSendVerificationCode && onVerifyEmailCode) {
+                            return (
+                              <div className="space-y-2.5">
+                                <div className="text-[11px] font-semibold text-[#8F5B12] dark:text-[#E2A44D]">
+                                  Set up Google sign-in
+                                </div>
+                                <div className="space-y-2">
+                                  <div className="flex items-center gap-2 text-[11px] font-semibold text-[#141518] dark:text-[#F4F4F5]">
+                                    <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-[#141518] text-white dark:bg-[#E2A44D] dark:text-[#111215] text-[10px]">
+                                      1
+                                    </span>
+                                    <span>Verify your email once</span>
+                                  </div>
+                                  <div className="pl-6">
+                                    <EmailVerificationOtpSection
+                                      id="aura-account-otp"
+                                      email={user.email}
+                                      verificationSending={verificationSending}
+                                      verificationVerifying={verificationVerifying}
+                                      verificationNotice={verificationNotice}
+                                      onSendVerificationCode={onSendVerificationCode}
+                                      onVerifyEmailCode={onVerifyEmailCode}
+                                      description="Send a one-time code to confirm your address before connecting Google."
+                                      compact
+                                    />
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2 text-[11px] text-[#71717A] dark:text-[#9CA3AF] pt-1 border-t border-black/[0.06] dark:border-white/[0.08]">
+                                  <span className="inline-flex items-center justify-center w-4 h-4 rounded-full border border-current text-[10px]">
+                                    2
+                                  </span>
+                                  <span>Connect Google (unlocks next)</span>
+                                </div>
+                              </div>
+                            );
+                          }
+
+                          return (
+                            <>
+                              {canVerify && onSendVerificationCode && onVerifyEmailCode && (
+                                <div
+                                  className={`space-y-2 ${canGoogle ? 'pb-2.5 border-b border-black/[0.06] dark:border-white/[0.08]' : ''}`}
+                                >
+                                  <div className="text-[11px] font-medium text-[#71717A] dark:text-[#8E92A4]">
+                                    Email verification
+                                  </div>
+                                  {!emailVerification ||
+                                  emailVerification.status === 'idle' ||
+                                  emailVerification.status === 'loading' ? (
+                                    <p className="text-xs text-[#71717A] dark:text-[#9CA3AF]">
+                                      Checking verification status…
+                                    </p>
+                                  ) : emailVerification.status === 'verified' ? (
+                                    <div className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300 font-medium">
+                                      <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
+                                      <span>Email verified</span>
+                                    </div>
+                                  ) : emailVerification.status === 'unsupported' ? (
+                                    <p className="text-xs text-[#71717A] dark:text-[#9CA3AF] leading-relaxed">
+                                      {emailVerification.message}
+                                    </p>
+                                  ) : emailVerification.status === 'error' ? (
+                                    <div className="space-y-2">
+                                      <p className="text-xs text-red-700 dark:text-red-300 leading-relaxed">
+                                        {emailVerification.message}
+                                      </p>
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenAccountMenu?.()}
+                                        className="text-xs font-semibold text-[#A66A14] dark:text-[#E2A44D] hover:underline"
+                                      >
+                                        Retry
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <EmailVerificationOtpSection
+                                      id="aura-account-otp"
+                                      email={user.email}
+                                      verificationSending={verificationSending}
+                                      verificationVerifying={verificationVerifying}
+                                      verificationNotice={verificationNotice}
+                                      onSendVerificationCode={onSendVerificationCode}
+                                      onVerifyEmailCode={onVerifyEmailCode}
+                                      description="Email not verified yet. Send a code to confirm your address."
+                                      compact
+                                    />
+                                  )}
+                                </div>
+                              )}
+
+                              {canGoogle && onConnectGoogle && (
+                                <div className="space-y-2">
+                                  <div className="text-[11px] font-medium text-[#71717A] dark:text-[#8E92A4]">
+                                    Google sign-in
+                                  </div>
+
+                                  {!linkedAccounts ||
+                                  linkedAccounts.status === 'idle' ||
+                                  linkedAccounts.status === 'loading' ? (
+                                    <p className="text-xs text-[#71717A] dark:text-[#9CA3AF]">
+                                      Checking connected sign-in methods…
+                                    </p>
+                                  ) : linkedAccounts.status === 'unsupported' ? (
+                                    <p className="text-xs text-[#71717A] dark:text-[#9CA3AF] leading-relaxed">
+                                      {linkedAccounts.message}
+                                    </p>
+                                  ) : linkedAccounts.status === 'error' ? (
+                                    <div className="space-y-2">
+                                      <p className="text-xs text-red-700 dark:text-red-300 leading-relaxed">
+                                        {linkedAccounts.message}
+                                      </p>
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenAccountMenu?.()}
+                                        className="text-xs font-semibold text-[#A66A14] dark:text-[#E2A44D] hover:underline"
+                                      >
+                                        Retry
+                                      </button>
+                                    </div>
+                                  ) : isGoogleLinked ? (
+                                    <div className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300 font-medium">
+                                      <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
+                                      <span>Google connected</span>
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-2">
+                                      <p className="text-[11px] text-[#71717A] dark:text-[#9CA3AF] leading-relaxed">
+                                        Connect the Google account matching your email address so you can sign in with Google next time.
+                                      </p>
+                                      {googleLinkError && (
+                                        <p role="alert" className="text-[11px] text-red-700 dark:text-red-300 leading-relaxed">
+                                          {googleLinkError}
+                                        </p>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={googleLinkPending}
+                                        aria-busy={googleLinkPending}
+                                        onClick={() => void onConnectGoogle()}
+                                        className="w-full h-9 px-3 rounded-xl text-xs font-semibold text-white dark:text-[#111215] bg-[#141518] dark:bg-[#F3F4F6] hover:bg-[#27272A] dark:hover:bg-white transition-colors disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+                                      >
+                                        {googleLinkPending ? 'Connecting Google…' : 'Connect Google'}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
+
+                        {canDeleteAccount && (
+                          <div className="pt-2.5 border-t border-black/[0.06] dark:border-white/[0.08]">
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setAccountMenuOpen(false);
+                                setDeleteDialogOpen(true);
+                              }}
+                              className="w-full min-h-[36px] px-2.5 py-2 rounded-xl flex items-center gap-2 text-xs font-medium text-red-700/85 dark:text-red-400/90 hover:text-red-700 dark:hover:text-red-300 hover:bg-red-500/[0.08] dark:hover:bg-red-500/[0.12] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500"
+                            >
+                              <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>Delete account</span>
+                            </button>
+                          </div>
+                        )}
+                      </Squircle>
+                    </div>,
+                    document.body,
+                  )}
+              </>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] min-w-0 max-w-[116px] sm:max-w-[185px] pl-1">
+                <User className="w-3.5 h-3.5 text-[#E2A44D] shrink-0" aria-hidden="true" />
+                {accountLabel}
+              </span>
+            )}
+            <div className="relative shrink-0">
               <Squircle
                 as="button"
                 radius={11}
                 surface="keycap"
                 type="button"
+                aria-label="Sign out"
+                title="Sign out"
                 onClick={() => void onSignOut()}
-                className="h-8 inline-flex items-center gap-1.5 px-3 text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] bg-white/85 dark:bg-[#111114] hover:bg-white dark:hover:bg-[#1A1A1E] active:translate-y-[0.5px] transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
+                className="h-8 inline-flex items-center gap-1.5 px-2.5 sm:px-3 text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] bg-white/85 dark:bg-[#111114] hover:bg-white dark:hover:bg-[#1A1A1E] active:translate-y-[0.5px] transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
               >
-                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                Sign out
+                <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Sign out</span>
               </Squircle>
             </div>
           </div>
@@ -588,6 +1128,20 @@ export const TopBar = memo(function TopBar({
         </div>
       )}
     </header>
+    {canDeleteAccount && user && deleteDialogOpen && (
+      <Suspense fallback={<div role="status" className="sr-only">Loading account deletion dialog…</div>}>
+        <LazyDeleteAccountDialog
+          open={deleteDialogOpen}
+          onClose={() => setDeleteDialogOpen(false)}
+          onDeleted={() => {
+            setDeleteDialogOpen(false);
+            onAccountDeleted?.();
+          }}
+          email={user.email ?? ''}
+        />
+      </Suspense>
+    )}
+    </>
   );
 });
 

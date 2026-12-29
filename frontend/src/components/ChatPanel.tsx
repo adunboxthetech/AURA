@@ -13,6 +13,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -39,6 +40,7 @@ import type {
   SourceDocument,
 } from '../types/contracts';
 import { DEMO_SUGGESTED_QUESTIONS } from '../api/mockAdapter';
+import { getFirstName } from '../utils/displayName';
 import { isSourceSearchable } from '../utils/validation';
 import {
   detectSubjectArtwork,
@@ -197,6 +199,8 @@ interface ChatPanelProps {
   theme: 'dark' | 'light';
   workspaceName: string | null;
   isDemoWorkspace: boolean;
+  isAuthPreview?: boolean;
+  userFirstName?: string | null;
   sources: SourceDocument[];
   /** null means all ready sources are included; array means explicit selection */
   selectedSourceIds: string[] | null;
@@ -229,12 +233,13 @@ const ANSWER_ENGINES = [
 function StudioSettings({
   webAvailable,
   isDemoWorkspace,
+  isAuthPreview = false,
   preferredProvider,
   allowWebSearch,
   onChangePreferredProvider,
   onToggleWebSearch,
 }: Pick<ChatPanelProps,
-  'isDemoWorkspace' | 'preferredProvider' | 'allowWebSearch'
+  'isDemoWorkspace' | 'isAuthPreview' | 'preferredProvider' | 'allowWebSearch'
   | 'webAvailable' | 'onChangePreferredProvider' | 'onToggleWebSearch'
 >) {
   const [open, setOpen] = useState(false);
@@ -285,7 +290,7 @@ function StudioSettings({
             aria-label="Studio settings"
             className="space-y-3 bg-[#FAF9F7] p-3 text-[#27272A] shadow-lg dark:bg-[#111113] dark:text-[#E4E4E7]"
           >
-            <fieldset disabled={isDemoWorkspace} className="space-y-1.5 disabled:opacity-60">
+            <fieldset disabled={isDemoWorkspace || isAuthPreview} className="space-y-1.5 disabled:opacity-60">
               <legend className="font-semibold">Answer Engine</legend>
               <div className="grid grid-cols-3 gap-1 rounded-lg bg-black/[0.04] p-0.5 dark:bg-white/[0.06]">
                 {ANSWER_ENGINES.map(({ value, label }) => (
@@ -321,10 +326,12 @@ function StudioSettings({
                 Only searches the web when your uploaded PDFs lack evidence.
               </p>
             </div>}
-            {isDemoWorkspace && (
+            {(isDemoWorkspace || isAuthPreview) && (
               <p className="flex items-center gap-1.5 text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
                 <Lock className="size-3 shrink-0" aria-hidden="true" />
-                Choose an answer engine in a personal space
+                {isAuthPreview
+                  ? 'Q&A and answer engines are disabled in this preview.'
+                  : 'Choose an answer engine in a personal space'}
               </p>
             )}
           </Squircle>
@@ -340,6 +347,8 @@ export const ChatPanel = memo(function ChatPanel({
   theme,
   workspaceName,
   isDemoWorkspace,
+  isAuthPreview = false,
+  userFirstName = null,
   sources,
   selectedSourceIds,
   conversations,
@@ -438,11 +447,16 @@ export const ChatPanel = memo(function ChatPanel({
   const partial = readySources.find(s => s.status !== 'ready' && (!selectedSourceIds || selectedSourceIds.includes(s.id)));
   const rangeId = previewId ?? failedScan?.id;
   const emptyTitle = loadingSources ? 'Opening your space…'
+    : isAuthPreview ? 'Q&A unavailable in preview'
     : readySources.length ? 'Select a PDF to chat'
     : pending ? 'Preparing your PDF for chat'
     : rangeId ? (previewOnly ? 'Reading on this device' : 'Choose pages to study')
     : canUseWebOnly ? 'Ask the web' : unreadable ? 'No readable text found' : 'Add a PDF to start';
   const emptyHint = loadingSources ? 'Checking your sources…'
+    : isAuthPreview
+      ? isDemoWorkspace
+        ? 'No sample PDFs are loaded. Uploads, Q&A, and audits are disabled.'
+        : 'Use this space to test sign-in. Uploads, Q&A, and audits are disabled.'
     : readySources.length ? 'Select a source in the Sources panel.'
     : pending ? canUseWebOnly ? 'Web is on. Until pages are available, answers will use web sources.'
       : 'Read now or draft a question. You can send it as soon as the first pages are searchable.'
@@ -450,7 +464,10 @@ export const ChatPanel = memo(function ChatPanel({
     : canUseWebOnly ? 'Answers will use web sources.'
     : unreadable ? 'Try a clearer scan or choose different pages from the original PDF.'
     : 'Chat uses your selected documents and links answers to their pages.';
-  const canChat = activeSourceCount > 0 || canUseWebOnly;
+  const canChat = !isAuthPreview && (activeSourceCount > 0 || canUseWebOnly);
+  const safeFirstName = !isDemoWorkspace && !loadingSources
+    ? getFirstName({ name: userFirstName, email: null })
+    : null;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -528,7 +545,7 @@ export const ChatPanel = memo(function ChatPanel({
               onChange={(e) => {
                 if (e.target.value) onSelectConversation(e.target.value);
               }}
-              className="max-w-[180px] text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] bg-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.07] rounded-lg px-2 py-1 focus:outline-none truncate cursor-pointer"
+              className="min-w-0 max-w-[180px] text-xs font-medium text-[#27272A] dark:text-[#E4E4E7] bg-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.07] rounded-lg px-2 py-1 focus:outline-none truncate cursor-pointer"
             >
               {conversations.length === 0 ? (
                 <option value="" className="dark:bg-[#0A0A0B]">
@@ -571,15 +588,17 @@ export const ChatPanel = memo(function ChatPanel({
           <button
             type="button"
             onClick={onNewConversation}
-            disabled={isStreaming}
+            aria-label="New Chat"
+            disabled={isStreaming || isAuthPreview}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[#52525B] dark:text-[#A1A1AA] hover:text-[#141518] dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.08] rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-40"
           >
             <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
-            New Chat
+            <span className="hidden min-[375px]:inline">New Chat</span>
           </button>
           <StudioSettings webAvailable={webAvailable}
             key={workspaceId}
             isDemoWorkspace={isDemoWorkspace}
+            isAuthPreview={isAuthPreview}
             preferredProvider={preferredProvider}
             allowWebSearch={allowWebSearch}
             onChangePreferredProvider={onChangePreferredProvider}
@@ -615,7 +634,7 @@ export const ChatPanel = memo(function ChatPanel({
                 aria-hidden="true"
                 data-testid="chat-subject-artwork"
                 data-subject={subjectArtwork.domain}
-                className="flex-1 min-h-[110px] max-h-[268px] w-full flex items-center justify-center select-none pointer-events-none"
+                className="flex-1 min-h-[110px] [@media(max-height:640px)]:min-h-[72px] max-h-[268px] w-full flex items-center justify-center select-none pointer-events-none"
               >
                 <motion.div
                   layoutId="aura-subject-sculpture"
@@ -688,25 +707,36 @@ export const ChatPanel = memo(function ChatPanel({
 
               {/* Clean High-Contrast Typography & Suggestions Tightly Anchored Beneath Sculpture */}
               <div className="w-full -mt-3 sm:-mt-2.5 space-y-2.5 sm:space-y-3 shrink-0 pb-1">
-                <div className="space-y-0.5">
+                <div className="space-y-0.5 min-w-0">
+                  {safeFirstName && (
+                    <p
+                      data-testid="chat-welcome-name"
+                      className="text-[11px] font-medium tracking-wide text-[#8F5B12] dark:text-[#E2A44D]/90 truncate max-w-full"
+                    >
+                      Ready to study,{' '}
+                      <span className="font-serif italic text-[13px]">
+                        {safeFirstName}?
+                      </span>
+                    </p>
+                  )}
                   <h2 className="font-serif text-[25px] sm:text-[29px] leading-[1.1] font-medium tracking-tight text-[#111215] dark:text-[#FAFAFA] text-balance">
-                    {activeSourceCount ? 'Ask your sources' : emptyTitle}
+                    {!isAuthPreview && activeSourceCount ? 'Ask your sources' : emptyTitle}
                   </h2>
                   <p className="text-sm mt-2 text-[#52525B] dark:text-[#A1A1AA] text-balance">
-                    {activeSourceCount ? partial
+                    {!isAuthPreview && activeSourceCount ? partial
                       ? `Searching ${partial.extraction_summary.indexed_pages} of ${partial.total_pages} pages while processing continues.`
                       : `Answers cite your selected ${activeSourceCount === 1 ? 'PDF' : 'PDFs'}.`
                       : emptyHint}
                   </p>
                 </div>
-                {!loadingSources && !isDemoWorkspace && !readySources.length && !pending && (
+                {!loadingSources && !isDemoWorkspace && !isAuthPreview && !readySources.length && !pending && (
                   <button type="button" className="rounded-xl bg-[#E2A44D] text-[#18130C] px-4 py-2.5 text-sm font-semibold"
                     onClick={() => rangeId ? onChoosePages(rangeId) : onAddPdf()}>
                     {rangeId ? 'Choose pages' : 'Add PDF'}
                   </button>
                 )}
                 <div className="flex flex-col items-stretch gap-2 w-full">
-                  {activeSourceCount > 0 && minimalSuggestions.map((item) => (
+                  {!isAuthPreview && activeSourceCount > 0 && minimalSuggestions.map((item) => (
                     <div key={item.id} className="relative">
                       <Squircle
                         as="button"
@@ -907,14 +937,16 @@ export const ChatPanel = memo(function ChatPanel({
             className="flex items-end gap-2.5 bg-[#F4F2EC]/95 dark:bg-[#08080A]/92 backdrop-blur-md py-1.5 pr-1.5 pl-3.5 transition-colors"
           >
             <label htmlFor="chat-question-input" className="sr-only">
-              Ask a question about your selected PDF sources
+              {isAuthPreview
+                ? 'Q&A is disabled in this preview'
+                : 'Ask a question about your selected PDF sources'}
             </label>
             <textarea
               ref={textareaRef}
               id="chat-question-input"
               rows={1}
               value={input}
-              disabled={!canChat && !pending}
+              disabled={!canChat && (isAuthPreview || !pending)}
               onFocus={() => setComposerFocused(true)}
               onBlur={() => setComposerFocused(false)}
               onChange={(e) => setInput(e.target.value)}
@@ -925,12 +957,14 @@ export const ChatPanel = memo(function ChatPanel({
                 }
               }}
               placeholder={
-                activeSourceCount > 0
-                  ? 'Ask your sources…'
-                  : canUseWebOnly
-                    ? 'Ask the web…'
-                    : pending ? 'Draft your question…'
-                      : readySources.length ? 'Select a PDF to chat…' : rangeId ? 'Upload pages to chat…' : 'Add a PDF to chat…'
+                isAuthPreview
+                  ? 'Q&A is disabled in this preview'
+                  : activeSourceCount > 0
+                    ? 'Ask your sources…'
+                    : canUseWebOnly
+                      ? 'Ask the web…'
+                      : pending ? 'Draft your question…'
+                        : readySources.length ? 'Select a PDF to chat…' : rangeId ? 'Upload pages to chat…' : 'Add a PDF to chat…'
               }
               className="block flex-1 min-w-0 min-h-[32px] max-h-32 resize-none overflow-hidden bg-transparent py-[6px] px-0 text-[13.5px] leading-[20px] text-[#141518] dark:text-[#F4F4F5] placeholder:text-[#8E92A4] focus:outline-none"
             />

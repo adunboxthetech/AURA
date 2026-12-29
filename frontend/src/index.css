@@ -1,6 +1,5 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
-@import "katex/dist/katex.min.css";
 
 @theme {
   --font-serif: "Fraunces", Georgia, serif;
