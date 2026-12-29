@@ -2069,3 +2069,63 @@ test('static google-auth-callback.js posts sanitized attempt-specific message, s
     });
   }
 });
+
+test('prepareGoogleSignInPopup marks provider_ready only on validated URL success', async (t) => {
+  const { subscribeAuthTiming } = await import('./authTiming');
+  const marks: string[] = [];
+  const unsubscribe = subscribeAuthTiming((ev) => marks.push(ev.mark));
+  t.after(unsubscribe);
+
+  const attemptId = '0123456789abcdef0123456789abcdef';
+  const okClient = new HttpAuraApiClient(API, 'https://studywithaura.vercel.app/api/auth', {
+    authMode: 'self_hosted',
+    googleAuth: {
+      enabled: true,
+      getOrigin: () => 'https://studywithaura.vercel.app',
+      loadClient: async () => ({
+        signIn: {
+          social: async () => ({
+            data: { url: 'https://accounts.google.com/o/oauth2/v2/auth?prompt=select_account' },
+            error: null,
+          }),
+        },
+        linkSocial: noopLinkSocial,
+        listAccounts: noopListAccounts,
+        getSession: async () => ({ data: null, error: null }),
+      }),
+    },
+  });
+  const ok = await okClient.prepareGoogleSignInPopup({ attemptId });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(marks, ['aura:auth:provider_start', 'aura:auth:provider_ready']);
+
+  marks.length = 0;
+  const timeoutClient = new HttpAuraApiClient(API, 'https://studywithaura.vercel.app/api/auth', {
+    authMode: 'self_hosted',
+    authTimeoutMs: 25,
+    googleAuth: {
+      enabled: true,
+      getOrigin: () => 'https://studywithaura.vercel.app',
+      loadClient: async () => ({
+        signIn: {
+          social: ({ fetchOptions }) =>
+            new Promise((_resolve, reject) => {
+              fetchOptions.signal.addEventListener('abort', () => {
+                reject(fetchOptions.signal.reason ?? new DOMException('Timed out', 'TimeoutError'));
+              });
+            }),
+        },
+        linkSocial: noopLinkSocial,
+        listAccounts: noopListAccounts,
+        getSession: async () => ({ data: null, error: null }),
+      }),
+    },
+  });
+  const timedOut = await timeoutClient.prepareGoogleSignInPopup({ attemptId });
+  assert.equal(timedOut.ok, false);
+  if (!timedOut.ok) {
+    assert.equal(timedOut.error?.code, 'AUTH_TIMEOUT');
+    assert.equal(timedOut.error?.retryable, true);
+  }
+  assert.deepEqual(marks, ['aura:auth:provider_start']);
+});

@@ -533,6 +533,7 @@ export const TopBar = memo(function TopBar({
                           onOpenAuthModal('signin', 'header');
                         }}
                         onPointerEnter={onPreloadAuthModal}
+                        onFocus={onPreloadAuthModal}
                         className="text-xs font-medium text-[#52525B] dark:text-[#D4D4D8] hover:underline"
                       >
                         Sign in
@@ -544,6 +545,7 @@ export const TopBar = memo(function TopBar({
                           onOpenAuthModal('signup', 'header');
                         }}
                         onPointerEnter={onPreloadAuthModal}
+                        onFocus={onPreloadAuthModal}
                         className="text-xs font-semibold text-[#A66A14] dark:text-[#E2A44D] hover:underline"
                       >
                         Create account

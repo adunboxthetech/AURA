@@ -465,6 +465,7 @@ export const SpacesHome = memo(function SpacesHome({
                             type="button"
                             onClick={onOpenVerifyEmail}
                             onPointerEnter={onPreloadAuthModal}
+                            onFocus={onPreloadAuthModal}
                             className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
                           >
                             Verify email
@@ -491,6 +492,7 @@ export const SpacesHome = memo(function SpacesHome({
                               )
                             }
                             onPointerEnter={onPreloadAuthModal}
+                            onFocus={onPreloadAuthModal}
                             className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
                           >
                             {isRecovery ? 'Sign in with email' : 'Sign in'}
@@ -501,6 +503,7 @@ export const SpacesHome = memo(function SpacesHome({
                             type="button"
                             onClick={() => onOpenAuthModal('signin', 'header')}
                             onPointerEnter={onPreloadAuthModal}
+                            onFocus={onPreloadAuthModal}
                             className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4943A]"
                           >
                             Sign in with email
@@ -606,6 +609,7 @@ export const SpacesHome = memo(function SpacesHome({
                         type="button"
                         onClick={onOpenVerifyEmail}
                         onPointerEnter={onPreloadAuthModal}
+                        onFocus={onPreloadAuthModal}
                         className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#141518] text-white dark:bg-[#F4F4F5] dark:text-[#111215] hover:opacity-90 transition-opacity whitespace-nowrap"
                       >
                         Enter verification code
@@ -615,6 +619,7 @@ export const SpacesHome = memo(function SpacesHome({
                       type="button"
                       onClick={() => onOpenAuthModal('signin', 'header')}
                       onPointerEnter={onPreloadAuthModal}
+                      onFocus={onPreloadAuthModal}
                       className="font-semibold underline underline-offset-2 hover:opacity-80"
                     >
                       Sign in

@@ -233,6 +233,7 @@ export interface AuraApiClient {
   prepareGoogleSignInPopup?(options: {
     attemptId: string;
     signal?: AbortSignal;
+    background?: boolean;
   }): Promise<GoogleSignInPopupPrepareResult>;
   listLinkedAccounts(options?: { signal?: AbortSignal }): Promise<LinkedAccountsResult>;
   startGoogleAccountLink(options?: { signal?: AbortSignal }): Promise<GoogleSignInStartResult>;
@@ -2277,11 +2278,11 @@ export class HttpAuraApiClient implements AuraApiClient {
 
   private async requestGoogleSignInUrl(
     callbacks: { callbackURL: string; errorCallbackURL: string },
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; background?: boolean },
   ): Promise<GoogleSignInPopupPrepareResult> {
     const timeout = AbortSignal.timeout(this.authTimeoutMs);
     const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-    this.setAccessToken(null);
+    if (!options?.background) this.setAccessToken(null);
     const attemptGen = this.authGeneration;
     markAuthTiming('aura:auth:provider_start');
 
@@ -2303,6 +2304,7 @@ export class HttpAuraApiClient implements AuraApiClient {
           `${this.neonUrl}/sign-in/social`,
           {
             method: 'POST',
+            ...(options?.background ? { redirect: 'error' as const } : {}),
             credentials: 'include',
             cache: 'no-store',
             signal,
@@ -2384,6 +2386,7 @@ export class HttpAuraApiClient implements AuraApiClient {
         };
       }
 
+      markAuthTiming('aura:auth:provider_ready');
       return { ok: true, url: destination.href };
     } catch (err) {
       if (attemptGen !== this.authGeneration || options?.signal?.aborted) {
@@ -2417,6 +2420,7 @@ export class HttpAuraApiClient implements AuraApiClient {
   async prepareGoogleSignInPopup(options: {
     attemptId: string;
     signal?: AbortSignal;
+    background?: boolean;
   }): Promise<GoogleSignInPopupPrepareResult> {
     if (!this.googleAuth.enabled) {
       return {
@@ -2455,7 +2459,7 @@ export class HttpAuraApiClient implements AuraApiClient {
       };
     }
 
-    return this.requestGoogleSignInUrl(callbacks, { signal: options.signal });
+    return this.requestGoogleSignInUrl(callbacks, options);
   }
 
   async startGoogleSignIn(options?: {

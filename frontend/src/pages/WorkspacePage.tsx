@@ -28,7 +28,14 @@ import type {
   Workspace,
 } from '../types/contracts';
 import { AuthModalFallback } from '../components/AuthModalFallback';
-import { prepareAuthConnection } from '../utils/prepareAuthConnection';
+import {
+  AUTH_CONNECTION_IDLE_MS,
+  AUTH_GUEST_WARM_MAX_DURATION_MS,
+  AUTH_GUEST_WARM_MAX_PINGS,
+  AUTH_INTENT_WARM_INTERVAL_MS,
+  prepareAuthConnection,
+  startAuthConnectionKeepalive,
+} from '../utils/prepareAuthConnection';
 import { DeleteDialog, type DeleteRequest } from '../components/DeleteDialog';
 import {
   DraggableSegmentedControl,
@@ -394,6 +401,62 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
     coordinator.startInitialLoad();
     return () => coordinator.dispose();
   }, [coordinator]);
+
+  /* Bounded one-shot connection warm for visible live self-hosted guests so
+     rapid Sign in -> Continue with Google does not stall on a stale h2 socket. */
+  const guestWarmDoneRef = useRef(false);
+  const canSignInWithEmailOrGoogle =
+    googleSignInEnabled || (apiClient.isEmailPasswordEnabled?.() ?? true);
+  useEffect(() => {
+    if (authState.status !== 'guest' && authState.status !== 'checking') {
+      guestWarmDoneRef.current = false;
+      return;
+    }
+    if (
+      apiClient.isOfflineDemo ||
+      apiClient.getAuthMode?.() !== 'self_hosted' ||
+      !canSignInWithEmailOrGoogle ||
+      authState.status !== 'guest' ||
+      authModalOpen ||
+      googlePopup.status !== 'idle' ||
+      guestWarmDoneRef.current
+    ) {
+      return;
+    }
+    let stopWarm: (() => void) | null = null;
+    const startBoundedGuestWarm = () => {
+      if (guestWarmDoneRef.current || document.visibilityState !== 'visible') return;
+      guestWarmDoneRef.current = true;
+      stopWarm = startAuthConnectionKeepalive({
+        intervalMs: AUTH_INTENT_WARM_INTERVAL_MS,
+        maxDurationMs: AUTH_GUEST_WARM_MAX_DURATION_MS,
+        maxPings: AUTH_GUEST_WARM_MAX_PINGS,
+        requireVisible: true,
+        respectRecentActivityMs: AUTH_CONNECTION_IDLE_MS - 500,
+        skipOnSaveData: true,
+      });
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        startBoundedGuestWarm();
+      } else if (stopWarm) {
+        stopWarm();
+        stopWarm = null;
+      }
+    };
+    startBoundedGuestWarm();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stopWarm?.();
+    };
+  }, [
+    apiClient,
+    authState.status,
+    authModalOpen,
+    googlePopup.status,
+    canSignInWithEmailOrGoogle,
+  ]);
 
   /* Load workspace sources and conversations only when an active workspace is explicitly opened */
   useEffect(() => {
@@ -1894,6 +1957,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
             }
             onClose={handleCloseAuthModal}
             onSubmit={handleAuthSubmit}
+            onGoogleIntent={() => coordinator.prepareGoogleOnIntent()}
             onGoogleSignIn={googleSignInEnabled ? handleGoogleSignIn : undefined}
             onCancelGoogleSignIn={googleSignInEnabled ? handleCancelGoogleSignIn : undefined}
             googlePopupState={googlePopup}
