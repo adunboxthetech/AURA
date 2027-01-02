@@ -29,6 +29,7 @@ from app.retrieval.service import HybridRetrievalService, RetrievalResult
 from app.services.citations import (
     citation_numbers,
     normalize_pdf_citations,
+    quoted_pdf_source,
     resolve_answer_citations,
 )
 from app.services.context_budget import (
@@ -412,17 +413,23 @@ class QAService:
                     source_index = next(
                         (i for i, item in enumerate(included) if isinstance(item, FusedChunk)), 0
                     )
-                    snippet = unescape(excerpts[source_index])[:650].replace("`", "ˋ")
+                    source = included[source_index]
+                    excerpt = unescape(excerpts[source_index])
+                    if isinstance(source, FusedChunk):
+                        source, snippet = quoted_pdf_source(source, rewritten_question, excerpt)
+                    else:
+                        snippet = excerpt[:650]
+                    snippet = snippet.replace("`", "ˋ")
                     reason = (
                         "I couldn't verify a generated answer." if rejected
                         else "Answer generation or review is temporarily unavailable."
                     )
-                    kind = "web" if isinstance(included[source_index], WebSearchSnippet) else "PDF source"
+                    kind = "web" if isinstance(source, WebSearchSnippet) else "PDF source"
                     answer = (
                         f"{reason} Here is a {kind} excerpt [1]."
                         f"\n\n```text\n{snippet}\n```"
                     )
-                    included = [included[source_index]]
+                    included = [source]
                     if await is_disconnected():
                         return
                     yield event("token", text=answer)

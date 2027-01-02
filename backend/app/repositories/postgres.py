@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 import uuid
 from collections import Counter
@@ -82,18 +81,11 @@ from app.repositories.protocols import (
     require_user_message,
     take_recent_turns_desc,
 )
-
-_REQUEST = r"(?:compare|contrast|define|describe|explain) (.{1,160}?)"
-_COMPOUND_REQUEST = re.compile(rf"{_REQUEST} (?:&|and) {_REQUEST}", re.IGNORECASE)
+from app.retrieval.query import compound_requests
 
 
 def _compound_topics(query: str) -> tuple[str, ...]:
-    """Recognize two explicit requests without reinterpreting web search operators."""
-    normalized = " ".join(query.split()).replace("’", "'")
-    if re.search(r'"|(?:^| )-|\bor\b', normalized, re.IGNORECASE):
-        return ()
-    match = _COMPOUND_REQUEST.fullmatch(normalized)
-    return match.groups() if match else ()
+    return tuple(part.split(" ", 1)[1] for part in compound_requests(query))
 
 
 def _utcnow() -> datetime:

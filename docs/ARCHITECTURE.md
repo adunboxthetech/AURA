@@ -94,7 +94,12 @@ Set per-user limits to 100 MB logical stored PDFs and 10 sources, plus project-w
 
 The inspector retains the original RRF trace. Decision mode scores up to eight
 owner-scoped passages in one request and requires a sufficiency probability of
-0.65 and individual relevance of 0.45. It retains the existing context budget.
+0.65 and individual relevance of 0.45. For two explicit requests joined by
+“and” or “&”, the same call scores sufficiency separately for each request.
+At least one must pass, and each retained passage must still pass the
+relevance check. The answer must identify any unsupported part. Verification
+uses the full original or rewritten question, even for a partial answer.
+The context budget is unchanged.
 After generation the second request checks the draft against only the cited
 prompt excerpts, requiring 0.70 support. These experimental cutoffs are not
 accuracy guarantees. Each review has a five-second deadline. A 429 pauses
@@ -111,7 +116,9 @@ run a review, a labeled source excerpt can be displayed and saved with its
 citation. After an explicit rejection the server asks for a shorter answer
 once, with up to three previously selected passages and an eight-second
 retry budget. Review checks the new draft against its own prompt. If it
-fails, only the labeled excerpt is shown and saved. The user sees
+fails, only the labeled excerpt is shown and saved. For a multi-page PDF
+chunk, a unique matching page can supply the fallback quote when the entire
+stored segment is in the prompt and fits within 650 characters. The user sees
 a short source preview in a status event during generation.
 
 After the upload API accepts a PDF, the viewer can use the selected file

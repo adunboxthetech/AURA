@@ -7,6 +7,7 @@ from html import escape
 
 from app.providers.protocol import LLMMessage, WebSearchSnippet
 from app.repositories.protocols import MessageRecord
+from app.retrieval.query import compound_requests
 from app.retrieval.rrf import FusedChunk
 
 MAX_HISTORY_TURNS = 3
@@ -112,6 +113,12 @@ def build_grounded_messages(
     if not chunks and allow_general:
         instructions = _GENERAL
     elif chunks:
+        if compound_requests(question):
+            instructions += (
+                " Address the two requests separately. For a partial answer, give the supported"
+                " facts with inline citations and explicitly identify what is missing. Do not"
+                " complete a comparison from prior knowledge or treat a topic list as evidence."
+            )
         if any(isinstance(c, WebSearchSnippet) for c in chunks):
             instructions += (
                 " Use relevant web evidence first,"
