@@ -17,7 +17,7 @@ from app.db.models import ChunkContentType, DocType, ExtractionMethod, Message, 
 from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
 from app.main import create_app
 from app.repositories.memory import InMemoryPhase1Store
-from app.repositories.postgres import PostgresPhase1Store
+from app.repositories.postgres import PostgresPhase1Store, _compound_topics
 from app.repositories.protocols import ChunkCreate
 from app.retrieval.rrf import RetrievalTraceItem, fuse_reciprocal_rank
 from app.retrieval.service import HybridRetrievalService, filter_trace_for_owner
@@ -349,6 +349,25 @@ async def test_startup_marks_legacy_ready_source_with_missing_embeddings_retryab
         workspace_id=workspace.id, owner_id="alice", query="scheduling"
     )
     assert result.selected_source_ids == [current]
+
+
+def test_compound_search_keeps_topics_intact_and_respects_web_search_syntax():
+    assert _compound_topics("Compare page replacement policies & explain Belady's Anomaly") == (
+        "page replacement policies",
+        "Belady's Anomaly",
+    )
+    assert _compound_topics("Describe  round robin AND define Banker’s algorithm") == (
+        "round robin",
+        "Banker's algorithm",
+    )
+    for question in (
+        "What is Belady's anomaly under FIFO replacement?",
+        "Compare FIFO and LRU",
+        'Compare "round robin" & explain CPU scheduling',
+        "Compare page faults OR misses & explain virtual memory",
+        "Compare page faults & explain virtual memory -paging",
+    ):
+        assert _compound_topics(question) == ()
 
 
 @pytest.mark.parametrize("scan", ["full", "short", "unsupported"])

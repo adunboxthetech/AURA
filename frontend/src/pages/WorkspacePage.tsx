@@ -1,3 +1,4 @@
+import { questionBody } from '../utils/questionScope';
 import { pending, runJob, type Job } from '../api/resume';
 import {
   Suspense,
@@ -24,6 +25,7 @@ import type {
   CurriculumAudit,
   DocType,
   PreferredProvider,
+  SearchMode,
   SourceDocument,
   Workspace,
 } from '../types/contracts';
@@ -211,7 +213,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
   const [streamStatus, setStreamStatus] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [preferredProvider, setPreferredProvider] = useState<PreferredProvider>('default');
-  const [allowWebSearch, setAllowWebSearch] = useState(false);
+  const [searchMode, setSearchMode] = useState<SearchMode>(apiClient.isOfflineDemo ? 'local' : 'auto');
   const abortControllerRef = useRef<AbortController | null>(null);
 
   /* Curriculum Audit */
@@ -329,7 +331,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
   const demoAccountAction = authState.status === 'guest' || authState.status === 'verification_required'
     ? 'Sign in' : 'My spaces';
   const user = isVerifiedAuth(authState) ? authState.user : null;
-  const webAvailable = isVerifiedAuth(authState) ? authState.webSearchAvailable : false;
+  const showSearchModes = !apiClient.isOfflineDemo && !isAuthPreview;
   const demoWorkspace = demoState.status === 'ready' ? demoState.workspace : null;
   const ownedWorkspaces = useMemo(
     () => (authState.status === 'verified_ready' ? authState.spaces : []),
@@ -356,7 +358,6 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
   useEffect(() => {
     if (isDemoWorkspace) {
       setPreferredProvider('default');
-      setAllowWebSearch(false);
     }
   }, [isDemoWorkspace]);
 
@@ -1221,9 +1222,12 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
   );
 
   const handleSendQuestion = useCallback(
-    async (question: string, useWebSearch = allowWebSearch, sourceIds = selectedSourceIds) => {
+    async (question: string, mode = searchMode, sourceIds = selectedSourceIds) => {
       if (!activeWorkspaceId || isStreaming || abortControllerRef.current) return;
-      if (sourceIds !== null && sourceIds.length === 0 && !(useWebSearch && webAvailable && !isDemoWorkspace && !sources.some(isSourceSearchable))) {
+      const body = questionBody(
+        question, mode, sourceIds, isDemoWorkspace, activeConversationId, preferredProvider,
+      );
+      if (!body) {
         setStreamError('Select a searchable PDF to continue.');
         return;
       }
@@ -1249,6 +1253,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
 
     const assistantPlaceholder: ChatMessage = {
       id: tempAssistantId,
+      delivery: 'streaming',
       conversation_id: isDemoWorkspace ? null : activeConversationId,
       role: 'assistant',
       content: '',
@@ -1267,29 +1272,12 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
     try {
       await apiClient.streamQuestion(
         activeWorkspaceId,
-        {
-          question,
-          conversation_id: isDemoWorkspace ? null : activeConversationId,
-          selected_source_ids: sourceIds ?? undefined,
-          ...(!isDemoWorkspace && {
-            allow_web_search: webAvailable && useWebSearch,
-            preferred_provider: preferredProvider,
-          }),
-        },
+        body,
         (evt) => {
           if (controller.signal.aborted) return;
           switch (evt.event) {
             case 'status':
               setStreamStatus(evt.data.message);
-              if (evt.data.stage === 'generating' && /\bweb\b/i.test(evt.data.message)) {
-                setMessages((prev) =>
-                  prev.map((m) =>
-                    m.id === tempAssistantId
-                      ? { ...m, grounding_mode: 'web_fallback' }
-                      : m,
-                  ),
-                );
-              }
               break;
             case 'token':
               setMessages((prev) =>
@@ -1365,6 +1353,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
                     return {
                       ...m,
                       id: evt.data.assistant_message_id ?? m.id,
+                      delivery: undefined,
                       conversation_id: evt.data.conversation_id,
                       abstained: evt.data.abstained,
                       grounding_mode: evt.data.grounding_mode ?? m.grounding_mode,
@@ -1385,12 +1374,13 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
             ? err.message
             : 'Unable to complete response stream.';
         setStreamError(msg);
-        // Remove empty assistant placeholder if failure occurred before any output
-        setMessages((prev) =>
-          prev.filter((m) => !(m.id === tempAssistantId && !m.content)),
-        );
       }
     } finally {
+      // Abort, error and a truncated SSE response can all end without a done event.
+      setMessages(prev => prev.flatMap(m => {
+        if (m.id !== tempAssistantId || m.delivery !== 'streaming') return [m];
+        return m.content ? [{ ...m, delivery: 'incomplete' as const }] : [];
+      }));
       if (abortControllerRef.current === controller) {
         setIsStreaming(false);
         setStreamStatus(null);
@@ -1405,9 +1395,7 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
       isDemoWorkspace,
       isStreaming,
       selectedSourceIds,
-      allowWebSearch,
-      webAvailable,
-      sources,
+      searchMode,
       preferredProvider,
     ],
   );
@@ -1415,11 +1403,11 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
   const handleCloudQuestion = useCallback((question: string, sourceId: string) => {
     setStudioTab('chat');
     setMobilePane('studio');
-    void handleSendQuestion(question, false, [sourceId]);
+    void handleSendQuestion(question, 'local', [sourceId]);
   }, [handleSendQuestion]);
 
   const handleRetryWithWebSearch = useCallback(
-    (question: string) => handleSendQuestion(question, true),
+    (question: string) => handleSendQuestion(question, 'web'),
     [handleSendQuestion],
   );
 
@@ -1813,7 +1801,10 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
             >
               <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-[#71717A] dark:text-[#9CA3AF]">Loading chat…</div>}>
               <ChatPanel
-                webAvailable={webAvailable && !isDemoWorkspace}
+                showSearchModes={showSearchModes}
+                webConfigured={isDemoWorkspace
+                  ? demoState.status === 'ready' && demoState.webSearchAvailable === true
+                  : isVerifiedAuth(authState) && authState.webSearchAvailable}
                 pendingUpload={localPreviews.some(p => !p.localOnly)}
                 previewOnly={localPreviews.some(p => p.localOnly)}
                 loadingSources={loadingSources}
@@ -1848,9 +1839,9 @@ export function WorkspacePage({ apiClient }: { apiClient: AuraApiClient }) {
                 })}
                 onSendQuestion={handleSendQuestion}
                 preferredProvider={isDemoWorkspace ? 'default' : preferredProvider}
-                allowWebSearch={!isDemoWorkspace && allowWebSearch}
+                searchMode={searchMode}
                 onChangePreferredProvider={setPreferredProvider}
-                onToggleWebSearch={setAllowWebSearch}
+                onSearchModeChange={setSearchMode}
                 onRetryWithWebSearch={handleRetryWithWebSearch}
                 onStopStreaming={handleStopStreaming}
                 onCitationClick={handleCitationClick}

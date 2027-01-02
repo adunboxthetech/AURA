@@ -393,7 +393,7 @@ class Message(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "grounding_mode IN ('sources','abstained','web_fallback')",
+            "grounding_mode IN ('sources','abstained','web_fallback','web','mixed','general')",
             name="messages_grounding_mode_valid",
         ),
         ForeignKeyConstraint(

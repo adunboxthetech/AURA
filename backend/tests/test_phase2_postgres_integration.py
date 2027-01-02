@@ -392,3 +392,128 @@ async def test_restart_and_direct_upload(postgres_connection, offline_settings):
             assert not await storage.head_object(path)
     await conn.execute(text("UPDATE pdf_transfer_usage SET reserved_bytes=99999999999"))
     assert await prepare(state, ws.id, "one", len(raw), sha256(raw).hexdigest()) is None
+
+
+async def test_guest_compound_question_uses_indexed_lecture_page(
+    postgres_connection, offline_settings
+):
+    import asyncio
+    from html import escape
+
+    from httpx import ASGITransport, AsyncClient
+
+    from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
+    from app.main import create_app
+    from app.providers.router import FailoverLLMRouter
+    from app.services.demo_seed import (
+        DEMO_NOTES_SOURCE_ID,
+        DEMO_SYLLABUS_SOURCE_ID,
+        seed_offline_demo_corpus,
+    )
+    from app.storage.memory import InMemoryObjectStorage
+    from tests.test_phase3_providers_and_failover import Provider
+    from tests.test_phase3_sse_qa import _DEMO, Search, _frames, _payload
+
+    # The rollback fixture shares a single asyncpg connection across both searches.
+    lock = asyncio.Lock()
+
+    class Store(PostgresPhase1Store):
+        async def search_dense_chunks(self, *args, **kwargs):
+            async with lock:
+                return await super().search_dense_chunks(*args, **kwargs)
+
+        async def search_lexical_chunks(self, *args, **kwargs):
+            async with lock:
+                return await super().search_lexical_chunks(*args, **kwargs)
+
+    _, sessions = postgres_connection
+    store = Store(sessions)
+    storage = InMemoryObjectStorage()
+    await seed_offline_demo_corpus(store=store, object_storage=storage, settings=offline_settings)
+    # Use the live evidence gate with deterministic low-similarity embeddings.
+    answer = (
+        "More frames can increase page faults under FIFO (Belady's anomaly) [1]. "
+        "LRU avoids this because it is a stack algorithm [1]. "
+        "The excerpts do not explain how Optimal selects a page."
+    )
+    provider = Provider("groq", [answer])
+    app = create_app(
+        settings=offline_settings.model_copy(update={"offline_demo_mode": False}),
+        phase1_store=store,
+        object_storage=storage,
+        embedding_provider=DeterministicOfflineEmbeddingProvider(),
+        llm_router=FailoverLLMRouter(provider),
+    )
+    notes, syllabus = str(DEMO_NOTES_SOURCE_ID), str(DEMO_SYLLABUS_SOURCE_ID)
+    starter = "Compare page replacement policies & explain Belady's Anomaly"
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+
+        async def ask(question, sources, mode="auto"):
+            return _frames(
+                await client.post(
+                    _DEMO,
+                    json={
+                        "question": question,
+                        "search_mode": mode,
+                        "conversation_id": None,
+                        "selected_source_ids": sources,
+                    },
+                )
+            )
+
+        for question, sources in [
+            (starter, [syllabus, notes]),
+            (starter.replace("&", "and").replace("'", "’"), [notes]),
+            ("Explain Belady's anomaly and describe Optimal eviction rules", [notes]),
+            ("What is Belady's anomaly under FIFO replacement?", [notes]),
+        ]:
+            frames = await ask(question, sources)
+            assert _payload(frames, "done")["grounding_mode"] == "sources"
+            assert "state which parts the excerpts cannot answer" in provider.messages[0].content
+            prompt = provider.messages[-1].content
+            assert f"<question>{escape(question, quote=False)}</question>" in prompt
+            assert "increases page faults under FIFO replacement" in prompt
+            assert "avoids Belady's anomaly because it is a stack algorithm" in prompt
+            assert "".join(d["text"] for event, d in frames if event == "token") == answer
+            (citation,) = _payload(frames, "citations")["items"]
+            assert citation["source_id"] == notes
+            assert citation["page_start"] == citation["page_end"] == 2
+            assert "Belady's anomaly occurs" in citation["excerpt"]
+            assert "LRU" in citation["excerpt"] and "stack algorithm." in citation["excerpt"]
+            trace = _payload(frames, "retrieval_trace")["items"]
+            assert any(
+                row["chunk_id"] == citation["chunk_id"] and row["lexical_rank"] for row in trace
+            )
+
+        for question, sources in [
+            (starter, [syllabus]),
+            ("Compare page coloring policies & explain Kubernetes autoscaling", [notes, syllabus]),
+            ("Compare the page & explain the algorithm", [notes, syllabus]),
+        ]:
+            frames = await ask(question, sources, "local")
+            assert _payload(frames, "done")["abstained"]
+            assert not any(event == "token" for event, _ in frames)
+            assert _payload(frames, "citations")["items"] == []
+            if sources == [syllabus]:
+                assert all(
+                    row["source_name"] == "CS701_Syllabus_2026.pdf"
+                    for row in _payload(frames, "retrieval_trace")["items"]
+                )
+        web = Search()
+        app.state.qa_service._web = web
+        provider.responses = ["More frames can increase FIFO page faults [1, ", "2]."]
+        frames = await ask(starter, [notes, syllabus])
+        assert _payload(frames, "done")["grounding_mode"] == "mixed"
+        assert web.calls == [starter]
+        pdf, = _payload(frames, "citations")["items"]
+        assert pdf["citation_index"] == 2 and pdf["source_id"] == notes
+        assert pdf["page_start"] == pdf["page_end"] == 2
+        assert _payload(frames, "web_citations")["items"][0]["citation_index"] == 1
+        provider.responses = ["FIFO can show the anomaly [1]."]
+        frames = await ask(starter, [syllabus])
+        assert _payload(frames, "done")["grounding_mode"] == "web"
+        assert _payload(frames, "citations")["items"] == []
+        assert "OS_Algorithms_Lecture_Notes" not in provider.messages[-1].content
+    assert provider.calls == 6

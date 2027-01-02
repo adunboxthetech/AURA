@@ -8,7 +8,6 @@ from uuid import UUID
 
 import jwt
 import pymupdf
-import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from httpx import ASGITransport, AsyncClient
 from jwt.algorithms import RSAAlgorithm
@@ -18,10 +17,12 @@ from app.core.config import Settings
 from app.db.models import DocType, ExtractionMethod, SourceStatus
 from app.documents.pdf_extractor import extract_pdf_pages
 from app.main import create_app
-from app.providers.protocol import WebCitation
+from app.providers.protocol import WebSearchSnippet
+from app.providers.router import FailoverLLMRouter
 from app.repositories.protocols import filter_ready_source_selection
 from app.services.ingestion import _Upload
 from app.services.transfers import MAX_UPLOAD_PARTS, part_layout
+from tests.test_phase3_providers_and_failover import Provider
 
 
 class _StaticJWKSProvider:
@@ -52,14 +53,9 @@ class _FakeWebProvider:
     provider_name = "tavily"
     model = "fake-web"
 
-    async def stream_web_grounded(
-        self, *, system_prompt: str, question: str, timeout_seconds: float | None = None
-    ):
-        yield ("Web summary answering: " + question, [])
-        yield (
-            None,
-            [WebCitation(title="Web Reference", url="https://example.edu/notes")],
-        )
+    async def search(self, *, question):
+        return [WebSearchSnippet("Web Reference", "https://example.edu/notes",
+                                 "Learning rates control step size in gradient descent.")]
 
 
 def _make_mixed_pdf() -> bytes:
@@ -116,7 +112,9 @@ def _make_app(ocr_engine: Any, *, web_provider: Any = None):
         ocr_semaphore=asyncio.Semaphore(1),
     )
     if web_provider is not None:
+        app.state.qa_service._settings = settings.model_copy(update={"offline_demo_mode": False})
         app.state.qa_service._web = web_provider
+        app.state.qa_service._llm = FailoverLLMRouter(Provider("groq", ["Step size [1]."]))
     now = int(time.time())
     token = jwt.encode(
         {
@@ -226,7 +224,7 @@ async def test_progressive_ocr_serves_indexed_pages_and_keeps_citations_immutabl
     assert any(c.extraction_method == ExtractionMethod.OCR for c in final_chunks)
 
 
-async def test_web_fallback_works_while_source_has_zero_indexed_pages() -> None:
+async def test_web_search_works_while_source_has_zero_indexed_pages() -> None:
     app, headers = _make_app(_BlockingOcrEngine(asyncio.Event(), asyncio.Event()), web_provider=_FakeWebProvider())
     store = app.state.phase1_store
     ws = await store.create_workspace("user-p05-tester", "Uploading Space")
@@ -263,7 +261,7 @@ async def test_web_fallback_works_while_source_has_zero_indexed_pages() -> None:
         assert r.status_code == 200
         events = _parse_sse(r.text)
         done = next(d for ev, d in events if ev == "done")
-        assert done["grounding_mode"] == "web_fallback"
+        assert done["grounding_mode"] == "web"
         web_cites = [c for ev, d in events if ev == "web_citations" for c in d.get("items", [])]
         assert web_cites and web_cites[0]["url"] == "https://example.edu/notes"
 

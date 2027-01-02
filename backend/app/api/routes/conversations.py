@@ -50,7 +50,9 @@ class MessageResponse(BaseModel):
     citations_json: list[dict[str, Any]]
     retrieval_trace_json: list[dict[str, Any]]
     abstained: bool
-    grounding_mode: Literal["sources", "abstained", "web_fallback"] = "sources"
+    grounding_mode: Literal[
+        "sources", "abstained", "web_fallback", "web", "mixed", "general"
+    ] = "sources"
     web_citations_json: list[dict[str, Any]] = Field(default_factory=list)
     original_question: str | None
     rewritten_question: str | None

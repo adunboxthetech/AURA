@@ -112,7 +112,7 @@ messages (
   citations_json jsonb NOT NULL DEFAULT '[]'::jsonb,
   retrieval_trace_json jsonb NOT NULL DEFAULT '[]'::jsonb,
   abstained boolean NOT NULL DEFAULT false,
-  grounding_mode text NOT NULL DEFAULT 'sources' CHECK (grounding_mode IN ('sources','abstained','web_fallback')),
+  grounding_mode text NOT NULL DEFAULT 'sources' CHECK (grounding_mode IN ('sources','abstained','web_fallback','web','mixed','general')),
   web_citations_json jsonb NOT NULL DEFAULT '[]'::jsonb,
   original_question text NULL,
   rewritten_question text NULL,
@@ -203,8 +203,8 @@ The following two routes are served by the same-origin self-hosted auth function
 
 - `GET /api/health` → `200 {"status":"ok","version":"string"}`. No credentials/provider internals.
 - Neon Auth signup/signin/signout routes are provided by configured Neon Auth endpoint and client, not duplicated by FastAPI.
-- `GET /api/auth/session` requires bearer token → `200 {"user":{"id":"string","email":"string|null"},"web_search_available":false}`; invalid/missing auth → `401`. The flag indicates that a web provider is configured. Clients hide web controls if the flag is missing or false. A configured provider still requires user opt-in.
-- `GET /api/demo/session` → `200 {"demo":true,"workspace":{"id":"uuid","name":"string"},"read_only":true,"persistent_chat":false}`.
+- `GET /api/auth/session` requires bearer token → `200 {"user":{"id":"string","email":"string|null"},"web_search_available":false}`; invalid/missing auth → `401`. The flag indicates that a web provider is configured. The scope picker remains available when search is unavailable. Auto can still use PDFs and Web only can return labeled general knowledge.
+- `GET /api/demo/session` → `200 {"demo":true,"workspace":{"id":"uuid","name":"string"},"read_only":true,"persistent_chat":false,"web_search_available":false}`.
 
 ### Workspaces
 
@@ -240,19 +240,20 @@ The following two routes are served by the same-origin self-hosted auth function
 - `GET /api/workspaces/{workspace_id}/conversations/{conversation_id}/messages?limit=50&before=<cursor>` → `200 {"items":[Message],"next_before":"string|null"}`. The limit is 1–100. Results are chronological and strictly older than the cursor. `before` accepts either an ISO-8601 UTC datetime or the tie-safe compound cursor `<iso_datetime>|<uuid>` emitted in `next_before`.
 - `DELETE /api/workspaces/{workspace_id}/conversations/{conversation_id}/messages/{message_id}` → `204`, owner only. Only user messages may be individually removed; assistant messages are retained for citation integrity.
 
-`Conversation = {"id":"uuid","workspace_id":"uuid","title":"string","created_at":"datetime","updated_at":"datetime"}`. `Message = {"id":"uuid","conversation_id":"uuid","role":"user|assistant","content":"string","citations_json":[],"retrieval_trace_json":[],"abstained":false,"grounding_mode":"sources|abstained|web_fallback","web_citations_json":[],"created_at":"datetime"}` (`Message` may also include optional `"abstention_reason":"string|null"`, `"original_question":"string|null"`, and `"rewritten_question":"string|null"`). Demo chat is not persisted. Conversation and message routes require authentication and return `403 DEMO_READ_ONLY` for the demo workspace. Individual assistant deletes return `403 ASSISTANT_MESSAGE_PROTECTED`.
+`Conversation = {"id":"uuid","workspace_id":"uuid","title":"string","created_at":"datetime","updated_at":"datetime"}`. `Message = {"id":"uuid","conversation_id":"uuid","role":"user|assistant","content":"string","citations_json":[],"retrieval_trace_json":[],"abstained":false,"grounding_mode":"sources|abstained|web_fallback|web|mixed|general","web_citations_json":[],"created_at":"datetime"}` (`Message` may also include optional `"abstention_reason":"string|null"`, `"original_question":"string|null"`, and `"rewritten_question":"string|null"`; items in `citations_json` and `web_citations_json` may include optional integer `"citation_index"` mapping inline `[n]` or `[1, 2]` references to one shared namespace, with only cited references persisted). Demo chat is not persisted. Conversation and message routes require authentication and return `403 DEMO_READ_ONLY` for the demo workspace. Individual assistant deletes return `403 ASSISTANT_MESSAGE_PROTECTED`.
 
 ### Q&A SSE
 
 - `POST /api/workspaces/{workspace_id}/questions` requires bearer token except read-only demo access. Body:
 
 ```json
-{"question":"string","conversation_id":"uuid|null","selected_source_ids":["uuid"],"allow_web_search":false,"preferred_provider":"default"}
+{"question":"string","conversation_id":"uuid|null","selected_source_ids":["uuid"],"search_mode":"auto","preferred_provider":"default"}
 ```
 
-`selected_source_ids` may be omitted or empty to include all ready sources (and, on signed-in owned workspaces, `parsing`/`indexing` sources with `indexed_pages > 0` and embedded chunks); if supplied, every ID must belong to the workspace and owner, otherwise `422 INVALID_SOURCE_SELECTION`. Only embedded chunks from authorized ready sources (or partially indexed sources on owned workspaces while OCR continues) are searched; Curriculum Audit strictly requires `ready` sources. When `allow_web_search` is `true` on an owned workspace and no indexed chunks match (including while sources are still uploading or running OCR), the stream falls back to web search. A null conversation creates one for authenticated users. Demo questions are ephemeral, ready-only, and a non-null `conversation_id` returns `422 DEMO_NON_PERSISTENT_CHAT`. Response `200 text/event-stream`; events are defined below. Non-stream validation/auth failures use normal error envelope.
+`selected_source_ids` may be omitted or empty to include all ready sources (and, on signed-in owned workspaces, `parsing`/`indexing` sources with `indexed_pages > 0` and embedded chunks); if supplied, every ID must belong to the workspace and owner, otherwise `422 INVALID_SOURCE_SELECTION`. Only embedded chunks from authorized ready sources (or partially indexed sources on owned workspaces while OCR continues) are searched; Curriculum Audit strictly requires `ready` sources. A null conversation creates one for authenticated users. Demo questions are ephemeral, ready-only for local retrieval, and IP-rate-limited; a non-null `conversation_id` returns `422 DEMO_NON_PERSISTENT_CHAT`. Offline fixtures make no provider calls. Response `200 text/event-stream`; events are defined below. Non-stream validation/auth failures use normal error envelope.
 
-- `allow_web_search` defaults to `false`. On a signed-in owned workspace, opt-in permits the configured web provider to try answering after uploaded sources fail the evidence check. The selected sources are always searched first. Demo opt-in returns `403 DEMO_WEB_SEARCH_FORBIDDEN`.
+- `search_mode` is optional and supports `"auto"` (default: runs optional web search first plus selected local sources), `"local"` (searches only selected PDFs; this explicit scope can abstain when unsupported), and `"web"` (skips workspace retrieval and answers with clearly marked unverified general knowledge when web search is unavailable or yields no usable snippets). Legacy `allow_web_search` remains accepted: omitted defaults to `"auto"`, `false` maps to `"local"`, and `true` maps to `"auto"`; `search_mode` takes precedence when both are provided. Live guest demo supports the same three modes (IP-rate-limited, ephemeral).
+- Optional web search uses Tavily Basic at most once per request, sending only the current question after privacy checks—never conversation history, rewritten queries, or document text. The LLM receives the question, selected excerpts, and web snippets, and may use clearly marked general knowledge when no usable grounding is available (outside explicit `"local"` abstention). Availability of web search or answer providers is not guaranteed.
 - `preferred_provider` supports `default`, `groq`, and `gemini`. On an owned workspace this can prioritize a configured server provider for source-grounded answer generation. An unavailable preference leaves the configured order in effect. Model selection stays server-side. A non-default preference in the demo returns `403 DEMO_READ_ONLY`.
 
 ### Curriculum Audit
@@ -276,15 +277,15 @@ Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `r
 ```json
 {"event":"status","data":{"request_id":"uuid","stage":"rewriting|retrieving|generating|saving","message":"string"}}
 {"event":"token","data":{"request_id":"uuid","text":"string"}}
-{"event":"citations","data":{"request_id":"uuid","items":[{"chunk_id":"uuid","source_id":"uuid","source_name":"string","page_start":1,"page_end":2,"excerpt":"string","extraction_method":"embedded|ocr"}]}}
-{"event":"web_citations","data":{"request_id":"uuid","grounding_mode":"web_fallback","items":[{"title":"string","url":"string"}]}}
+{"event":"citations","data":{"request_id":"uuid","items":[{"chunk_id":"uuid","source_id":"uuid","source_name":"string","page_start":1,"page_end":2,"excerpt":"string","extraction_method":"embedded|ocr","citation_index":1}]}}
+{"event":"web_citations","data":{"request_id":"uuid","grounding_mode":"web|mixed","items":[{"title":"string","url":"string","citation_index":2}]}}
 {"event":"retrieval_trace","data":{"request_id":"uuid","items":[{"chunk_id":"uuid","source_name":"string","page_start":1,"dense_rank":1,"lexical_rank":null,"rrf_score":0.03,"extraction_method":"embedded|ocr"}]}}
 {"event":"abstained","data":{"request_id":"uuid","abstained":true,"reason":"insufficient_evidence","message":"The selected sources do not contain enough evidence to answer this."}}
 {"event":"error","data":{"request_id":"uuid","code":"PROVIDER_RATE_LIMITED","message":"The answer service is temporarily unavailable. Please retry later.","retryable":true}}
-{"event":"done","data":{"request_id":"uuid","conversation_id":"uuid|null","user_message_id":"uuid|null","assistant_message_id":"uuid|null","abstained":false,"grounding_mode":"sources|abstained|web_fallback"}}
+{"event":"done","data":{"request_id":"uuid","conversation_id":"uuid|null","user_message_id":"uuid|null","assistant_message_id":"uuid|null","abstained":false,"grounding_mode":"sources|abstained|web_fallback|web|mixed|general"}}
 ```
 
-`token.text` is a delta, not the complete answer. `citations.items` only contains citations validated against chunks retrieved for this request. Retrieval trace is owner-only and optional; public demo trace must not reveal user data. Without web fallback, abstention emits zero `token` events and empty citations. With web fallback, `web_citations` carries web links separately from the empty PDF citation list and `done.abstained` stays `true` to record insufficient evidence from uploaded sources. Consumers may use the optional `done.grounding_mode` field to distinguish these outcomes. In demo mode message IDs and conversation ID are null.
+`token.text` is a delta, not the complete answer. `citations` always emits the local list (empty when no local chunks are cited); `citations.items` only contains citations validated against chunks retrieved for this request. `web_citations` emits only when `grounding_mode` is `"web"` or `"mixed"`, carrying `grounding_mode` and web links separately from local PDF citations. Items in both lists (and persisted `citations_json` / `web_citations_json`) may include an optional integer `citation_index` mapping inline `[n]` or `[1, 2]` references in the answer text to one shared namespace; only cited references are emitted. Retrieval trace is owner-only and optional; public demo trace must not reveal user data. New answers with `grounding_mode` `"web"`, `"mixed"`, `"general"`, or `"sources"` emit `done.abstained: false`. Explicit `"local"` abstention emits `abstained`, zero `token` events, empty `citations`, no `web_citations`, `done.abstained: true`, and `done.grounding_mode: "abstained"`. Legacy `"web_fallback"` rows remain readable with `abstained: true`. In demo mode message IDs and conversation ID are null.
 
 ## 5. Environment variables
 
@@ -378,7 +379,7 @@ Each message is UTF-8 `event: <name>\ndata: <JSON>\n\n`. All payloads include `r
 | `LLM_PRIMARY_MODEL` | `configure-current-supported-model` | Verified active primary model ID |
 | `LLM_FALLBACK_MODEL` | `configure-current-supported-model` | Verified active fallback model ID |
 | `LLM_REQUEST_TIMEOUT_SECONDS` | `60` | Provider timeout |
-| `WEB_SEARCH_PROVIDER` | `none` | Optional web fallback, `none\|tavily` |
+| `WEB_SEARCH_PROVIDER` | `none` | Optional Tavily Basic web search, `none\|tavily` (current question only) |
 | `TAVILY_API_KEY` | `replace-me` | Server-only Tavily credential |
 | `TRUSTED_PROXY_HOSTS` | `127.0.0.1,::1,testclient` | Trusted proxy hosts, or `azure-container-apps` only behind mandatory ACA ingress with Uvicorn proxy processing disabled (rightmost IP only) |
 | `RATE_LIMIT_USER_PER_MINUTE` | `20` | Authenticated request rate |

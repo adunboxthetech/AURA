@@ -16,7 +16,7 @@ from app.core.auth import AuthenticatedUser
 from app.core.config import Settings
 from app.core.errors import AppError, get_request_id
 from app.providers.protocol import ProviderPreference
-from app.services.qa_service import QAService
+from app.services.qa_service import QAService, SearchMode
 
 router = APIRouter(prefix="/workspaces", tags=["questions"])
 
@@ -26,7 +26,8 @@ class QuestionPayload(BaseModel):
     question: str
     conversation_id: UUID | None = None
     selected_source_ids: list[UUID] = Field(default_factory=list)
-    allow_web_search: StrictBool = False
+    search_mode: SearchMode | None = None
+    allow_web_search: StrictBool = True
     preferred_provider: ProviderPreference = "default"
 
 
@@ -56,7 +57,7 @@ async def ask_question(
         question=payload.question,
         conversation_id=payload.conversation_id,
         selected_source_ids=payload.selected_source_ids,
-        allow_web_search=payload.allow_web_search,
+        search_mode=payload.search_mode or ("auto" if payload.allow_web_search else "local"),
         preferred_provider=payload.preferred_provider,
     )
     return StreamingResponse(

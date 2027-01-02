@@ -58,7 +58,7 @@ export type AuthUiState =
 
 export type DemoUiState =
   | { status: 'loading' }
-  | { status: 'ready'; workspace: Workspace }
+  | { status: 'ready'; workspace: Workspace; webSearchAvailable?: boolean }
   | { status: 'error'; message: string };
 
 export interface PendingSpaceIntent {
@@ -703,7 +703,12 @@ export class AuthCoordinator {
       if (myDemoId !== this.demoAttemptId || controller.signal.aborted) return;
 
       markAuthTiming('aura:demo:ready');
-      this.emit({ demo: { status: 'ready', workspace: demoWs } });
+      this.emit({ demo: {
+        status: 'ready', workspace: demoWs,
+        ...(demoSession.web_search_available !== undefined && {
+          webSearchAvailable: demoSession.web_search_available,
+        }),
+      } });
     } catch {
       if (myDemoId !== this.demoAttemptId || controller.signal.aborted) return;
       this.emit({

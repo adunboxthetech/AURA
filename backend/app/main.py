@@ -25,7 +25,7 @@ from app.embeddings.indexer import EmbeddingChunkIndexer
 from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
 from app.embeddings.protocol import EmbeddingProvider
 from app.providers.http import ProviderPool
-from app.providers.protocol import WebSearchLLMProvider
+from app.providers.protocol import WebSearchProvider
 from app.providers.router import FailoverLLMRouter
 from app.providers.web_search import build_web_search_provider
 from app.repositories.memory import InMemoryPhase1Store
@@ -97,7 +97,7 @@ def create_app(
     embedding_provider: EmbeddingProvider | None = None,
     retrieval_service: HybridRetrievalService | None = None,
     llm_router: FailoverLLMRouter | None = None,
-    web_search_provider: WebSearchLLMProvider | None = None,
+    web_search_provider: WebSearchProvider | None = None,
     qa_service: QAService | None = None,
     enable_watchdog: bool | None = None,
 ) -> FastAPI:
@@ -175,7 +175,7 @@ def create_app(
     resolved_web_search = None
     if not resolved_settings.offline_demo_mode:
         resolved_web_search = web_search_provider or build_web_search_provider(
-            resolved_settings, resolved_llm, transport=generation_pool
+            resolved_settings, transport=generation_pool
         )
     review = None
     if not resolved_settings.offline_demo_mode and resolved_settings.evidence_mode in {"decision", "selective"}:
