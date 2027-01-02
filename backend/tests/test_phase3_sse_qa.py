@@ -815,3 +815,59 @@ async def test_sensitive_question_skips_search_even_with_injected_provider(owned
     assert not search.calls
     assert _payload(frames, "done")["grounding_mode"] == "general"
     assert not any(e in {"abstained", "web_citations"} for e, _ in frames)
+
+
+@pytest.mark.parametrize(("scope", "expected", "searches"), [
+    ({"allow_web_search": False}, "sources", 0),
+    ({"allow_web_search": True}, "mixed", 1),
+    ({"search_mode": "local", "allow_web_search": True}, "sources", 0),
+    ({"search_mode": "web"}, "web", 1),
+    ({}, "mixed", 1),
+])
+async def test_compound_scope_and_legacy_requests_through_signed_in_stream(
+    owned, scope, expected, searches,
+):
+    from app.services.decision import DecisionReview
+
+    app, client, workspace, _, source, *_ = owned
+    question = "Compare page replacement policies & explain Belady's Anomaly"
+    refs = "[1, 2]" if expected == "mixed" else "[1]"
+    draft = f"FIFO can exhibit Belady's anomaly {refs}. A full comparison is unavailable."
+    provider = Provider("groq", [draft])
+    web = Search()
+    qa = _mock_live_service(app, FailoverLLMRouter(provider), web)
+    checked = []
+
+    class Review(DecisionReview):
+        async def _ask(self, data, checks):
+            if "grounded" in checks:
+                checked.append(data)
+                return {"grounded": 0.91}
+            assert expected != "web"
+            assert data["parts"][1] == "explain Belady's Anomaly"
+            return {"sufficient0": 0.01, "sufficient1": 0.94, "p0": 0.97}
+
+    qa._review = Review(None, "fixture", "fixture")
+    app.state.qa_service = qa
+    base = f"/api/workspaces/{workspace.id}"
+    frames = _frames(await client.post(base + "/questions", json={
+        "question": question, "selected_source_ids": [str(source)], **scope,
+    }))
+    done = _payload(frames, "done")
+    assert done["grounding_mode"] == expected
+    assert web.calls == [question] * searches
+    assert len(checked) == 1 and checked[0]["question"] == question
+    assert checked[0]["answer"] == draft
+    assert checked[0]["parts"] == ("Compare page replacement policies", "explain Belady's Anomaly")
+    assert ("<source_excerpt" in provider.messages[-1].content) == (expected != "web")
+    assert "complete a comparison from prior knowledge" in provider.messages[0].content
+    assert bool(_payload(frames, "citations")["items"]) == (expected != "web")
+    assert any(e == "web_citations" for e, _ in frames) == bool(searches)
+    if expected == "mixed":
+        assert "Belady's anomaly" in checked[0]["citations"]["1"]
+        assert "page frames" in checked[0]["citations"]["2"]
+    path = f"{base}/conversations/{done['conversation_id']}/messages"
+    saved = (await client.get(path)).json()["items"][-1]
+    assert saved["grounding_mode"] == expected
+    assert saved["content"] == draft
+    assert saved["citations_json"] == _payload(frames, "citations")["items"]

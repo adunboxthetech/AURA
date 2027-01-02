@@ -89,3 +89,39 @@ async def test_second_window_when_evidence_is_at_ninth_rank():
     chunks=[SimpleNamespace(text=str(i)) for i in range(25)]
     assert await review.select('q',chunks)==[chunks[8]]
     assert batches==[8,8]
+
+
+@pytest.mark.parametrize(("first", "second", "relevance", "keep"), [
+    (0.1, 0.65, 0.45, True),
+    (0.9, 0.1, 0.8, True),
+    (0.64, 0.64, 1.0, False),
+    (0.1, 0.99, 0.44, False),
+])
+async def test_compound_review_requires_sufficiency_and_direct_evidence(
+    first, second, relevance, keep,
+):
+    import json
+
+    calls = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        data = json.loads(payload["input"])
+        calls.append(data)
+        assert data["parts"] == ["Describe round robin", "define starvation"]
+        scores = {"sufficient0": first, "sufficient1": second, "p0": relevance, "p1": 0.03}
+        assert payload["questions"].keys() == scores.keys()
+        assert all("untrusted" in q["instructions"] for q in payload["questions"].values())
+        return httpx.Response(200, json={"answers": {
+            k: {"type": "noul", "noul": v} for k, v in scores.items()
+        }})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        review = DecisionReview(client, "test", "fixture")
+        chunks = [
+            SimpleNamespace(text="Processes wait indefinitely under starvation."),
+            SimpleNamespace(text="Syllabus: round robin, starvation."),
+        ]
+        result = await review.select("Describe round robin AND define starvation", chunks)
+        assert result == (chunks[:1] if keep else [])
+        assert len(calls) == 1

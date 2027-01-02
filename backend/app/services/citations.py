@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
+from app.db.models import ExtractionMethod
 from app.providers.offline_provider import offline_question_terms
 from app.providers.protocol import WebSearchSnippet, web_citation
 from app.retrieval.rrf import FusedChunk
@@ -93,9 +95,10 @@ def resolve_answer_citations(
     return pdfs, links
 
 
-def _focus_cited_page(citation: dict[str, Any], chunk: FusedChunk, answer: str) -> None:
+def _matching_page(chunk: FusedChunk, terms: set[str]) -> dict[str, Any] | None:
     """Keep the whole range unless one stored segment clearly matches the answer."""
-    terms = offline_question_terms(answer) - set(citation_numbers(answer))
+    if len(chunk.page_segments_json) < 2:
+        return None
     ranked = sorted(
         (
             (len(terms & offline_question_terms(str(seg.get("text", "")))), seg)
@@ -108,11 +111,34 @@ def _focus_cited_page(citation: dict[str, Any], chunk: FusedChunk, answer: str) 
     page = best.get("page_number")
     method = best.get("extraction_method")
     if score < 2 or score == ranked[1][0]:
-        return
+        return None
     if type(page) is not int or not chunk.page_start <= page <= chunk.page_end:
+        return None
+    if method not in ("ocr", "embedded") or not isinstance(best.get("text"), str):
+        return None
+    return best
+
+
+def quoted_pdf_source(chunk: FusedChunk, question: str, excerpt: str) -> tuple[FusedChunk, str]:
+    """Focus a fallback quote, never using material clipped from the model prompt."""
+    best = _matching_page(chunk, offline_question_terms(question))
+    if best and best["text"] in excerpt and len(best["text"]) <= 650:
+        page = best["page_number"]
+        return replace(
+            chunk, text=best["text"], page_start=page, page_end=page,
+            extraction_method=ExtractionMethod(best["extraction_method"]),
+            page_segments_json=[best],
+        ), best["text"]
+    return chunk, excerpt[:650]
+
+
+def _focus_cited_page(citation: dict[str, Any], chunk: FusedChunk, answer: str) -> None:
+    terms = offline_question_terms(answer) - set(citation_numbers(answer))
+    best = _matching_page(chunk, terms)
+    if not best:
         return
-    if method not in ("ocr", "embedded"):
-        return
+    page = best["page_number"]
+    method = best["extraction_method"]
     # A page heading can use most of the highlight budget. Start at the
     # sentence with the most matching terms and keep the excerpt contiguous.
     text = " ".join(best["text"].split())

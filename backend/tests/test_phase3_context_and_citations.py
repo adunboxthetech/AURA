@@ -248,3 +248,22 @@ def test_only_prose_references_can_ground_an_answer():
     assert resolve_answer_citations(examples, chunks) == ([], [])
     pdfs, _ = resolve_answer_citations(examples + "Claim [2][1; 2].", chunks)
     assert [item["citation_index"] for item in pdfs] == [2, 1]
+
+
+def test_quote_focus_requires_a_unique_page_inside_the_prompt():
+    from app.services.citations import quoted_pdf_source
+
+    first = "CPU scheduling and context switches."
+    second = "Increasing FIFO frames can increase page faults."
+    text = first + "\n\n" + second
+    chunk = replace(_chunk(text), page_segments_json=[
+        {"page_number": 7, "text": first, "extraction_method": "ocr"},
+        {"page_number": 8, "text": second, "extraction_method": "embedded"},
+    ])
+    focused, quote = quoted_pdf_source(chunk, "Explain FIFO page faults", text)
+    assert quote == second
+    assert focused.chunk_id == chunk.chunk_id
+    assert focused.page_start == focused.page_end == 8
+    assert focused.extraction_method == ExtractionMethod.EMBEDDED
+    assert quoted_pdf_source(chunk, "Explain FIFO page faults", first) == (chunk, first)
+    assert quoted_pdf_source(chunk, "CPU scheduling and FIFO frames", text) == (chunk, text)

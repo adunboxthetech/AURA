@@ -9,6 +9,7 @@ import httpx
 
 from app.embeddings.google_provider import _quota_details, _retry_after_seconds
 from app.providers.protocol import LLMProviderError
+from app.retrieval.query import compound_requests
 from app.retrieval.rrf import FusedChunk
 from app.services.citations import citation_numbers, extract_citation_indices
 
@@ -100,16 +101,35 @@ class DecisionReview:
         if not candidates:
             return []
         passages = {f"p{i}": c.text for i, c in enumerate(candidates)}
-        scores = await self._ask(
-            {"question": question, "passages": passages},
-            {"sufficient": "Can these passages alone answer the question or an independent "
-             "part of a multi-part question, including direct calculations? Reject mere topic "
-             "mentions, unrelated material and different mechanisms.",
-             **{k: f"Does passage {k} directly supply facts or steps for answering the question, "
-                "beyond matching terminology? Consider translations and paraphrases."
-                for k in passages}},
-        )
-        if scores["sufficient"] < 0.65:
+        data: dict[str, object] = {"question": question, "passages": passages}
+        parts = compound_requests(question)
+        if parts:
+            # A broad comparison can be unsupported even when a separate explanation
+            # is fully evidenced. Score the requests independently in the same call.
+            data["parts"] = parts
+            sufficiency = {
+                f"sufficient{i}": (
+                    f"Can the passages alone answer request parts[{i}]? Assess only this request "
+                    "in context, even if the other request cannot be answered. Require direct "
+                    "evidence, not a topic mention, syllabus listing or unrelated mechanism."
+                )
+                for i in range(len(parts))
+            }
+            target = "at least one complete request in parts"
+        else:
+            sufficiency = {
+                "sufficient": "Can these passages alone answer the question or an independent "
+                "part of a multi-part question, including direct calculations? Reject mere topic "
+                "mentions, unrelated material and different mechanisms."
+            }
+            target = "the question"
+        relevance = {
+            k: f"Does passage {k} directly supply facts or steps for answering {target}, "
+            "beyond matching terminology? Consider translations and paraphrases."
+            for k in passages
+        }
+        scores = await self._ask(data, {**sufficiency, **relevance})
+        if not any(scores[key] >= 0.65 for key in sufficiency):
             return []
         order = sorted(range(len(candidates)), key=lambda i: -scores[f"p{i}"])
         return [candidates[i] for i in order if scores[f"p{i}"] >= 0.45]
@@ -120,14 +140,25 @@ class DecisionReview:
             return False
         if not ids:
             return False
+        data: dict[str, object] = {
+            "question": question, "answer": answer,
+            "citations": {str(i): excerpts[i - 1] for i in ids},
+        }
+        coverage = ""
+        if parts := compound_requests(question):
+            data["parts"] = parts
+            coverage = (
+                " Check each request in parts. At least one must be answered with cited"
+                " evidence. For every other request require a supported answer or an explicit"
+                " statement of what the evidence lacks. Reject unsupported comparisons."
+            )
         scores = await self._ask(
-            {"question": question, "answer": answer,
-             "citations": {str(i): excerpts[i - 1] for i in ids}},
+            data,
             {"grounded": "Does the answer address the exact question and support every "
              "substantive claim with the corresponding numbered citations? Allow directly "
              "derived calculations and faithful translations in any language. Accept a partial "
              "answer if it identifies the unanswered parts and all claims are supported. Ignore "
              "harmless formatting and citation placement. Reject contradictions, incorrect "
-             "mechanisms, fabricated references and unsupported claims."},
+             "mechanisms, fabricated references and unsupported claims." + coverage},
         )
         return scores["grounded"] >= 0.7

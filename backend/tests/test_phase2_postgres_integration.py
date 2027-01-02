@@ -394,8 +394,9 @@ async def test_restart_and_direct_upload(postgres_connection, offline_settings):
     assert await prepare(state, ws.id, "one", len(raw), sha256(raw).hexdigest()) is None
 
 
+@pytest.mark.parametrize("reviewed", [False, True])
 async def test_guest_compound_question_uses_indexed_lecture_page(
-    postgres_connection, offline_settings
+    postgres_connection, offline_settings, reviewed
 ):
     import asyncio
     from html import escape
@@ -405,6 +406,7 @@ async def test_guest_compound_question_uses_indexed_lecture_page(
     from app.embeddings.offline_provider import DeterministicOfflineEmbeddingProvider
     from app.main import create_app
     from app.providers.router import FailoverLLMRouter
+    from app.services.decision import DecisionReview
     from app.services.demo_seed import (
         DEMO_NOTES_SOURCE_ID,
         DEMO_SYLLABUS_SOURCE_ID,
@@ -438,7 +440,9 @@ async def test_guest_compound_question_uses_indexed_lecture_page(
     )
     provider = Provider("groq", [answer])
     app = create_app(
-        settings=offline_settings.model_copy(update={"offline_demo_mode": False}),
+        settings=offline_settings.model_copy(update={
+            "offline_demo_mode": False, "rate_limit_ip_per_minute": 12,
+        }),
         phase1_store=store,
         object_storage=storage,
         embedding_provider=DeterministicOfflineEmbeddingProvider(),
@@ -446,6 +450,32 @@ async def test_guest_compound_question_uses_indexed_lecture_page(
     )
     notes, syllabus = str(DEMO_NOTES_SOURCE_ID), str(DEMO_SYLLABUS_SOURCE_ID)
     starter = "Compare page replacement policies & explain Belady's Anomaly"
+    narrow = "What is Belady's anomaly under FIFO replacement?"
+    verified = []
+
+    class FixtureReview(DecisionReview):
+        async def _ask(self, data, checks):
+            if "grounded" in checks:
+                verified.append(data)
+                return {"grounded": 0.05 if "unsupported draft" in data["answer"] else 0.95}
+            # Model the observed failure: a whole-question comparison is unsupported.
+            # A separate explanation is supported by notes, never by a syllabus mention.
+            passages = data["passages"]
+            facts = {k: "increases page faults under FIFO" in v for k, v in passages.items()}
+            scores = dict.fromkeys(checks, 0.05)
+            if not any(facts.values()) or "Belady" not in data["question"]:
+                return scores
+            for key, direct in facts.items():
+                scores[key] = 0.95 if direct else 0.05
+            if data["question"] == narrow:
+                scores["sufficient"] = 0.95
+            for i, part in enumerate(data.get("parts", [])):
+                if part.lower().startswith("explain belady"):
+                    scores[f"sufficient{i}"] = 0.95
+            return scores
+
+    if reviewed:
+        app.state.qa_service._review = FixtureReview(None, "fixture", "fixture")
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://testserver"
     ) as client:
@@ -464,10 +494,10 @@ async def test_guest_compound_question_uses_indexed_lecture_page(
             )
 
         for question, sources in [
+            (narrow, [notes]),
             (starter, [syllabus, notes]),
             (starter.replace("&", "and").replace("'", "’"), [notes]),
             ("Explain Belady's anomaly and describe Optimal eviction rules", [notes]),
-            ("What is Belady's anomaly under FIFO replacement?", [notes]),
         ]:
             frames = await ask(question, sources)
             assert _payload(frames, "done")["grounding_mode"] == "sources"
@@ -501,6 +531,27 @@ async def test_guest_compound_question_uses_indexed_lecture_page(
                     row["source_name"] == "CS701_Syllabus_2026.pdf"
                     for row in _payload(frames, "retrieval_trace")["items"]
                 )
+        if reviewed:
+            provider.responses = ["I cannot verify that claim."]
+            frames = await ask(starter, [syllabus])
+            assert _payload(frames, "done")["grounding_mode"] == "general"
+            assert not _payload(frames, "citations")["items"]
+            assert "general knowledge" in provider.messages[0].content
+            assert "<source_excerpt" not in provider.messages[-1].content
+
+            # Reject both drafts. The quote must point to the relevant stored
+            # segment rather than starting with the scheduling text from page 1.
+            provider.responses = ["unsupported draft [1]"]
+            frames = await ask(starter, [notes], "local")
+            assert "unsupported draft" not in str(frames)
+            quote = _payload(frames, "token")["text"]
+            assert "PDF source excerpt [1]" in quote and "Belady's anomaly occurs" in quote
+            assert "CPU Scheduling" not in quote
+            pdf, = _payload(frames, "citations")["items"]
+            assert pdf["page_start"] == pdf["page_end"] == 2
+            assert "Belady's anomaly" in pdf["excerpt"]
+            assert [item["answer"] for item in verified[-2:]] == ["unsupported draft [1]"] * 2
+
         web = Search()
         app.state.qa_service._web = web
         provider.responses = ["More frames can increase FIFO page faults [1, ", "2]."]
@@ -516,4 +567,11 @@ async def test_guest_compound_question_uses_indexed_lecture_page(
         assert _payload(frames, "done")["grounding_mode"] == "web"
         assert _payload(frames, "citations")["items"] == []
         assert "OS_Algorithms_Lecture_Notes" not in provider.messages[-1].content
-    assert provider.calls == 6
+    assert provider.calls == (9 if reviewed else 6)
+    if reviewed:
+        assert len(verified) == 8
+        assert verified[1]["question"] == starter
+        assert "increases page faults under FIFO" in verified[1]["citations"]["1"]
+        assert verified[-2]["question"] == starter
+        assert "increases page faults under FIFO" in verified[-2]["citations"]["2"]
+        assert verified[-1]["citations"] == {"1": "FIFO can show Belady's anomaly."}
