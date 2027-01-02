@@ -546,7 +546,7 @@ test('SpacesHome and empty ChatPanel render tasteful personalized first-name gre
   assert.match(legacyHomeHtml, /Your study/);
 
   const baseChatProps = {
-    webAvailable: false,
+    showSearchModes: false,
     pendingUpload: false,
     previewOnly: false,
     loadingSources: false,
@@ -569,9 +569,9 @@ test('SpacesHome and empty ChatPanel render tasteful personalized first-name gre
     onDeleteUserMessage: asyncNoop,
     onSendQuestion: asyncNoop,
     preferredProvider: 'default' as const,
-    allowWebSearch: false,
+    searchMode: 'local' as const,
     onChangePreferredProvider: noop,
-    onToggleWebSearch: noop,
+    onSearchModeChange: noop,
     onRetryWithWebSearch: asyncNoop,
     onStopStreaming: noop,
     onCitationClick: noop,
@@ -1189,7 +1189,7 @@ test('isolated auth preview keeps true zero counts and shows honest disabled cop
 
   // ChatPanel in preview (demo & personal) vs normal empty state
   const baseChatProps = {
-    webAvailable: false,
+    showSearchModes: false,
     pendingUpload: false,
     previewOnly: false,
     loadingSources: false,
@@ -1212,9 +1212,9 @@ test('isolated auth preview keeps true zero counts and shows honest disabled cop
     onDeleteUserMessage: asyncNoop,
     onSendQuestion: asyncNoop,
     preferredProvider: 'default' as const,
-    allowWebSearch: false,
+    searchMode: 'local' as const,
     onChangePreferredProvider: noop,
-    onToggleWebSearch: noop,
+    onSearchModeChange: noop,
     onRetryWithWebSearch: asyncNoop,
     onStopStreaming: noop,
     onCitationClick: noop,

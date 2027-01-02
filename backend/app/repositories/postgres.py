@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
 from collections import Counter
@@ -16,6 +17,7 @@ from sqlalchemy import (
     Select,
     and_,
     bindparam,
+    case,
     cast,
     column,
     delete,
@@ -80,6 +82,18 @@ from app.repositories.protocols import (
     require_user_message,
     take_recent_turns_desc,
 )
+
+_REQUEST = r"(?:compare|contrast|define|describe|explain) (.{1,160}?)"
+_COMPOUND_REQUEST = re.compile(rf"{_REQUEST} (?:&|and) {_REQUEST}", re.IGNORECASE)
+
+
+def _compound_topics(query: str) -> tuple[str, ...]:
+    """Recognize two explicit requests without reinterpreting web search operators."""
+    normalized = " ".join(query.split()).replace("’", "'")
+    if re.search(r'"|(?:^| )-|\bor\b', normalized, re.IGNORECASE):
+        return ()
+    match = _COMPOUND_REQUEST.fullmatch(normalized)
+    return match.groups() if match else ()
 
 
 def _utcnow() -> datetime:
@@ -1766,14 +1780,23 @@ class PostgresPhase1Store:
         if workspace is None:
             return []
         # Match the generated tsvector's regconfig and bind the untrusted query text.
-        ts_query = func.websearch_to_tsquery(literal_column("'english'::regconfig"), query_text)
+        english = literal_column("'english'::regconfig")
+        ts_query = func.websearch_to_tsquery(english, query_text)
+        matches = Chunk.search_tsv.bool_op("@@")(ts_query)
         score = func.ts_rank_cd(Chunk.search_tsv, ts_query)
+        # Request verbs need not occur in the answer. Expand only to whole topic
+        # phrases outside syllabi. After stopword removal a lone term has one node.
+        for topic in _compound_topics(query_text):
+            phrase = func.phraseto_tsquery(english, topic)
+            eligible = and_(SourceDocument.doc_type != DocType.SYLLABUS, func.numnode(phrase) > 1)
+            matches = or_(matches, and_(eligible, Chunk.search_tsv.bool_op("@@")(phrase)))
+            score = score + case((eligible, func.ts_rank_cd(Chunk.search_tsv, phrase)), else_=0)
         stmt = (
             self._ready_candidate_statement(
                 workspace_id, workspace.owner_id, source_ids, include_partial=include_partial
             )
             .add_columns(score.label("raw_score"))
-            .where(Chunk.search_tsv.bool_op("@@")(ts_query))
+            .where(matches)
             .order_by(score.desc(), Chunk.id.asc())
             .limit(limit)
         )

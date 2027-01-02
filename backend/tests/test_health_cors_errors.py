@@ -44,6 +44,7 @@ async def test_demo_session_contract_and_cors_headers(
     assert body["demo"] is True
     assert body["read_only"] is True
     assert body["persistent_chat"] is False
+    assert body["web_search_available"] is False
     assert body["workspace"]["id"] == DEMO_WORKSPACE_ID
 
 

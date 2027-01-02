@@ -6,7 +6,7 @@
 
 ## User goal
 
-A student opens the deployed URL, optionally signs in, creates a subject workspace, uploads a syllabus, notes, previous-year questions, or a digital textbook, and asks questions grounded in those sources. Answers stream into chat with source/page citations; clicking a citation navigates the PDF viewer to that one-based page. If sources do not support a response, the system abstains.
+A student opens the deployed URL, optionally signs in, creates a subject workspace, uploads a syllabus, notes, previous-year questions, or a digital textbook, and asks a question. Auto answers use available web results and relevant selected PDFs. Inline source groups open cited web links or take the PDF viewer to the cited one-based page. Answers without usable evidence carry a general knowledge warning.
 
 Visitors can open a one-click, read-only Demo Workspace without signup. The left pane contains workspace/source controls, upload/progress, privacy disclosure, Chat and Curriculum Audit tabs, source-selection checkboxes, streamed Markdown/math/table answers, and a collapsible Retrieval Inspector. The right pane is a PDF.js viewer. On narrow screens panes stack or become tabs.
 
@@ -20,8 +20,8 @@ Visitors can open a one-click, read-only Demo Workspace without signup. The left
 - Hosted embeddings in batches of 64 with bounded exponential backoff/retry; PostgreSQL `pgvector` + `tsvector` hybrid retrieval and RRF.
 - Persistent conversations/messages; lightweight follow-up query rewriting uses at most the last three turns and stays within 3,500 context tokens.
 - Optional selected-source filtering for Q&A.
-- Configurable Groq/Gemini SSE answer generation with failover before the first token, deterministic citation validation, evidence-based abstention, and persisted compact retrieval traces.
-- Signed-in users can opt into Web Search when uploaded sources lack evidence. The search provider receives only the standalone question. Web references are displayed separately from PDF citations when the frontend integration is added.
+- Configurable Groq/Gemini SSE answer generation with failover before the first token, deterministic citation validation, labeled general knowledge, and persisted compact retrieval traces.
+- Question requests support `search_mode`: `auto` (default, optional web search first plus selected PDFs), `local` (selected PDFs only; may abstain), and `web` (no workspace retrieval; clearly marked unverified general knowledge if unavailable), including in the IP-rate-limited ephemeral guest demo. Optional Tavily Basic receives only the current question after privacy checks (never history, rewrites, or document text); offline fixtures make no provider calls. Service availability is not guaranteed.
 - Curriculum Coverage & Gap Analyzer: syllabus-tagged sources define topics; notes/PYQ chunks provide semantic + lexical evidence; results are `covered`, `weak`, or `missing`, with validated exact-page citations.
 - `OFFLINE_DEMO_MODE` uses pre-cached permitted fixtures with deterministic, visibly labeled responses and no provider calls.
 
@@ -40,7 +40,7 @@ Evaluate dense, lexical, and RRF retrieval; embedded-text vs OCR pages; and OCR/
 3. Digital textbook up to 500 pages is eligible when within byte/quota limits; Tesseract is invoked for no more than 40 pages. Excess scanned-page files fail with the documented recovery advice.
 4. UI reflects ingestion status and page progress; failed/stale jobs can be safely retried.
 5. Source viewer access and all workspace records enforce ownership; demo access is read-only except bounded, nonpersistent demo Q&A.
-6. Q&A is workspace- and source-filtered, streams exact SSE event contract, persists history for signed-in users, rewrites follow-ups from at most three prior turns, validates citations, and abstains as needed.
+6. Q&A is workspace- and source-filtered, streams exact SSE event contract, persists history for signed-in users, rewrites follow-ups from at most three prior turns, validates citations, and labels unverified answers. Explicit PDF-only requests may abstain.
 7. Curriculum Audit returns persisted topic coverage statuses with source/page citations.
 8. Retrieval Inspector exposes documented diagnostics only when requested.
 9. Deletion correctly decrements dedup object reference counts and removes an object only after its final source reference is deleted.

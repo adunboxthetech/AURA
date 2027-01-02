@@ -9,7 +9,7 @@ from app.providers.protocol import LLMProviderError
 from app.providers.router import FailoverLLMRouter
 from app.repositories.protocols import MessageRecord
 from app.retrieval.rrf import FusedChunk
-from app.services.citations import extract_and_validate_citations
+from app.services.citations import resolve_answer_citations
 from app.services.context_budget import (
     MAX_CONTEXT_TOKENS,
     MAX_HISTORY_TURNS,
@@ -104,12 +104,15 @@ def test_citation_payload_comes_from_included_chunks() -> None:
     first = _chunk()
     second = replace(_chunk("text with OCR metadata"), extraction_method=ExtractionMethod.EMBEDDED)
     answer = "Use page 999 [2, 0, 99, 1] and Fake.pdf [2] [3]."
-    citations = extract_and_validate_citations(answer, [first, second])
+    citations, links = resolve_answer_citations(answer, [first, second])
+    assert links == []
+    assert [citation["citation_index"] for citation in citations] == [2, 1]
     assert [citation["chunk_id"] for citation in citations] == [
         str(second.chunk_id),
         str(first.chunk_id),
     ]
     assert citations[1] == {
+        "citation_index": 1,
         "chunk_id": str(first.chunk_id),
         "source_id": str(first.source_id),
         "source_name": first.source_name,
@@ -118,7 +121,7 @@ def test_citation_payload_comes_from_included_chunks() -> None:
         "excerpt": "Real source text on page seven.",
         "extraction_method": "ocr",
     }
-    assert extract_and_validate_citations("[1] [0]", []) == []
+    assert resolve_answer_citations("[1] [0]", []) == ([], [])
 
 
 async def test_followup_rewrite_is_local_offline_and_on_provider_failure() -> None:
@@ -229,8 +232,19 @@ def test_multi_page_citation_focuses_matching_evidence_and_keeps_ambiguous_range
         {"page_number": 7, "text": "CPU scheduling", "extraction_method": "embedded"},
         {"page_number": 8, "text": "FIFO page faults", "extraction_method": "ocr"},
     ])
-    focused, = extract_and_validate_citations("FIFO caused page faults [1].", [chunk])
+    (focused,), _ = resolve_answer_citations("FIFO caused page faults [1].", [chunk])
     assert focused["page_start"] == focused["page_end"] == 8
     assert focused["extraction_method"] == "ocr" and focused["excerpt"] == "FIFO page faults"
-    tied, = extract_and_validate_citations("CPU scheduling and FIFO faults [1].", [chunk])
+    (tied,), _ = resolve_answer_citations("CPU scheduling and FIFO faults [1].", [chunk])
     assert (tied["page_start"], tied["page_end"]) == (7, 8)
+
+
+def test_only_prose_references_can_ground_an_answer():
+    chunks = [_chunk("first"), _chunk("second")]
+    examples = (
+        "arr[1] dp[1][2] [[2]] [1](https://example.edu) $a[2]$\n\n"
+        "~~~py\n[1]\n~~~\n\n$$\n[2]\n$$\n"
+    )
+    assert resolve_answer_citations(examples, chunks) == ([], [])
+    pdfs, _ = resolve_answer_citations(examples + "Claim [2][1; 2].", chunks)
+    assert [item["citation_index"] for item in pdfs] == [2, 1]

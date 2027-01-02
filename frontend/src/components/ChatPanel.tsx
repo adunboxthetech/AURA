@@ -7,25 +7,17 @@ import {
   useMemo,
   useRef,
   useState,
-  type ComponentPropsWithoutRef,
 } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import {
   AlertCircle,
   ArrowUp,
   ArrowUpRight,
-  BookOpen,
-  FileSearch,
-  ExternalLink,
+  Files,
   Globe,
   Lock,
   MessageSquarePlus,
-  ShieldAlert,
   SlidersHorizontal,
   Square,
   Trash2,
@@ -37,6 +29,7 @@ import type {
   Conversation,
   PreferredProvider,
   RetrievalTraceItem,
+  SearchMode,
   SourceDocument,
 } from '../types/contracts';
 import { DEMO_SUGGESTED_QUESTIONS } from '../api/mockAdapter';
@@ -46,26 +39,19 @@ import {
   detectSubjectArtwork,
   preloadArtworkPair,
 } from '../utils/subjectArtwork';
+import { GroundedMarkdown } from './InlineCitations';
 import { RetrievalInspector } from './RetrievalInspector';
+import { SearchModePicker } from './SearchModePicker';
 import { SculptureThinkingIndicator } from './SculptureThinkingIndicator';
 import { Squircle } from './Squircle';
 import { StudioLamp } from './StudioLamp';
 
-/* Module-level immutable configs prevent ReactMarkdown & @lisse/react thrashing during 22ms streaming deltas */
+/* Module-level immutable configs prevent @lisse/react thrashing during 22ms streaming deltas */
 const USER_BUBBLE_CORNERS = {
   topLeft: { radius: 18, smoothing: 0.65 },
   topRight: { radius: 5, smoothing: 0.65 },
   bottomLeft: { radius: 18, smoothing: 0.65 },
   bottomRight: { radius: 18, smoothing: 0.65 },
-};
-const MARKDOWN_REMARK_PLUGINS = [remarkGfm, remarkMath];
-const MARKDOWN_REHYPE_PLUGINS = [rehypeKatex];
-const MARKDOWN_COMPONENTS = {
-  table: ({ children }: ComponentPropsWithoutRef<'table'>) => (
-    <div className="overflow-x-auto -mx-1 px-1">
-      <table>{children}</table>
-    </div>
-  ),
 };
 
 interface AssistantMessageCardProps {
@@ -79,10 +65,6 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   onCite,
   onInspectChunk,
 }: AssistantMessageCardProps) {
-  const webFallback = msg.grounding_mode === 'web_fallback';
-  const webCitations = webFallback
-    ? (msg.web_citations_json ?? []).filter((citation) => /^https?:\/\//i.test(citation.url))
-    : [];
   return (
     <motion.div
       initial={{ opacity: 0, y: 8 }}
@@ -96,87 +78,12 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
         surface="card"
         className="bg-[#FAF9F7]/92 dark:bg-[#09090B]/84 backdrop-blur-md p-5"
       >
-        {webFallback && (
-          <div className="mb-3 flex items-center gap-2 rounded-lg bg-[#E2A44D]/14 px-3 py-2 text-xs font-medium text-[#8F5B12] dark:text-[#F6C87E]">
-            <Globe className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>Not in your uploaded sources · Answered via Web Search</span>
-          </div>
+        {msg.delivery && (
+          <p role="status" className="mb-2 text-xs text-zinc-600 dark:text-zinc-400">
+            {msg.delivery === 'streaming' ? 'Answer in progress · Sources pending' : 'Incomplete answer · Unverified'}
+          </p>
         )}
-        <div className="aura-prose min-w-0">
-          <ReactMarkdown
-            remarkPlugins={MARKDOWN_REMARK_PLUGINS}
-            rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
-            components={MARKDOWN_COMPONENTS}
-          >
-            {msg.content}
-          </ReactMarkdown>
-        </div>
-
-        {/* Tactile Clickable Citation Chips */}
-        {msg.citations_json.length > 0 && (
-          <div className="mt-4 pt-3 border-t border-black/[0.06] dark:border-white/[0.06] space-y-2">
-            <div className="text-[11px] font-medium text-[#71717A] dark:text-[#8E92A4]">
-              Cited passages
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {msg.citations_json.map((citation) => (
-                <button
-                  key={`${msg.id}-${citation.chunk_id}`}
-                  type="button"
-                  onClick={() => onCite(citation)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-[#E2A44D]/12 dark:bg-[#E2A44D]/[0.11] text-[#8F5B12] dark:text-[#F6C87E] border border-[#D4943A]/25 hover:bg-[#E2A44D]/22 dark:hover:bg-[#E2A44D]/[0.2] hover:border-[#D4943A]/50 active:translate-y-[0.5px] shadow-[inset_0_1px_0_rgba(255,240,210,0.22)] transition-all focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#D4943A]"
-                  title={`Jump to ${citation.source_name}, page ${citation.page_start}`}
-                >
-                  {citation.extraction_method === 'ocr' ? (
-                    <FileSearch
-                      className="w-3 h-3 shrink-0"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <BookOpen
-                      className="w-3 h-3 shrink-0"
-                      aria-hidden="true"
-                    />
-                  )}
-                  <span className="whitespace-nowrap">
-                    [
-                    {citation.source_name.length > 24
-                      ? `${citation.source_name.slice(0, 24).trimEnd()}...`
-                      : citation.source_name}
-                    , p. {citation.page_start}]
-                  </span>
-                  {citation.extraction_method === 'ocr' && (
-                    <span className="font-mono text-[10px] px-1 rounded bg-[#D4943A]/20 text-[#7A4B0B] dark:text-[#FDE6C4]">
-                      OCR
-                    </span>
-                  )}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {webCitations.length > 0 && (
-          <div className="mt-4 space-y-2 border-t border-black/[0.06] pt-3 dark:border-white/[0.06]">
-            <div className="text-[11px] font-medium text-[#71717A] dark:text-[#8E92A4]">
-              Web sources
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {webCitations.map((citation) => (
-                <a
-                  key={citation.url}
-                  href={citation.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-[#D4943A]/25 bg-[#E2A44D]/12 px-2.5 py-1 text-xs font-medium text-[#8F5B12] hover:bg-[#E2A44D]/22 focus-visible:outline-2 focus-visible:outline-[#D4943A] dark:text-[#F6C87E]"
-                >
-                  <ExternalLink className="size-3 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{citation.title || citation.url}</span>
-                </a>
-              ))}
-            </div>
-          </div>
-        )}
+        <GroundedMarkdown msg={msg} onCite={onCite} />
 
         <RetrievalInspector
           items={msg.retrieval_trace_json}
@@ -188,7 +95,8 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
 });
 
 interface ChatPanelProps {
-  webAvailable: boolean;
+  showSearchModes: boolean;
+  webConfigured?: boolean;
   pendingUpload: boolean;
   previewOnly: boolean;
   previewId?: string;
@@ -216,9 +124,9 @@ interface ChatPanelProps {
   onDeleteUserMessage: (messageId: string) => Promise<void>;
   onSendQuestion: (question: string) => Promise<void>;
   preferredProvider: PreferredProvider;
-  allowWebSearch: boolean;
+  searchMode: SearchMode;
   onChangePreferredProvider: (provider: PreferredProvider) => void;
-  onToggleWebSearch: (enabled: boolean) => void;
+  onSearchModeChange: (mode: SearchMode) => void;
   onRetryWithWebSearch: (question: string) => Promise<void>;
   onStopStreaming: () => void;
   onCitationClick: (target: ActiveCitationTarget) => void;
@@ -231,16 +139,12 @@ const ANSWER_ENGINES = [
 ] as const;
 
 function StudioSettings({
-  webAvailable,
   isDemoWorkspace,
   isAuthPreview = false,
   preferredProvider,
-  allowWebSearch,
   onChangePreferredProvider,
-  onToggleWebSearch,
 }: Pick<ChatPanelProps,
-  'isDemoWorkspace' | 'isAuthPreview' | 'preferredProvider' | 'allowWebSearch'
-  | 'webAvailable' | 'onChangePreferredProvider' | 'onToggleWebSearch'
+  'isDemoWorkspace' | 'isAuthPreview' | 'preferredProvider' | 'onChangePreferredProvider'
 >) {
   const [open, setOpen] = useState(false);
   const settingsId = useId();
@@ -306,26 +210,6 @@ function StudioSettings({
                 ))}
               </div>
             </fieldset>
-            {webAvailable && <div className="border-t border-black/[0.08] pt-2.5 dark:border-white/[0.08]">
-              <div className="flex items-center justify-between gap-1.5">
-                <span className="font-semibold">Web Search Fallback</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-label="Web Search Fallback"
-                  aria-checked={allowWebSearch}
-                  aria-describedby={`${settingsId}-web-hint`}
-                  disabled={isDemoWorkspace}
-                  onClick={() => onToggleWebSearch(!allowWebSearch)}
-                  className="rounded-full bg-black/[0.06] px-2.5 py-1 font-medium dark:bg-white/[0.08] aria-checked:bg-[#E2A44D]/20 aria-checked:text-[#8F5B12] dark:aria-checked:text-[#F6C87E] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-[#D4943A]"
-                >
-                  {allowWebSearch ? 'On' : 'Off'}
-                </button>
-              </div>
-              <p id={`${settingsId}-web-hint`} className="mt-1 text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
-                Only searches the web when your uploaded PDFs lack evidence.
-              </p>
-            </div>}
             {(isDemoWorkspace || isAuthPreview) && (
               <p className="flex items-center gap-1.5 text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
                 <Lock className="size-3 shrink-0" aria-hidden="true" />
@@ -342,7 +226,7 @@ function StudioSettings({
 }
 
 export const ChatPanel = memo(function ChatPanel({
-  webAvailable, pendingUpload, previewOnly, previewId, loadingSources, onAddPdf, onChoosePages,
+  showSearchModes, webConfigured = true, pendingUpload, previewOnly, previewId, loadingSources, onAddPdf, onChoosePages,
   workspaceId,
   theme,
   workspaceName,
@@ -363,9 +247,9 @@ export const ChatPanel = memo(function ChatPanel({
   onDeleteUserMessage,
   onSendQuestion,
   preferredProvider,
-  allowWebSearch,
+  searchMode,
   onChangePreferredProvider,
-  onToggleWebSearch,
+  onSearchModeChange,
   onRetryWithWebSearch,
   onStopStreaming,
   onCitationClick,
@@ -440,7 +324,8 @@ export const ChatPanel = memo(function ChatPanel({
       ? readySources.length
       : selectedSourceIds.filter((id) => readySources.some((r) => r.id === id))
           .length;
-  const canUseWebOnly = webAvailable && allowWebSearch && readySources.length === 0;
+  const canUseWebOnly = showSearchModes && searchMode !== 'local';
+  const usePDFs = searchMode !== 'web' && activeSourceCount > 0;
   const pending = pendingUpload || sources.some(s => ['pending', 'parsing', 'indexing'].includes(s.status));
   const failedScan = sources.find(s => s.status === 'failed' && s.error_code === 'OCR_PAGE_LIMIT_EXCEEDED');
   const unreadable = sources.some(s => s.status === 'failed' && s.error_code === 'NO_READABLE_TEXT');
@@ -595,14 +480,12 @@ export const ChatPanel = memo(function ChatPanel({
             <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
             <span className="hidden min-[375px]:inline">New Chat</span>
           </button>
-          <StudioSettings webAvailable={webAvailable}
+          <StudioSettings
             key={workspaceId}
             isDemoWorkspace={isDemoWorkspace}
             isAuthPreview={isAuthPreview}
             preferredProvider={preferredProvider}
-            allowWebSearch={allowWebSearch}
             onChangePreferredProvider={onChangePreferredProvider}
-            onToggleWebSearch={onToggleWebSearch}
           />
         </div>
       </div>
@@ -720,10 +603,17 @@ export const ChatPanel = memo(function ChatPanel({
                     </p>
                   )}
                   <h2 className="font-serif text-[25px] sm:text-[29px] leading-[1.1] font-medium tracking-tight text-[#111215] dark:text-[#FAFAFA] text-balance">
-                    {!isAuthPreview && activeSourceCount ? 'Ask your sources' : emptyTitle}
+                    {canUseWebOnly ? 'What would you like to know?' : !isAuthPreview && activeSourceCount ? 'Ask your sources' : emptyTitle}
                   </h2>
                   <p className="text-sm mt-2 text-[#52525B] dark:text-[#A1A1AA] text-balance">
-                    {!isAuthPreview && activeSourceCount ? partial
+                    {canUseWebOnly
+                      ? !webConfigured
+                        ? usePDFs ? 'Web search is unavailable. I’ll use selected PDFs or label general knowledge.'
+                          : 'Web search is unavailable. Answers will use unverified general knowledge.'
+                        : usePDFs
+                        ? 'Search the web first and use relevant pages from your selected PDFs.'
+                        : 'Search the web without using your PDFs. Unverified answers are labeled.'
+                      : !isAuthPreview && activeSourceCount ? partial
                       ? `Searching ${partial.extraction_summary.indexed_pages} of ${partial.total_pages} pages while processing continues.`
                       : `Answers cite your selected ${activeSourceCount === 1 ? 'PDF' : 'PDFs'}.`
                       : emptyHint}
@@ -736,7 +626,7 @@ export const ChatPanel = memo(function ChatPanel({
                   </button>
                 )}
                 <div className="flex flex-col items-stretch gap-2 w-full">
-                  {!isAuthPreview && activeSourceCount > 0 && minimalSuggestions.map((item) => (
+                  {!isAuthPreview && (usePDFs || (isDemoWorkspace && canUseWebOnly)) && minimalSuggestions.map((item) => (
                     <div key={item.id} className="relative">
                       <Squircle
                         as="button"
@@ -744,7 +634,7 @@ export const ChatPanel = memo(function ChatPanel({
                         surface="keycap"
                         type="button"
                         data-testid="chat-suggestion-btn"
-                        disabled={isStreaming || activeSourceCount === 0}
+                        disabled={isStreaming}
                         onClick={() => void onSendQuestion(item.label)}
                         className="group w-full text-left px-3.5 py-2.5 bg-white dark:bg-[#0B0B0E] hover:bg-[#FFFFFF] dark:hover:bg-[#141418] active:translate-y-[0.5px] transition-transform flex items-center justify-between gap-3 disabled:opacity-40"
                       >
@@ -824,14 +714,13 @@ export const ChatPanel = memo(function ChatPanel({
                 );
               }
 
-              // Honest Abstention Card
+              // Explicit PDF scope and earlier conversations
               if (msg.abstained && msg.grounding_mode !== 'web_fallback') {
                 const previous = messages[msgIndex - 1];
-                const precedingUserPrompt =
+                const question =
                   msg.original_question?.trim() ||
                   (previous?.role === 'user' ? previous.content.trim() : '') ||
                   null;
-                const question = msg.rewritten_question?.trim() || precedingUserPrompt;
                 return (
                   <motion.div
                     key={msg.id}
@@ -843,37 +732,27 @@ export const ChatPanel = memo(function ChatPanel({
                     <Squircle
                       as="article"
                       radius={18}
-                      surface="danger"
-                      aria-label="Abstention notice"
-                      className="bg-red-500/[0.05] dark:bg-red-500/[0.07] p-4 sm:p-5 space-y-2.5"
+                      surface="card"
+                      aria-label="No matching passage"
+                      className="bg-[#FAF9F7]/92 dark:bg-[#09090B]/84 p-4 sm:p-5 space-y-2.5"
                     >
                     <div className="flex items-start gap-3">
-                      <ShieldAlert
-                        className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5"
-                        aria-hidden="true"
-                      />
+                      <Files className="w-4 h-4 text-zinc-500 dark:text-zinc-400 shrink-0 mt-0.5" aria-hidden />
                       <div className="space-y-1.5 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-semibold text-red-800 dark:text-red-300">
-                            Abstained — Insufficient Evidence
-                          </span>
-                          {msg.abstention_reason && (
-                            <span className="font-mono text-[10px] text-red-700/75 dark:text-red-300/75">
-                              {msg.abstention_reason}
-                            </span>
-                          )}
-                        </div>
+                        <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                          No match in the selected PDFs
+                        </p>
                         <p className="text-sm text-[#27272A] dark:text-[#E4E4E7] leading-relaxed">
                           {msg.content}
                         </p>
                         <p className="text-xs text-[#71717A] dark:text-[#9CA3AF]">
-                          Enable additional sources in the Sources rail or upload notes
-                          covering this topic.
+                          {isDemoWorkspace ? 'Try selecting more sources or rephrasing the question.'
+                            : 'Select more sources or add notes covering this topic.'}
                         </p>
-                        {webAvailable && question && (
+                        {showSearchModes && webConfigured && question && (
                           <button
                             type="button"
-                            disabled={isStreaming || activeSourceCount === 0}
+                            disabled={isStreaming}
                             onClick={() => void onRetryWithWebSearch(question)}
                             className="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-[#D4943A]/30 px-2.5 py-1.5 text-xs font-medium text-[#8F5B12] hover:bg-[#E2A44D]/12 disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#D4943A] dark:text-[#F6C87E]"
                           >
@@ -939,7 +818,7 @@ export const ChatPanel = memo(function ChatPanel({
             <label htmlFor="chat-question-input" className="sr-only">
               {isAuthPreview
                 ? 'Q&A is disabled in this preview'
-                : 'Ask a question about your selected PDF sources'}
+                : 'Ask a question'}
             </label>
             <textarea
               ref={textareaRef}
@@ -959,35 +838,17 @@ export const ChatPanel = memo(function ChatPanel({
               placeholder={
                 isAuthPreview
                   ? 'Q&A is disabled in this preview'
-                  : activeSourceCount > 0
-                    ? 'Ask your sources…'
-                    : canUseWebOnly
-                      ? 'Ask the web…'
+                  : canUseWebOnly ? 'Ask a question…'
+                    : activeSourceCount > 0 ? 'Ask your PDFs…'
                       : pending ? 'Draft your question…'
                         : readySources.length ? 'Select a PDF to chat…' : rangeId ? 'Upload pages to chat…' : 'Add a PDF to chat…'
               }
-              className="block flex-1 min-w-0 min-h-[32px] max-h-32 resize-none overflow-hidden bg-transparent py-[6px] px-0 text-[13.5px] leading-[20px] text-[#141518] dark:text-[#F4F4F5] placeholder:text-[#8E92A4] focus:outline-none"
+              className="block w-0 flex-1 min-w-0 min-h-[32px] max-h-32 resize-none overflow-hidden bg-transparent py-[6px] px-0 text-[13.5px] leading-[20px] text-[#141518] dark:text-[#F4F4F5] placeholder:text-[#8E92A4] focus:outline-none"
             />
 
             <div className="h-8 flex items-center gap-2 shrink-0">
-              {webAvailable && (
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={allowWebSearch}
-                  aria-label="Search web sources when PDFs are processing or lack evidence"
-                  onClick={() => onToggleWebSearch(!allowWebSearch)}
-                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
-                    allowWebSearch
-                      ? 'bg-[#E2A44D]/18 text-[#8F5B12] dark:text-[#F6C87E]'
-                      : 'bg-black/[0.04] text-[#71717A] hover:text-[#141518] dark:bg-white/[0.06] dark:text-[#9CA3AF] dark:hover:text-white'
-                  }`}
-                >
-                  <Globe className="size-3" aria-hidden="true" />
-                  Web
-                </button>
-              )}
-              {activeSourceCount > 0 && <span className="hidden xl:inline font-mono text-[11px] leading-none text-[#71717A] dark:text-[#8E92A4] tabular-nums whitespace-nowrap">
+              {showSearchModes && <SearchModePicker mode={searchMode} onChange={onSearchModeChange} />}
+              {searchMode !== 'web' && activeSourceCount > 0 && <span className="hidden xl:inline font-mono text-[11px] leading-none text-[#71717A] dark:text-[#8E92A4] tabular-nums whitespace-nowrap">
                 {activeSourceCount} {activeSourceCount === 1 ? 'source' : 'sources'}
               </span>}
 
@@ -1017,6 +878,13 @@ export const ChatPanel = memo(function ChatPanel({
             </div>
           </Squircle>
         </div>
+        {canUseWebOnly && (
+          <p className="mt-1.5 text-center text-[10.5px] leading-snug text-zinc-500 dark:text-zinc-400">
+            {webConfigured
+              ? 'Web search may receive your question. Choose PDFs only to keep it off.'
+              : 'Web search unavailable · General knowledge will be labeled.'}
+          </p>
+        )}
       </form>
       </div>
       </LayoutGroup>

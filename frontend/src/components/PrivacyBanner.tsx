@@ -27,13 +27,14 @@ export function PrivacyBanner({ onDismiss, offline }: PrivacyBannerProps) {
         ) : (
           <details className="leading-snug">
             <summary className="cursor-pointer font-medium text-zinc-800 dark:text-zinc-200">
-              Uploads are private. How AI uses your PDFs
+              Your PDFs stay private. Auto can send your question to web search.
             </summary>
             <p className="mt-1 max-w-3xl">
               Uploaded files use private cloud storage. Google may process extracted text and queries for search.
               Groq or Gemini receives your question and selected excerpts. When review is enabled, Gemini checks
-              answers against cited passages. Follow-ups can include recent questions. Optional web search sends
-              a standalone query. Only upload material you can share.
+              answers against cited passages. Follow-ups can include recent questions. Auto and Web only
+              can send the current question to Tavily, never your PDF excerpts or conversation history.
+              Choose PDFs only to turn off web search. Keep secrets out of questions.
             </p>
           </details>
         )}

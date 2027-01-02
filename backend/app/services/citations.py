@@ -6,9 +6,23 @@ from typing import Any
 from uuid import UUID
 
 from app.providers.offline_provider import offline_question_terms
+from app.providers.protocol import WebSearchSnippet, web_citation
 from app.retrieval.rrf import FusedChunk
+from app.services.context_budget import Evidence
 
-_MARKERS = re.compile(r"\[\s*([0-9]+(?:\s*,\s*[0-9]+)*)\s*\]")
+# Mirror the renderer's prose-only numeric groups. Array subscripts, math,
+# fenced examples and Markdown link labels cannot establish provenance.
+_MARKER = r"\[\s*[0-9]+(?:\s*[,;]\s*[0-9]+)*\s*\]"
+_MARKERS = re.compile(rf"(?<![A-Za-z0-9_\[\]]){_MARKER}(?:[ \t]*[,;]?[ \t]*{_MARKER})*")
+_NON_PROSE = re.compile(
+    r"(`{3,}|~{3,}|\$\$)[\s\S]*?(?:\1|$)|(`+)[^\n]*?\2|\$[^$\n]+\$|"
+    r"!?\[[^]\n]*\]\([^)\n]*\)"
+)
+
+
+def citation_numbers(text: str) -> list[str]:
+    prose = _NON_PROSE.sub(" ", text)
+    return [n for match in _MARKERS.finditer(prose) for n in re.findall(r"[0-9]+", match[0])]
 
 
 # Some models use full-width brackets with optional line references despite the requested [index] format.
@@ -27,7 +41,7 @@ async def normalize_pdf_citations(stream: AsyncIterator[str]) -> AsyncIterator[s
             pending = text[start:]
             text = text[:start]
         if text:
-            yield _PROVIDER_REF.sub(r"[\1]", text)
+            yield _PROVIDER_REF.sub(r" [\1]", text)
     if pending:
         yield pending
 
@@ -39,40 +53,49 @@ def extract_citation_indices(answer_text: str, item_count: int) -> list[int]:
     indices: list[int] = []
     seen: set[int] = set()
     max_digits = len(str(item_count))
-    for match in _MARKERS.finditer(answer_text):
-        for value in match[1].split(","):
-            digits = value.strip().lstrip("0")
-            if not digits or len(digits) > max_digits:
-                continue
-            index = int(digits)
-            if index > item_count or index in seen:
-                continue
-            seen.add(index)
-            indices.append(index)
+    for value in citation_numbers(answer_text):
+        digits = value.lstrip("0")
+        if not digits or len(digits) > max_digits:
+            continue
+        index = int(digits)
+        if index > item_count or index in seen:
+            continue
+        seen.add(index)
+        indices.append(index)
     return indices
 
 
-def extract_and_validate_citations(
+def resolve_answer_citations(
     answer_text: str,
-    included_chunks: Sequence[FusedChunk],
-) -> list[dict[str, Any]]:
-    items = []
+    included: Sequence[Evidence],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep one numeric namespace, even when a provider skips or reorders excerpts."""
+    pdfs, links = [], []
     seen: set[UUID] = set()
-    for index in extract_citation_indices(answer_text, len(included_chunks)):
-        chunk = included_chunks[index - 1]
+    for index in extract_citation_indices(answer_text, len(included)):
+        chunk = included[index - 1]
+        if isinstance(chunk, WebSearchSnippet):
+            if link := web_citation(chunk.title, chunk.url):
+                links.append({"citation_index": index, "title": link.title, "url": link.url})
+            continue
         if chunk.chunk_id in seen:
             continue
         seen.add(chunk.chunk_id)
         citation = chunk_citation(chunk)
+        citation["citation_index"] = index
         if len(chunk.page_segments_json) > 1:
-            _focus_cited_page(citation, chunk, answer_text)
-        items.append(citation)
-    return items
+            cited = [
+                paragraph for paragraph in _NON_PROSE.sub(" ", answer_text).split("\n\n")
+                if index in extract_citation_indices(paragraph, len(included))
+            ]
+            _focus_cited_page(citation, chunk, " ".join(cited))
+        pdfs.append(citation)
+    return pdfs, links
 
 
 def _focus_cited_page(citation: dict[str, Any], chunk: FusedChunk, answer: str) -> None:
     """Keep the whole range unless one stored segment clearly matches the answer."""
-    terms = offline_question_terms(answer)
+    terms = offline_question_terms(answer) - set(citation_numbers(answer))
     ranked = sorted(
         (
             (len(terms & offline_question_terms(str(seg.get("text", "")))), seg)
@@ -90,9 +113,24 @@ def _focus_cited_page(citation: dict[str, Any], chunk: FusedChunk, answer: str) 
         return
     if method not in ("ocr", "embedded"):
         return
+    # A page heading can use most of the highlight budget. Start at the
+    # sentence with the most matching terms and keep the excerpt contiguous.
+    text = " ".join(best["text"].split())
+    if len(text) > 320:
+        sentences = re.split(r"(?<=[.!?]) ", text)
+        focus = max(sentences, key=lambda sentence: len(terms & offline_question_terms(sentence)))
+        # Include adjacent supporting sentences when they fit, without
+        # cutting through a word just to fill the remaining space.
+        start = text.index(focus)
+        for sentence in reversed(sentences[:sentences.index(focus)]):
+            earlier = start - len(sentence) - 1
+            if len(text) - earlier > 320:
+                break
+            start = earlier
+        text = text[start:]
     citation.update(
         page_start=page, page_end=page, extraction_method=method,
-        excerpt=" ".join(best["text"].split())[:320].rstrip(),
+        excerpt=text[:320].rstrip(),
     )
 
 

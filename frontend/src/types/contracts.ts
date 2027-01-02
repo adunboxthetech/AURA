@@ -53,6 +53,7 @@ export interface AuthSessionResponse {
 }
 
 export interface DemoSessionResponse {
+  web_search_available?: boolean;
   demo: true;
   workspace: {
     id: string;
@@ -111,6 +112,7 @@ export interface Conversation {
 }
 
 export interface CitationItem {
+  citation_index?: number;
   chunk_id: string;
   source_id: string;
   source_name: string;
@@ -130,11 +132,14 @@ export interface RetrievalTraceItem {
   extraction_method: ExtractionMethod;
 }
 
-export type GroundingMode = 'sources' | 'abstained' | 'web_fallback';
+export type SearchMode = 'auto' | 'web' | 'local';
+export type GroundingMode = 'web' | 'mixed' | 'general' | 'sources' | 'abstained' | 'web_fallback';
 export type PreferredProvider = 'default' | 'groq' | 'gemini';
-export type WebCitationItem = { title: string; url: string };
+export type WebCitationItem = { citation_index?: number; title: string; url: string };
 
 export interface ChatMessage {
+  /** Transient client state. Cleared only by the terminal done event. */
+  delivery?: 'streaming' | 'incomplete';
   id: string;
   conversation_id: string | null;
   role: MessageRole;
@@ -159,6 +164,7 @@ export interface QuestionRequestBody {
   question: string;
   conversation_id: string | null;
   selected_source_ids?: string[];
+  search_mode?: SearchMode;
   allow_web_search?: boolean;
   preferred_provider?: PreferredProvider;
 }
@@ -183,7 +189,7 @@ export interface SseCitationsData {
 
 export interface SseWebCitationsData {
   request_id: string;
-  grounding_mode: 'web_fallback';
+  grounding_mode: 'web' | 'mixed' | 'web_fallback';
   items: WebCitationItem[];
 }
 
